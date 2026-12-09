@@ -48,6 +48,7 @@ test('通过 stdio 兼容三种协议版本，MCP 只公布六个工具', () => 
     ]);
     const byId = new Map(replies.map(reply => [reply.id, reply]));
     assert.equal(byId.get(1).result.protocolVersion, version);
+    assert.equal(byId.get(1).result.serverInfo.name, 'native-bridge');
     assert.equal(byId.get(2).error.code, -32002);
     const tools = byId.get(3).result.tools;
     assert.deepEqual(tools.map(tool => tool.name), names);

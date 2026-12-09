@@ -1,7 +1,7 @@
 {
-  "name": "agy-native-bridge",
-  "displayName": "AGY指挥中心",
+  "name": "agent-native-bridge",
+  "displayName": "Agent指挥中心",
   "logo": "logo.svg",
   "version": "0.1.0",
-  "description": "在 Antigravity 中查看 Windows 和 101 上的 Codex 原生会话并派发任务。"
+  "description": "在 Antigravity 中查看 Windows 和 101 的 Codex、DSH 及 Super-Cage Claude 原生会话并派发任务。"
 }

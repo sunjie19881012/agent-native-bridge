@@ -41,7 +41,7 @@ async function launchDetached() {
       chunks.push(chunk);
     }
     const { files, options } = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-    const root = path.join(homedir(), '.cache', 'agy-native-bridge');
+    const root = path.join(homedir(), '.cache', 'agent-native-bridge');
     await mkdir(root, { recursive: true, mode: 0o700 });
     directory = await mkdtemp(path.join(root, 'watch-'));
     for (const [name, source] of files) {

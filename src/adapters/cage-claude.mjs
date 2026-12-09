@@ -1,0 +1,379 @@
+import { execFile } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { lstat } from 'node:fs/promises';
+import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { cageDispatchLedger } from './cage-dispatch.mjs';
+import { stateDirectory } from '../shared/config.mjs';
+import { readPublicPage, redact } from '../shared/conversation.mjs';
+import { createdSession, workspaceLabel } from '../shared/creation.mjs';
+import { BridgeError, errorDetails, notSent } from '../shared/errors.mjs';
+
+const target = 'cage-claude';
+const sessions = '/api/mobile/cli/sessions';
+const quota = '/api/bridge/quota';
+const source = '[来自 Agent指挥中心]';
+const uuid4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const operationPattern = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+const responses = {
+  account_locked: ['CAGE_LOCKED', '请先在 Cage 工作台解锁。'],
+  service_unavailable: ['CAGE_UNAVAILABLE', '当前无法连接 Cage 工作台。'],
+  bridge_forbidden: ['CAGE_FORBIDDEN', '当前桥接凭据无权访问此项目或会话。'],
+  bridge_credential_invalid: ['CAGE_AUTH_FAILED', '临时或正式桥接凭据已失效或无法读取。'],
+  outcome_unknown: ['UNKNOWN_OUTCOME', 'Cage 回执未知，请按 operationId 查看原会话。']
+};
+const invalid = () => new BridgeError('CAGE_INVALID_RESPONSE', 'Cage 返回的会话或回执格式有误。');
+const forbidden = () => new BridgeError(...responses.bridge_forbidden);
+const blocked = () => new BridgeError('CAGE_KILL_SWITCH_ACTIVE', 'Cage 派单停用开关已开启。');
+const receipt = (result, operationId, requestId) => ({ result, operationId, requestId });
+const unknown = (operationId, requestId) => ({
+  ...receipt('unknown', operationId, requestId), code: 'UNKNOWN_OUTCOME', reason: 'cage_receipt_unavailable',
+  message: '请用 bridge_read 按 operationId 或 requestId 核对原会话，再决定后续操作。'
+});
+export const cageNotConfigured = () => new BridgeError('CAGE_NOT_CONFIGURED', '该 Cage Claude 目标尚未配置。');
+
+function sessionPath(id) {
+  if (typeof id !== 'string' || !uuid4.test(id)) throw forbidden();
+  return sessions + '/' + id;
+}
+
+function allowedRoute(method, route) {
+  if (method === 'GET' && (route === sessions || route === quota)) return true;
+  if (method === 'POST' && route === sessions) return true;
+  if (!route.startsWith(sessions + '/')) return false;
+  const [id, action, extra] = route.slice(sessions.length + 1).split('/');
+  return extra === undefined && uuid4.test(id)
+    && (method === 'GET' && action === undefined || method === 'POST' && ['messages', 'stop', 'open'].includes(action));
+}
+
+function requestId(id, operationId) {
+  if (!operationPattern.test(operationId)) throw new BridgeError('INVALID_ARGUMENTS', '发送编号格式无效。');
+  if (uuid4.test(operationId)) return operationId;
+  // Cage accepts only RFC4122 v4 UUIDs. Keep the caller ID in the local
+  // receipt ledger so bridge_read can still match it to a native turn.
+  const hash = createHash('sha256').update(JSON.stringify([id, operationId])).digest().subarray(0, 16);
+  hash[6] = (hash[6] & 15) | 64;
+  hash[8] = (hash[8] & 63) | 128;
+  const hex = hash.toString('hex');
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
+}
+
+function execute(exec, args, timeout, input) {
+  return new Promise(resolve => {
+    const child = exec('wsl', args, { encoding: 'utf8', timeout, windowsHide: true, maxBuffer: 4 << 20 },
+      (error, stdout) => resolve({ error, stdout }));
+    child.stdin?.on('error', () => {});
+    child.stdin?.end(input);
+  });
+}
+
+function responseError(code, method, native, processError) {
+  if (responses[code]) return new BridgeError(...responses[code]);
+  if (processError?.code === 'ENOENT' || native?.http_status === 503) return new BridgeError(...responses.service_unavailable);
+  // The two normal send races are explicit pre-admission rejections.
+  if (code === 'state_conflict') {
+    if (native.message?.includes('尚未确认手动审批模式或通道未就绪')) return new BridgeError('CAGE_NOT_READY', 'Cage 手动审批通道尚未就绪。');
+    if (/已有消息正在处理|会话正忙/.test(native.message ?? '')) return new BridgeError('CAGE_BUSY', 'Cage 会话正在处理消息。');
+    return new BridgeError('CAGE_CONFLICT', 'Cage 会话状态已变化，请重新读取状态。');
+  }
+  return method === 'POST' ? new BridgeError(...responses.outcome_unknown) : new BridgeError(...responses.service_unavailable);
+}
+
+const turnStatus = status => ({ queued: 'queued', running: 'inProgress', completed: 'completed',
+  failed: 'failed', interrupted: 'interrupted', stopped: 'interrupted' })[status] ?? 'unknown';
+const phase = turn => turn?.status === 'queued' ? 'accepted' : ['completed', 'failed', 'stopped', 'interrupted'].includes(turn?.status)
+  ? 'completed' : turn?.status === 'running' ? 'received' : null;
+const interruptPrompt = /^\[Request interrupted by user(?: for tool use)?\]$/;
+
+function isInterruptMarker(turn) {
+  return Boolean(turn && typeof turn.prompt === 'string' && interruptPrompt.test(turn.prompt.trim())
+    && !turn.text && !turn.approval);
+}
+
+// Claude Code logs tool-approval denial as a trailing user interrupt record with
+// a new UUID instead of an assistant reply. Fold it back into the dispatched turn
+// so Sidecar tracking, card outcome, and auto-read match the original turnId.
+function normalizeTurns(rawTurns) {
+  const result = [];
+  for (const turn of rawTurns ?? []) {
+    if (isInterruptMarker(turn) && result.length > 0) {
+      const previous = result.at(-1);
+      const note = turn.prompt.trim();
+      result[result.length - 1] = {
+        ...previous, status: 'interrupted',
+        text: previous.text ? previous.text + '\n' + note : note
+      };
+      continue;
+    }
+    result.push(turn);
+  }
+  return result;
+}
+
+function window(row, minutes) {
+  if (!Number.isFinite(row?.used_percentage)) return null;
+  return { usedPercent: Math.min(100, Math.max(0, row.used_percentage)), windowDurationMins: minutes,
+    resetsAt: Number.isFinite(row.resets_at) && row.resets_at > 0 ? row.resets_at : null };
+}
+
+export class CageClaude {
+  constructor(config, { env = process.env, directory = stateDirectory(env), exec = execFile,
+    clock = Date.now, sleep = delay, io = { lstat }, ledger = cageDispatchLedger(directory) } = {}) {
+    if (!config) throw cageNotConfigured();
+    Object.assign(this, { config, exec, clock, sleep, io, ledger });
+  }
+
+  wsl(args) {
+    return execute(this.exec, [...(this.config.wslDistro ? ['--distribution', this.config.wslDistro] : []),
+      '--exec', ...args], this.config.requestTimeoutMs);
+  }
+
+  async request(method, route, data) {
+    if (!allowedRoute(method, route)) throw forbidden();
+    const { cageBin, credentialPath, wslDistro, requestTimeoutMs } = this.config;
+    const { error, stdout } = await execute(this.exec, [
+      ...(wslDistro ? ['--distribution', wslDistro] : []), '--exec',
+      cageBin, 'agent', 'request', method, route, '--scope', 'local', '--bridge-credential', credentialPath,
+      ...(method === 'POST' ? ['--input', '-'] : [])
+    ], requestTimeoutMs, method === 'POST' ? JSON.stringify(data ?? {}) : undefined);
+    let packet;
+    try { packet = JSON.parse(stdout); } catch { throw responseError(null, method, null, error); }
+    if (error || packet?.error || packet?.status === 'error') throw responseError(packet?.error?.code, method, packet?.error, error);
+    const value = packet?.data;
+    if (packet?.protocol !== 1 || packet.status !== 'completed' || !(value?.http_status >= 200 && value?.http_status < 300)
+        || !value.body || typeof value.body !== 'object' || Array.isArray(value.body)) {
+      throw method === 'POST' ? new BridgeError(...responses.outcome_unknown) : invalid();
+    }
+    return value.body;
+  }
+
+  async checkSwitch() {
+    const file = this.config.killSwitchPath;
+    if (!file) return;
+    if (path.posix.isAbsolute(file) && !file.startsWith('//')) {
+      const { error } = await this.wsl(['/usr/bin/test', '-e', file, '-o', '-L', file]);
+      if (!error) throw blocked();
+      if (error.code !== 1) throw new BridgeError('CAGE_KILL_SWITCH_UNAVAILABLE', '无法确认 Cage 派单停用开关状态。');
+      return;
+    }
+    try { await this.io.lstat(file); }
+    catch (error) {
+      if (error.code === 'ENOENT') return;
+      throw new BridgeError('CAGE_KILL_SWITCH_UNAVAILABLE', '无法确认 Cage 派单停用开关状态。');
+    }
+    throw blocked();
+  }
+
+  verify(row, id = row?.id) {
+    sessionPath(id);
+    if (row?.id !== id || row.workspace !== this.config.workspacePath
+        || (row.provider && row.provider !== 'claude') || row.archived || row.deleted || row.deleting
+        || row.bridge_managed === false) throw forbidden();
+    return row;
+  }
+
+  async detail(id) {
+    return this.verify(await this.request('GET', sessionPath(id)), id);
+  }
+
+  summary(row, detailed = false) {
+    const turns = detailed ? normalizeTurns(row.turns) : row.turns;
+    const latest = turns?.at(-1);
+    const pending = turns?.findLast(turn => turn.approval)?.approval;
+    const active = row.active === true || (detailed && ['queued', 'stopping'].includes(latest?.status));
+    const state = pending ? 'waiting_approval' : active ? 'active' : 'idle';
+    return {
+      target, sessionId: row.id, workspacePath: row.workspace,
+      title: redact(String(row.custom_title || row.title || 'Claude Code')).slice(0, 200),
+      state, updatedAt: row.updated_at ?? null,
+      activeTurnId: state !== 'idle' ? latest?.id ?? null : null,
+      activeFlags: pending ? ['waiting_approval'] : [],
+      latestTurn: latest ? { id: latest.id, status: turnStatus(latest.status) } : null,
+      ...(detailed && { canSend: row.bridge_ready === true && row.can_send !== false,
+        ...(phase(latest) && { receipt: phase(latest) }) }),
+      ...(pending && { approval: { tool: /^[a-z0-9._:-]{1,128}$/i.test(pending.tool ?? '') ? pending.tool : '工具',
+        preview: pending.preview === true } })
+    };
+  }
+
+  async list(limit = 30) {
+    return (await this.sample({ limit })).sessions;
+  }
+
+  async sample({ limit = 100, previousSessions = [], includeQuota = false } = {}) {
+    const value = await this.request('GET', sessions);
+    if (!Array.isArray(value.sessions)) throw invalid();
+    const priorById = new Map(previousSessions.map(item => [item.sessionId, item]));
+    const now = this.clock();
+    const details = await Promise.all(value.sessions.slice(0, limit).map(async raw => {
+      const row = this.verify(raw);
+      const prior = priorById.get(row.id);
+      const inFlight = row.active === true;
+      if (prior?.state === 'waiting_approval' && inFlight && (prior.approvalTimedOut === true
+          || Number.isFinite(prior.approvalSince) && now - prior.approvalSince >= this.config.approvalTimeoutMs)) {
+        return { ...this.summary(row), state: 'waiting_approval', latestTurn: prior.latestTurn, approval: prior.approval,
+          activeTurnId: prior.activeTurnId, approvalSince: prior.approvalSince, approvalTimedOut: true, canSend: false };
+      }
+      // An admitted or previously active turn also gets one final detail read
+      // when the catalog goes idle, so a completed receipt can be observed.
+      if (!inFlight && (!prior || prior.approvalTimedOut || (!prior.tracking && !['active', 'waiting_approval'].includes(prior.state)))) {
+        return this.summary(row);
+      }
+      const current = this.summary(await this.detail(row.id), true);
+      if (current.state === 'waiting_approval') {
+        current.approvalSince = prior?.state === 'waiting_approval' && prior.activeTurnId === current.activeTurnId
+          ? prior.approvalSince ?? now : now;
+      }
+      return current;
+    }));
+    let cached;
+    if (includeQuota) {
+      try { cached = await this.rateLimits(); } catch { /* a cached quota must not hide owned sessions */ }
+    }
+    return { sessions: details, catalog: details, ...(cached && { quota: cached }) };
+  }
+
+  heartbeat(options) { return this.sample(options); }
+
+  async rateLimits() {
+    const value = await this.request('GET', quota);
+    if (!Array.isArray(value.accounts)) throw invalid();
+    const accounts = value.accounts.filter(account => account?.quota && Number.isFinite(account.quota.observed_at))
+      .sort((left, right) => right.quota.observed_at - left.quota.observed_at);
+    const latest = accounts[0]?.quota;
+    if (!latest) return null;
+    const primary = window(latest.five_hour, 300);
+    const secondary = window(latest.seven_day, 10080);
+    const at = latest.observed_at < 1e12 ? latest.observed_at * 1000 : latest.observed_at;
+    return (primary || secondary) && at > 0 && at <= this.clock()
+      ? { observedAt: new Date(at).toISOString(), rateLimits: { primary, secondary } } : null;
+  }
+
+  async status(id) {
+    try { return this.summary(await this.detail(id), true); }
+    catch (error) {
+      if (!['CAGE_LOCKED', 'CAGE_UNAVAILABLE', 'CAGE_AUTH_FAILED', 'UNKNOWN_OUTCOME'].includes(error.code)) throw error;
+      return { target, sessionId: id, state: error.code === 'CAGE_LOCKED' ? 'locked' : 'offline',
+        title: null, updatedAt: null, workspacePath: this.config.workspacePath, latestTurn: null,
+        activeTurnId: null, activeFlags: [], canSend: false, error: errorDetails(error) };
+    }
+  }
+
+  async read(id, options = {}) {
+    const view = await this.detail(id);
+    const operations = await this.ledger.operations(id);
+    // Cage returns a bounded transcript with turns ordered oldest to newest.
+    // Keep IDs rather than array indexes as anchors across concurrent writes.
+    const entries = [];
+    for (const turn of normalizeTurns(view.turns).reverse()) {
+      if (typeof turn?.id !== 'string' || turn.status === 'queued') continue;
+      if (typeof turn.text === 'string' && turn.text) entries.push({ turnId: turn.id,
+        item: { id: turn.id + ':assistant', type: 'agentMessage', phase: phase(turn) === 'completed' ? 'final_answer' : 'commentary',
+          text: turn.text, truncated: turn.truncated === true } });
+      if (typeof turn.prompt === 'string' && turn.prompt) entries.push({ turnId: turn.id,
+        item: { id: turn.id + ':user', type: 'userMessage', clientId: operations.get(turn.id),
+          content: [{ type: 'text', text: turn.prompt }] } });
+    }
+    return readPublicPage({ target, sessionId: id, workspacePath: view.workspace }, { ...options, preserveBudget: true },
+      async () => ({ kind: 'cage-turns', anchor: entries[0]?.item.id ?? null, entries,
+        truncated: view.history_truncated === true, nextCursor: null }));
+  }
+
+  projects() { return [{ path: this.config.workspacePath, label: workspaceLabel(this.config.workspacePath) }]; }
+
+  workspace(workspacePath) {
+    if (workspacePath !== this.config.workspacePath) throw forbidden();
+  }
+
+  async send({ sessionId, expectedWorkspace, prompt, mode = 'queue', operationId = randomUUID(), model, thinking }) {
+    this.workspace(expectedWorkspace);
+    if (mode !== 'queue' || model !== undefined || thinking !== undefined) return notSent('delivery_mode_unsupported');
+    if (typeof prompt !== 'string' || !prompt.trim()) return notSent('invalid_prompt');
+    const text = prompt.startsWith(source) ? prompt : source + '\n' + prompt;
+    if (Buffer.byteLength(text) > 32 << 10) return notSent('prompt_too_large');
+    await this.checkSwitch();
+    const id = requestId(sessionId, operationId);
+    const view = await this.detail(sessionId);
+    const previous = view.turns?.find(turn => turn.id === id);
+    if (previous) return { ...receipt('accepted', operationId, id), turnId: id, receipt: phase(previous) ?? 'accepted' };
+    if (await this.ledger.attempted(sessionId, id)) return unknown(operationId, id);
+    const state = this.summary(view, true);
+    if (state.state === 'waiting_approval') return notSent('waiting_approval');
+    if (state.state === 'active') return notSent('queue_waiting_for_idle');
+    if (!state.canSend) return notSent('bridge_not_ready');
+    const reservation = await this.ledger.reserve({ session: sessionId, request: id, operation: operationId,
+      limit: this.config.maxSendsPer5h, now: this.clock() });
+    if (reservation === 'limited') return notSent('cage_rate_limit_exceeded');
+    if (reservation === 'duplicate') return unknown(operationId, id);
+    try { await this.checkSwitch(); }
+    catch (error) { await this.ledger.release(sessionId, id); throw error; }
+    try {
+      const result = this.verify(await this.request('POST', sessionPath(sessionId) + '/messages',
+        { request_id: id, text }), sessionId);
+      const matched = result.turns?.find(turn => turn.id === id);
+      if (!matched && result.acknowledged_request_id !== id) return unknown(operationId, id);
+      return { ...receipt('accepted', operationId, id), turnId: id,
+        beforeTurnId: state.latestTurn?.id ?? null, receipt: phase(matched) ?? 'accepted' };
+    } catch (error) {
+      if (['CAGE_LOCKED', 'CAGE_FORBIDDEN', 'CAGE_AUTH_FAILED', 'CAGE_BUSY', 'CAGE_NOT_READY'].includes(error.code)) {
+        await this.ledger.release(sessionId, id);
+        if (error.code === 'CAGE_BUSY') return notSent('queue_waiting_for_idle', error.code);
+        if (error.code === 'CAGE_NOT_READY') return notSent('bridge_not_ready', error.code);
+        return notSent('cage_rejected', error.code);
+      }
+      return unknown(operationId, id);
+    }
+  }
+
+  async create({ workspacePath, title, prompt, model, thinking, operationId = randomUUID() }) {
+    this.workspace(workspacePath);
+    if (model !== undefined || thinking !== undefined) return notSent('delivery_mode_unsupported');
+    await this.checkSwitch();
+    if (!await this.ledger.available(this.clock(), this.config.maxSendsPer5h)) return notSent('cage_rate_limit_exceeded');
+    const id = requestId('create:' + workspacePath, operationId);
+    let view;
+    try {
+      view = this.verify(await this.request('POST', sessions, { id, workspace: workspacePath, provider: 'claude' }), id);
+    } catch (error) {
+      if (['CAGE_LOCKED', 'CAGE_FORBIDDEN', 'CAGE_AUTH_FAILED'].includes(error.code)) throw error;
+      return { ...unknown(operationId, id), reason: 'creation_receipt_unavailable' };
+    }
+    const result = createdSession(target, id, workspacePath, view.title || title);
+    if (prompt === undefined) return result;
+    try {
+      if (!view.bridge_ready && view.terminal_available === false) {
+        await this.checkSwitch();
+        await this.request('POST', sessionPath(id) + '/open', {});
+      }
+      const deadline = this.clock() + this.config.requestTimeoutMs;
+      const maximum = Math.ceil(this.config.requestTimeoutMs / 500);
+      for (let attempt = 0; !view.bridge_ready && attempt < maximum && this.clock() < deadline; attempt++) {
+        await this.sleep(500);
+        view = await this.detail(id);
+      }
+      const delivery = await this.send({ sessionId: id, expectedWorkspace: workspacePath, prompt, operationId });
+      return { ...result, promptDelivery: delivery };
+    } catch (error) {
+      return { ...result, promptDelivery: notSent('cage_preflight_failed', errorDetails(error).code) };
+    }
+  }
+
+  async interrupt({ sessionId, expectedWorkspace, expectedTurnId }) {
+    this.workspace(expectedWorkspace);
+    await this.checkSwitch();
+    const view = await this.detail(sessionId);
+    const turn = view.turns?.at(-1);
+    if (!uuid4.test(expectedTurnId ?? '') || turn?.id !== expectedTurnId || turn.status !== 'running') {
+      return notSent('turn_mismatch');
+    }
+    try {
+      this.verify(await this.request('POST', sessionPath(sessionId) + '/stop', { request_id: expectedTurnId }), sessionId);
+      return { result: 'accepted', turnId: expectedTurnId };
+    } catch (error) {
+      if (['CAGE_CONFLICT', 'CAGE_LOCKED', 'CAGE_FORBIDDEN', 'CAGE_AUTH_FAILED'].includes(error.code)) {
+        return notSent('cage_rejected', error.code);
+      }
+      return unknown(expectedTurnId, expectedTurnId);
+    }
+  }
+}

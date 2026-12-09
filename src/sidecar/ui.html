@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AGY指挥中心</title>
+<title>Agent指挥中心</title>
 <script id="theme-startup">
   try {
-    const savedTheme = window.localStorage.getItem('agy-native-bridge.theme');
+    const savedTheme = window.localStorage.getItem('agent-native-bridge.theme') ?? window.localStorage.getItem('agy-native-bridge.theme');
     if (savedTheme === 'dark' || savedTheme === 'light') document.documentElement.dataset.theme = savedTheme;
     else delete document.documentElement.dataset.theme;
   } catch { /* the system preference works without storage */ }
@@ -228,7 +228,7 @@
             <rect x="3" y="13" width="8" height="8" rx="2.2" fill="url(#nbBridgeHeaderGrad)"/>
           </svg>
         </span>
-        <h1>AGY指挥中心</h1>
+        <h1>Agent指挥中心</h1>
         <span id="sync-status" class="sync-status is-pending"><span class="sync-dot" aria-hidden="true"></span><span id="synced">待同步</span></span>
       </div>
       <div class="usage" id="usage" aria-label="Codex 剩余额度"></div>
@@ -275,7 +275,7 @@
   <div id="targets"></div>
 </main>
 <script>
-  const targets = ['win-codex', '101-codex', 'win-dsh', '101-dsh'];
+  const targets = ['win-codex', '101-codex', 'win-dsh', '101-dsh', 'cage-claude'];
   const labels = {
     waiting_approval: '等待原窗口审批', active: '运行中', completed: '已完成', failed: '失败',
     idle: '空闲', unloaded: '未加载', offline: '离线', paused: '暂停', unknown: '待确认', interrupted: '已中断'
@@ -286,14 +286,14 @@
   const drawers = new Set();
   const expandedCompact = new Set();
   const scopeOverrides = new Map();
-  const draftStorageKey = 'agy-native-bridge.draft-pairs';
+  const draftStorageKey = 'agent-native-bridge.draft-pairs';
   const draftScopeKey = '__draft__';
   const draftTtlMs = 30 * 60_000;
   const draftPairs = new Map();
   let draftTimer;
   let flushingDrafts = false;
   const systemTheme = window.matchMedia?.('(prefers-color-scheme: dark)');
-  const themeCacheKey = 'agy-native-bridge.theme';
+  const themeCacheKey = 'agent-native-bridge.theme';
   let state;
   let renderedSnapshot;
   let focusInFlight;
@@ -779,7 +779,15 @@
     const title = el('h3', '', row.title || row.sessionId);
     title.title = title.textContent;
     heading.append(dot, title);
-    const badge = el('span', 'badge ' + code, (labels[code] || labels.unknown) + (hasNewReply(row, code) ? ' · 新回复' : ''));
+    let statusLabel = labels[code] || labels.unknown;
+    if (row.target === 'cage-claude' && reachable) {
+      if (row.approvalTimedOut) statusLabel = 'Cage 审批超时';
+      else if (code === 'waiting_approval') statusLabel = '待 Cage 网页审批';
+      else if (row.receipt === 'accepted') statusLabel = '已受理';
+      else if (row.receipt === 'received') statusLabel = '会话已收到';
+      else if (row.receipt === 'completed' && ['idle', 'unknown'].includes(code)) statusLabel = '已完成';
+    }
+    const badge = el('span', 'badge ' + code, statusLabel + (hasNewReply(row, code) ? ' · 新回复' : ''));
     head.append(heading, badge);
     node.append(head);
     const meta = el('div', 'card-meta');
@@ -1085,7 +1093,7 @@
       quota.append(item);
       return;
     }
-    quota.setAttribute('aria-label', 'Codex 剩余额度');
+    quota.setAttribute('aria-label', target === 'cage-claude' ? 'Claude 剩余额度' : 'Codex 剩余额度');
     const limits = target === 'all' ? state.targets['101-codex']?.rateLimits ?? state.targets['win-codex']?.rateLimits
       : state.targets[target]?.rateLimits;
     const windows = limits?.windows;
@@ -1165,7 +1173,7 @@
       const { total, matched, monitored, visible, recent, hidden } = grouped;
       const group = el('section', 'group');
       const heading = el('div', 'group-head');
-      const countText = !info.reachable ? (info.sampledAt ? '离线' : '待同步')
+      const countText = !info.reachable ? (info.error?.code === 'CAGE_LOCKED' ? '待解锁' : info.sampledAt ? '离线' : '待同步')
         : narrowed ? '匹配 ' + matched + ' / ' + total : total + ' 个会话';
       heading.append(el('h2', '', target), el('span', 'count', countText));
       group.append(heading);

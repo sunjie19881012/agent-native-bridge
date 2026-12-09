@@ -6,7 +6,7 @@ import { notifyServerChan, readNotifyKey, watcherOptions, watchTurn } from '../s
 
 const root = path.resolve(fileURLToPath(new URL('../', import.meta.url)));
 const generated = process.argv[3] === '--staged'
-  && path.dirname(root) === path.join(homedir(), '.cache', 'agy-native-bridge')
+  && ['agent-native-bridge', 'agy-native-bridge'].some(name => path.dirname(root) === path.join(homedir(), '.cache', name))
   && /^watch-[a-z0-9]+$/i.test(path.basename(root));
 let exitCode = 0;
 try {

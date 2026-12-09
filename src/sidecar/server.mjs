@@ -13,7 +13,7 @@ import { thinkingLevels, workspaceProjects } from '../shared/creation.mjs';
 import { getDeepSeekPricingTier, readDshUsageSummary } from '../shared/dsh-usage.mjs';
 import { errorDetails } from '../shared/errors.mjs';
 import { workspaceKey } from '../shared/state.mjs';
-import { dshTargets } from '../shared/targets.mjs';
+import { cageTargets, dshTargets, optionalTargets } from '../shared/targets.mjs';
 import { cleanPairText, pairConversation, validHostId } from '../shared/pairing.mjs';
 import { createAutoRead, enableAutoRead, findBinding, missingBinding, sendHostMessage } from './auto-read.mjs';
 import { listRunningConversations, readConversationInfo } from './conversation-title.mjs';
@@ -54,6 +54,7 @@ function notifyWindows(events) {
   if (process.platform !== 'win32') return;
   const action = {
     waiting_approval: '等待原窗口审批',
+    approval_timeout: 'Cage 网页审批已超时，自动跟进已暂停',
     completed: '已完成',
     failed: '执行失败',
     interrupted: '已中断'
@@ -64,7 +65,7 @@ function notifyWindows(events) {
     'Add-Type -AssemblyName System.Windows.Forms, System.Drawing',
     '$notice=[System.Windows.Forms.NotifyIcon]::new()',
     'try { $notice.Icon=[System.Drawing.SystemIcons]::Information; $notice.Visible=$true',
-    '$notice.ShowBalloonTip(4500, "AGY指挥中心", $env:AGY_BRIDGE_NOTIFICATION, "Info")',
+    '$notice.ShowBalloonTip(4500, "Agent指挥中心", $env:AGY_BRIDGE_NOTIFICATION, "Info")',
     'Start-Sleep -Seconds 5 } finally { $notice.Dispose() }'
   ].join('; ');
   const child = spawn('pwsh', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand',
@@ -129,9 +130,9 @@ export async function startSidecar({
 } = {}) {
   const load = name => read(name, { directory });
   const [previous, savedPrefs, ui] = await Promise.all([
-    load('state.json'), load('prefs.json'), readFile(uiPath, 'utf8')
+    load('state.json'), load('prefs.json').then(value => value ?? load('preferences.json')), readFile(uiPath, 'utf8')
   ]);
-  const targets = [...bridgeTargets, ...dshTargets.filter(target => adapters[target])];
+  const targets = [...bridgeTargets, ...optionalTargets.filter(target => adapters[target])];
   const hasDsh = targets.some(target => dshTargets.includes(target));
   const isTarget = value => targets.includes(value);
   let state = initialSnapshot(previous, targets);
@@ -285,7 +286,8 @@ export async function startSidecar({
         const includeQuota = !Number.isFinite(row.quotaCheckedAt) || now - row.quotaCheckedAt >= quotaPeriodMs;
         try {
           const sample = await adapters[target].heartbeat({
-            sessionIds: watchIds(row, config.workspaces?.[target], { target, preferences: prefs.sessions }), includeQuota
+            sessionIds: watchIds(row, config.workspaces?.[target], { target, preferences: prefs.sessions }), includeQuota,
+            ...(cageTargets.includes(target) && { previousSessions: row.sessions })
           });
           return [target, { ...sample, quotaChecked: includeQuota }];
         } catch (error) {
@@ -343,6 +345,7 @@ export async function startSidecar({
     }
     const model = normalizeCodexModel(body.model);
     if (body.model !== undefined && !model) return answer(400, { error: 'invalid_model', message: '模型名称格式无效' });
+    if ((model || thinking) && cageTargets.includes(target)) return answer(400, { error: 'model_unsupported', message: 'Cage 会话沿用原生模型和思考强度' });
     if (model && dshTargets.includes(target)) return answer(400, { error: 'model_unsupported', message: 'DSH 端暂不支持新建时覆盖模型' });
     if (invalidHostIds(body)) return answer(400, { error: 'invalid_host_id', message: 'Antigravity 对话 ID 格式无效' });
     if ((body.title !== undefined && (typeof body.title !== 'string' || body.title.length > 120))
@@ -350,7 +353,7 @@ export async function startSidecar({
       return answer(400, { error: 'invalid_create', message: '标题或首条消息格式无效' });
     }
     const prompt = body.prompt?.trim() ? body.prompt : undefined;
-    if (!prompt && !dshTargets.includes(target)) {
+    if (!prompt && !optionalTargets.includes(target)) {
       return answer(400, { error: 'initial_prompt_required', message: creationMessages.initial_prompt_required });
     }
     const title = body.title?.trim() || [...(prompt?.trim().split(/\r?\n/, 1)[0] ?? '')].slice(0, 36).join('') || '新会话';
@@ -369,10 +372,11 @@ export async function startSidecar({
       await updatePreference(key, prior => pairConversation(prior, conversationId, clock()));
       fillPairTitle(key, conversationId);
     }
-    if (prompt !== undefined && result.promptDelivery?.result !== 'not_sent') {
+    if (prompt !== undefined && (cageTargets.includes(target)
+      ? result.promptDelivery?.result === 'accepted' : result.promptDelivery?.result !== 'not_sent')) {
       await commit(recordDispatch(state, {
         action: 'create', target, sessionId: result.sessionId, workspacePath: result.workspacePath, tracking: true,
-        turnId: result.promptDelivery?.turnId, beforeTurnId: result.promptDelivery?.beforeTurnId
+        turnId: result.promptDelivery?.turnId, beforeTurnId: result.promptDelivery?.beforeTurnId, receipt: result.promptDelivery?.receipt
       }, clock()));
     }
     heartbeat.nudge(target);
@@ -429,7 +433,7 @@ export async function startSidecar({
       if (request.method === 'GET' && url.pathname === '/api/projects') {
         const target = url.searchParams.get('target');
         if (!isTarget(target) || !adapters[target]) return answer(400, { error: 'invalid_target', message: '请选择已配置的目标端' });
-        const supportsModel = !dshTargets.includes(target);
+        const supportsModel = !optionalTargets.includes(target);
         const [projects, catalog] = await Promise.all([
           listProjects(target), supportsModel ? listModels(target) : combineCodexCatalog(null, [])
         ]);

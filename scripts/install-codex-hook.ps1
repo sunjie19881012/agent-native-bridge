@@ -14,14 +14,14 @@ $ErrorActionPreference = 'Stop'
 $profileDirectory = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
 if (-not $CodexHome) { $CodexHome = Join-Path $profileDirectory '.codex' }
 if (-not $HookPath) {
-    $HookPath = Join-Path $profileDirectory '.gemini/config/plugins/agy-native-bridge/src/hooks/codex-pipe-hook.mjs'
+    $HookPath = Join-Path $profileDirectory '.gemini/config/plugins/agent-native-bridge/src/hooks/codex-pipe-hook.mjs'
 }
 $CodexHome = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CodexHome)
 $HookPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($HookPath)
 $file = Join-Path $CodexHome 'hooks.json'
-if (-not $PSCmdlet.ShouldProcess($file, "$Action AGY指挥中心管道发现 Hook")) { return }
+if (-not $PSCmdlet.ShouldProcess($file, "$Action Agent指挥中心管道发现 Hook")) { return }
 
-$ownedCommand = '[/\\]codex-pipe-hook\.mjs" --agy-native-bridge-hook$'
+$ownedCommand = '[/\\]codex-pipe-hook\.mjs" --(?:agent|agy)-native-bridge-hook$'
 $exists = Test-Path -LiteralPath $file -PathType Leaf
 if ($exists) {
     $original = [System.IO.File]::ReadAllText($file)
@@ -43,7 +43,7 @@ if ($Action -eq 'Install') {
     if (-not (Test-Path -LiteralPath $HookPath -PathType Leaf)) { throw "Hook 脚本不存在，路径为 $HookPath" }
     $handler = [ordered]@{
         type = 'command'
-        command = 'node "' + $HookPath + '" --agy-native-bridge-hook'
+        command = 'node "' + $HookPath + '" --agent-native-bridge-hook'
         async = $true
         timeout = 6
     }
@@ -99,12 +99,12 @@ foreach ($eventName in @('SessionStart', 'UserPromptSubmit')) {
 
 if (-not $changed) { return }
 New-Item -ItemType Directory -Path $CodexHome -Force | Out-Null
-$temporary = Join-Path $CodexHome ('.agy-native-bridge.' + [guid]::NewGuid() + '.tmp')
+$temporary = Join-Path $CodexHome ('.agent-native-bridge.' + [guid]::NewGuid() + '.tmp')
 $json = (ConvertTo-Json -InputObject $document -Depth 100) + [Environment]::NewLine
 [System.IO.File]::WriteAllText($temporary, $json, [System.Text.UTF8Encoding]::new($false))
 if ($exists) {
     if ([System.IO.File]::ReadAllText($file) -cne $original) { throw 'hooks.json 刚被其他程序更新，请重新执行。' }
-    $backup = $file + '.agy-native-bridge.' + [guid]::NewGuid() + '.bak'
+    $backup = $file + '.agent-native-bridge.' + [guid]::NewGuid() + '.bak'
     [System.IO.File]::Replace($temporary, $file, $backup)
     Write-Output "旧版 hooks.json 备份在 $backup。"
 } else {

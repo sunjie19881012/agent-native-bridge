@@ -1,6 +1,6 @@
-# AGY指挥中心
+# Agent指挥中心
 
-AGY指挥中心（仓库与命令名 `agy-native-bridge`）可在 Antigravity 中查看 Windows 本机和 101 Ubuntu 上的原生 Codex 及已配置的 DSH 会话，读取公开问答、派发任务或新建会话。101 默认通过 SSH 连接 Codex 桌面管道，每次工具调用结束后释放连接。审批在原窗口处理，模型和思考强度默认沿用原生设置。
+Agent指挥中心（插件 ID 和命令 `agent-native-bridge`）可在 Antigravity 中查看 Windows 和 101 的 Codex、DSH 以及 Super-Cage Claude 原生会话，读取公开问答、派发任务或新建会话。101 默认通过 SSH 连接 Codex 桌面管道。Cage 的工具审批在 Cage 网页处理。
 
 ## 离线验收
 
@@ -15,18 +15,20 @@ npm test
 
 ## 验收后安装
 
-1. 在 Windows、macOS 或 Linux 执行 `npx -y github:sunjie19881012/agy-native-bridge`。本地检出也可用 `node bin/install.mjs` 或 PowerShell 7 的 `pwsh -File .\scripts\install.ps1`。默认写入 `~/.gemini/config/plugins/agy-native-bridge`，Antigravity 从 `mcp_config.json` 启动 stdio Server，Sidecar 提供「AGY指挥中心」侧栏。
+1. 在 Windows、macOS 或 Linux 执行 `npx -y github:sunjie19881012/agy-native-bridge`。本地检出也可用 `node bin/install.mjs` 或 PowerShell 7 的 `pwsh -File .\scripts\install.ps1`。默认写入 `~/.gemini/config/plugins/agent-native-bridge`，Antigravity 从 `mcp_config.json` 启动 stdio Server，Sidecar 提供「Agent指挥中心」侧栏。
 2. Windows 本机与 101 均支持免 Hook 自动发现：Windows 直接扫描活动 `\\.\pipe\codex-app-tools-*` 管道与最新 rollout 会话，重载 Antigravity 后即可开箱即用。
 3. **可选（多窗口固定提示）**：若同时开启多个 Codex 桌面窗口并希望按窗口写提示文件，可执行 `pwsh -File .\scripts\install-codex-hook.ps1`（合并用户级 `hooks.json` 并自动备份，用 `-Action Uninstall` 卸载），然后在 Codex 桌面端启用并信任该 Hook 即可写入 `win-codex-pipe.json`（若指向旧管道会自动回退到活动管道）。
-4. 重载 Antigravity 后，可在右侧边栏「AGY指挥中心」或通过 `bridge_list`、`bridge_status`、`bridge_read` 查看会话。真机派发与中断只使用用户指定的专用测试会话。
+4. 重载 Antigravity 后，可在右侧边栏「Agent指挥中心」或通过 `bridge_list`、`bridge_status`、`bridge_read` 查看会话。真机派发与中断只使用用户指定的专用测试会话。
 
 Codex 用户级 Hook 的文件路径和信任流程见 [Codex Hooks 文档](https://developers.openai.com/codex/hooks)。
 
-安装器支持 `--dir <path>`，也可用 `ANTIGRAVITY_PLUGIN_DIR` 设置目标目录。`--dry-run` 预览，`--skip-npm` 跳过依赖安装，`--uninstall` 卸载插件。升级和卸载保留 `~/.gemini/config/agy-native-bridge/` 下的配置和偏好。
+安装器支持 `--dir <path>`，也可用 `ANTIGRAVITY_PLUGIN_DIR` 设置目标目录。`--dry-run` 预览，`--skip-npm` 跳过依赖安装，`--uninstall` 卸载插件。升级和卸载保留 `~/.gemini/config/agent-native-bridge/` 下的配置和偏好。
 
 ## 本机配置
 
-状态目录默认是 %USERPROFILE%\.gemini\config\agy-native-bridge。设置 AGY_NATIVE_BRIDGE_HOME 时，Hook 和 MCP 进程需使用同一个目录。目录中的 config.json 可省略。下面列出可覆盖的字段，workspaces 用于固定指定会话的工作区。
+状态目录默认是 `%USERPROFILE%\.gemini\config\agent-native-bridge`。`AGENT_NATIVE_BRIDGE_HOME` 优先，兼容旧的 `AGY_NATIVE_BRIDGE_HOME`。Hook、MCP 和 Sidecar 需使用同一目录。首次安装时，默认新状态目录缺失才会从旧目录复制 `config.json`、`prefs.json` 和 `preferences.json`。旧插件和旧状态目录可用于回滚。
+
+下面列出可覆盖的字段。`workspaces` 用于固定指定会话的工作区。
 
 ~~~json
 {
@@ -54,6 +56,18 @@ Windows 的 `sessionsRoot` 默认取 `CODEX_HOME` 下的 `sessions`，省略 `CO
 
 显式 daemon 模式下，remote.socketPath 默认取 /home/user/.codex/app-server-control/app-server-control.sock。
 
+### Cage Claude
+
+Windows 需要能通过 WSL 访问已更新并解锁的 Super-Cage。`cage.cage-claude` 是可选配置，填写已获授权的 WSL 项目绝对路径和专用凭据 JSON 路径。凭据由 Cage 工作台所有者签发，只授予对应项目的桥接托管会话访问权。留空或省略 `cage` 时无需 WSL。
+
+- `wslDistro` 可指定发行版。省略时使用 WSL 默认发行版。
+- `cageBin` 默认 `/home/jay/.claude-cage-wsl/bin/cage`。单次请求超时默认 20 秒。
+- `maxSendsPer5h` 默认 10 次，可设置 1 至 200。限频和发送编号保存在本机状态目录的 `cage-dispatch.sqlite`。
+- `killSwitchPath` 可指向 Windows 或 WSL 的绝对路径。文件存在时阻止桥接写操作。
+- `approvalTimeoutMs` 默认 15 分钟。超时提醒一次并停止该轮的高频详情轮询和自动跟进。
+
+配置模板见 [config.example.json](configs/config.example.json)。启用步骤见 [办公室与家里电脑配置](docs/MULTI-MACHINE.md)。
+
 ## 工具
 
 | 工具 | 使用方法 |
@@ -65,7 +79,9 @@ Windows 的 `sessionsRoot` 默认取 `CODEX_HOME` 下的 `sessions`，省略 `CO
 | bridge_interrupt | 必填 expectedWorkspace 和 expectedTurnId。显式 daemon 模式能停止仍处于 active 且匹配的轮次。Windows 和 101 默认桌面管道返回 delivery_mode_unsupported。 |
 | bridge_create | 传 target、workspacePath 和 title，可选 prompt。桌面 Codex 需要唯一匹配的本地项目，部分版本要求首条消息。DSH 需要同工作区已有会话。新建后在原窗口核对模型、思考强度和审批策略。 |
 
-目标为 `win-codex`、`101-codex` 和已配置的 `win-dsh`、`101-dsh`。默认列表包含全部已启用目标。显式调用未配置的 DSH 目标会返回 `DSH_NOT_CONFIGURED`。DSH 中断与显式 daemon 模式一样需要确认当前轮次。
+目标为 `win-codex`、`101-codex` 以及已配置的 `win-dsh`、`101-dsh`、`cage-claude`。默认列表包含全部已启用目标。显式调用未配置的可选目标会返回 `DSH_NOT_CONFIGURED` 或 `CAGE_NOT_CONFIGURED`。
+
+Cage 新建可省略首条消息，模型、思考强度和原生标题由 Cage 管理。`receipt` 的 `accepted`、`received` 和 `completed` 分别表示 Cage 已受理、消息已进入原会话、该轮已结束。`waiting_approval` 交给用户在 Cage 网页处理。收到 `unknown` 时用 `bridge_read` 核对 `operationId` 或 `requestId`。
 
 `bridge_create` 和 `bridge_send` 支持可选的 `thinking`、`model`。仅在显式提供且桌面 Codex 声明支持相应参数时传给原生工具。
 
@@ -108,7 +124,7 @@ reconcile 只在原生用户消息中查找完全相同的 clientId。历史未�
 
 顶栏铃铛右侧的主题按钮支持跟随系统、深色和浅色，默认跟随系统。主题保存在本机侧栏偏好中，重新打开时先使用本地缓存，随后与 Sidecar 同步。
 
-重载 Antigravity 后，在辅助侧栏打开「AGY指挥中心」。侧栏监控刚派发的任务、`workspaces` 中固定的会话、当前活动会话和星标会话。已配置多个目标端时，可通过 Tab 筛选。仅看当前对话时直接展示跨端配对会话。
+重载 Antigravity 后，在辅助侧栏打开「Agent指挥中心」。侧栏监控刚派发的任务、`workspaces` 中固定的会话、当前活动会话和星标会话。已配置多个目标端时，可通过 Tab 筛选。仅看当前对话时直接展示跨端配对会话。
 
 常规列表隐藏其他对话已绑定的会话，待审批会话仍展示并提醒。在「全部」视图按标题、工作区路径或 `sessionId` 模糊搜索时，可以找到这些绑定会话和超出列表展示上限的会话。每端直接展示 8 条近期会话，可一键绑定、复制引用或展开。其余会话可打开「更多近期会话」查看。
 

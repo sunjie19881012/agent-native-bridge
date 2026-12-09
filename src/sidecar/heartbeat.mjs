@@ -10,7 +10,8 @@ export function busy(state) {
 
 export function intervalFor(targets) {
   const rows = Object.values(targets);
-  if (rows.some(row => row.reachable && row.sessions.some(session => busy(session.state)))) return heartbeatMs.active;
+  if (rows.some(row => row.reachable && row.sessions.some(session => !session.approvalTimedOut
+    && (busy(session.state) || session.target === 'cage-claude' && session.tracking)))) return heartbeatMs.active;
   return rows.length && rows.every(row => row.failures >= 2) ? heartbeatMs.offline : heartbeatMs.idle;
 }
 

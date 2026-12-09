@@ -6,6 +6,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { setImmediate as flush } from 'node:timers/promises';
 import test from 'node:test';
+import { BridgeError } from '../src/shared/errors.mjs';
 import { sendHostMessage } from '../src/sidecar/auto-read.mjs';
 import { listRunningConversations, readConversationInfo, readConversationTitle } from '../src/sidecar/conversation-title.mjs';
 import { recentUnreadMs } from '../src/sidecar/heartbeat.mjs';
@@ -353,9 +354,9 @@ test('Sidecar 声明是 AUX_PANE，HTTP 服务保护运行时、状态和偏好'
   assert.deepEqual(manifest.args, ['entry.mjs']);
   assert.equal(manifest.has_web_ui, true);
   assert.equal(manifest.restart_policy, 'always');
-  assert.equal(manifest.display_name, 'AGY指挥中心');
-  assert.equal(manifest.ui_config.display_name, 'AGY指挥中心');
-  assert.equal(manifest.ui_config.views[0].title, 'AGY指挥中心');
+  assert.equal(manifest.display_name, 'Agent指挥中心');
+  assert.equal(manifest.ui_config.display_name, 'Agent指挥中心');
+  assert.equal(manifest.ui_config.views[0].title, 'Agent指挥中心');
   assert.equal(manifest.ui_config.views[0].entrypoint, 'SIDECAR_UI_ENTRYPOINT_AUX_PANE');
 
   const f = await fixture(t);
@@ -366,8 +367,8 @@ test('Sidecar 声明是 AUX_PANE，HTTP 服务保护运行时、状态和偏好'
   assert.ok(runtime.updatedAt);
   const page = await f.request('GET', '/');
   assert.equal(page.status, 200);
-  assert.match(page.body, /<title>AGY指挥中心<\/title>/);
-  assert.match(page.body, /<h1>AGY指挥中心<\/h1>/);
+  assert.match(page.body, /<title>Agent指挥中心<\/title>/);
+  assert.match(page.body, /<h1>Agent指挥中心<\/h1>/);
   assert.match(page.body, /prefers-color-scheme: dark/);
   assert.doesNotThrow(() => new Function(page.body.split('<script>')[1].split('</script>')[0]));
   assert.equal((await f.request('GET', '/api/state', undefined, { 'X-Sidecar-Token': 'wrong' })).status, 401);
@@ -475,6 +476,42 @@ test('Sidecar 只探测配置的 DSH 端，丢弃未配置目标的残留快照�
   assert.equal(result.status, 202);
   await flush();
   assert.ok(f.files.get('state.json').targets[configuredDsh].sessions[0].tracking);
+});
+
+test('Sidecar 对 Cage 显示待解锁、放行空会话新建并传递上次审批状态', async t => {
+  const cage = 'cage-claude';
+  const samples = [];
+  let locked = true;
+  const workspace = '/home/jay/cage/projects/myWork';
+  const row = { target: cage, sessionId: 'cage-fixture', workspacePath: workspace, state: 'waiting_approval',
+    activeTurnId: 'cage-turn', latestTurn: { id: 'cage-turn', status: 'inProgress' }, approval: { tool: 'Bash', preview: true } };
+  const f = await fixture(t, {}, cage, { adapterMethods: { [cage]: {
+    async heartbeat(options) {
+      samples.push(options);
+      if (locked) throw new BridgeError('CAGE_LOCKED', 'fixture locked');
+      return { sessions: [row], catalog: [row] };
+    },
+    async projects() { return [{ path: workspace }]; },
+    async create({ prompt, workspacePath, title }) {
+      assert.equal(prompt, undefined);
+      return { result: 'created', target: cage, sessionId: row.sessionId, workspacePath, title };
+    }
+  } } });
+  const first = await f.request('POST', '/api/refresh?reason=manual', {});
+  assert.equal(first.body.targets[cage].reachable, false);
+  assert.equal(first.body.targets[cage].error.code, 'CAGE_LOCKED');
+  locked = false;
+  await f.request('POST', '/api/refresh?reason=manual', {});
+  const second = await f.request('POST', '/api/refresh?reason=manual', {});
+  assert.equal(second.body.targets[cage].sessions[0].state, 'waiting_approval');
+  assert.equal(samples.at(-1).previousSessions[0].approval.tool, 'Bash');
+  const projects = (await f.request('GET', '/api/projects?target=' + cage)).body;
+  assert.equal(projects.supportsModel, false);
+  assert.equal(projects.requiresPrompt, false);
+  assert.equal(projects.projects[0].path, workspace);
+  const created = await f.request('POST', '/api/create', { target: cage, title: '独立会话', workspacePath: workspace });
+  assert.equal(created.status, 200);
+  assert.equal(created.body.created.sessionId, row.sessionId);
 });
 
 
@@ -1050,10 +1087,11 @@ test('方案 A 图标在插件清单、安装文件、favicon 和顶栏中保持
   assert.match(logo, /id="nbBridgeGrad"[\s\S]+stop-color="#2dd4bf"[\s\S]+stop-color="#60a5fa"/);
   const plugin = JSON.parse(read('plugin.json'));
   assert.equal(plugin.logo, 'logo.svg');
-  assert.equal(plugin.name, 'agy-native-bridge');
-  assert.equal(plugin.displayName, 'AGY指挥中心');
-  assert.match(read('src/sidecar/server.mjs'), /ShowBalloonTip\(4500, "AGY指挥中心",/);
-  assert.match(read('scripts/install.ps1'), /\$files = @\([^\r\n]+'logo\.svg'/);
+  assert.equal(plugin.name, 'agent-native-bridge');
+  assert.equal(plugin.displayName, 'Agent指挥中心');
+  assert.match(read('src/sidecar/server.mjs'), /ShowBalloonTip\(4500, "Agent指挥中心",/);
+  assert.match(read('scripts/install.ps1'), /bin\/install\.mjs/);
+  assert.match(read('bin/install.mjs'), /const files = \[[^\r\n]+'logo\.svg'/);
   const html = read('src/sidecar/ui.html');
   const favicon = html.match(/rel="icon"[^>]+href="data:image\/svg\+xml,([^"]+)"/);
   assert.ok(favicon);
@@ -1094,8 +1132,8 @@ async function panelFixture(snapshot, conversationId, { systemDark = false, cach
   const get = id => nodes.get(id);
   get('create-panel').hidden = true;
   const requests = [];
-  const storage = new Map(cachedTheme ? [['agy-native-bridge.theme', cachedTheme]] : []);
-  const draftStorageKey = 'agy-native-bridge.draft-pairs';
+  const storage = new Map(cachedTheme ? [['agent-native-bridge.theme', cachedTheme]] : []);
+  const draftStorageKey = 'agent-native-bridge.draft-pairs';
   const sessionStorage = new Map(savedDrafts === undefined ? [] : [[draftStorageKey, JSON.stringify(savedDrafts)]]);
   const media = { matches: systemDark, addEventListener(name, fn) { this[name] = fn; } };
   const events = {};
@@ -1820,7 +1858,7 @@ test('主题使用本地缓存首帧和 Sidecar 权威值，三态切换即时�
     } });
   const toggle = f.get('theme-toggle');
   const icon = () => toggle.children[0];
-  const cacheKey = 'agy-native-bridge.theme';
+  const cacheKey = 'agent-native-bridge.theme';
   assert.equal(f.startupTheme, 'dark');
   assert.equal(f.theme(), undefined);
   assert.equal(f.storage.get(cacheKey), 'auto');

@@ -1,5 +1,23 @@
 # 办公室与家里电脑配置
 
+## 从旧插件切换到 Agent指挥中心
+
+以下步骤在获准切换的维护窗口执行。旧插件安装目录和状态目录可保留用于回滚。
+
+1. 在源码目录运行 `node bin/install.mjs --dry-run` 确认目标为 `%USERPROFILE%\.gemini\config\plugins\agent-native-bridge`，然后运行 `pwsh -File .\scripts\install.ps1`。安装器会在默认新状态目录尚不存在时复制旧配置和偏好。
+2. 在 Cage 工作台解锁后，以所有者身份签发一个仅限 myWork 的桥接凭据。以下为 Windows PowerShell 示例。输出文件需使用尚未存在的路径，并留在 WSL 私有目录。
+
+~~~powershell
+wsl --distribution Ubuntu-26.04 --exec mkdir -p -m 700 /home/jay/.claude-cage-wsl/private
+'{"project":"/home/jay/cage/projects/myWork"}' |
+  wsl --distribution Ubuntu-26.04 --exec /home/jay/.claude-cage-wsl/bin/cage agent request POST /api/agent/bridge/credentials --scope local --config /home/jay/.claude-cage-wsl/config.json --input - --output /home/jay/.claude-cage-wsl/private/agent-native-bridge.json
+~~~
+
+3. 把 [配置模板](../configs/config.example.json) 中的 `cage.cage-claude` 合并到新状态目录的 `config.json`，按实际 WSL 发行版、项目和凭据路径调整。若宿主仍设置了旧的 `AGY_NATIVE_BRIDGE_HOME`，为新插件与新 Hook 设置统一的 `AGENT_NATIVE_BRIDGE_HOME` 并指向新状态目录。
+4. 如果已安装 Codex 用户级管道 Hook，运行 `pwsh -File .\scripts\install-codex-hook.ps1` 更新其指向，随后在 Codex 信任新路径。该命令保留其他 Hook 并备份旧配置。
+5. 在 Antigravity 禁用旧插件注册并启用 `agent-native-bridge`，再重载插件。两个插件都注册 `native-bridge`，应在同一次切换中只启用新版。
+6. 用 `bridge_list(target="all", fresh=true)` 核对原目标和 `cage-claude`。在桥接专用会话验证空会话派单和网页上的拒绝、允许。若需回滚，切回旧插件注册，再恢复原 Codex Hook 备份及旧状态目录的环境变量。
+
 两台电脑分别配置本机 Codex、Antigravity 和 SSH。只要连接的是同一个 101 用户，两台电脑看到的是同一组 101 原生会话。Windows 会话、星标、隐藏和 Sidecar 缓存保存在各自电脑。
 
 ## 配置与安装
@@ -15,7 +33,7 @@
    ~~~
 
 2. 用 `ssh -T -o BatchMode=yes codex-101 true` 检查非交互登录。在 101 保持相同用户的 Codex 桌面进程运行。默认传输 `desktop-pipe` 会发现最新存活的桌面 Socket，并从该用户的 Codex 历史提取真实调用会话 UUID。
-3. 在每台电脑的 `%USERPROFILE%\.gemini\config\agy-native-bridge\config.json` 中填本机配置。可以从 [配置模板](../configs/config.example.json) 复制并调整 `win.sessionsRoot`、`remote.sshTarget`。删除未使用的 DSH 配置项，也可省略整个 `dsh`。`workspaces` 按目标记录会话 ID 和对应的绝对工作区路径。
+3. 在每台电脑的 `%USERPROFILE%\.gemini\config\agent-native-bridge\config.json` 中填本机配置。可以从 [配置模板](../configs/config.example.json) 复制并调整 `win.sessionsRoot`、`remote.sshTarget`。删除未使用的 DSH 配置项，也可省略整个 `dsh`。`workspaces` 按目标记录会话 ID 和对应的绝对工作区路径。
 4. 待验收允许安装后，在各台电脑的项目目录运行 `pwsh -File .\scripts\install.ps1`，重载 Antigravity，再运行 `pwsh -File .\scripts\doctor.ps1`。远端的一次性守望程序由插件按需启动。
 
 ## 101 微信提醒

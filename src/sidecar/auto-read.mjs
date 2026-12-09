@@ -71,6 +71,10 @@ function reference(event) {
 }
 
 function approvalMessage(event) {
+  if (event.kind === 'approval_timeout') return '【Cage 网页审批等待超时】\n' + reference(event)
+    + '\n本轮自动跟进已停止。请在 Cage 网页查看并处理审批。';
+  if (event.target === 'cage-claude') return '【Cage 网页等待审批】\n' + reference(event)
+    + '\n请提醒老板在 Cage 网页处理本轮审批，处理前暂停派发。';
   return '【原会话等待审批】\n' + reference(event)
     + '\n请提醒老板到原窗口确认。当前轮次需要人工审批，请停止后续派发。';
 }
@@ -133,7 +137,8 @@ export function createAutoRead({ getPreference, updatePreference, read, sendMess
 
   async function deliver(key, job) {
     const { event, run, tag } = job;
-    const approval = event.kind === 'waiting_approval';
+    const timedOut = event.kind === 'approval_timeout';
+    const approval = event.kind === 'waiting_approval' || timedOut;
     let messages = [];
     if (!approval) {
       try { messages = readPublicTurn(await read(event.target, event.sessionId, { limit: 20, maxChars }), event); }
@@ -156,7 +161,8 @@ export function createAutoRead({ getPreference, updatePreference, read, sendMess
       destination = binding(preference.autoReadConversationId, preference.autoReadProjectId);
       return {
         ...preference, autoReadError: null, autoReadHistory: [...readHistory(preference), tag],
-        ...(approval ? { lastAutoReadApprovalTurnId: event.turnId } : {
+        ...(approval ? { lastAutoReadApprovalTurnId: event.turnId,
+          ...(timedOut && { autoRead: false, autoReadError: 'Cage 网页审批等待超时，自动跟进已停止' }) } : {
           lastAutoReadTurnId: event.turnId, autoReadAt: clock(), autoReadCount: count,
           ...(count >= limit && { autoRead: false, autoReadLimitReached: true })
         })
@@ -164,7 +170,7 @@ export function createAutoRead({ getPreference, updatePreference, read, sendMess
     });
     const current = getPreference(key);
     if (!destination || stopped || current.autoReadRunId !== run || current.hidden
-        || (!current.autoRead && !(count === limit && current.autoReadLimitReached))) return;
+        || (!current.autoRead && !timedOut && !(count === limit && current.autoReadLimitReached))) return;
     const message = approval ? approvalMessage(event) : terminalMessage(event, count, limit, messages);
     try {
       await sendMessage(destination.conversationId, message, { projectId: destination.projectId });
@@ -184,7 +190,7 @@ export function createAutoRead({ getPreference, updatePreference, read, sendMess
     if (!lane.queue.length) { sessions.delete(key); return; }
     if (paused()) return;
     const dueIn = Number.isFinite(preference.autoReadAt) ? preference.autoReadAt + cooldownMs - clock() : 0;
-    const index = lane.queue.findIndex(job => job.event.kind === 'waiting_approval' || dueIn <= 0);
+    const index = lane.queue.findIndex(job => ['waiting_approval', 'approval_timeout'].includes(job.event.kind) || dueIn <= 0);
     if (index === -1) {
       lane.timer = timers.setTimeout(() => drain(key, lane), dueIn);
       return;
@@ -203,7 +209,8 @@ export function createAutoRead({ getPreference, updatePreference, read, sendMess
         if (typeof event.turnId !== 'string' || !event.turnId || !event.workspacePath) continue;
         const key = event.target + ':' + event.sessionId;
         const preference = getPreference(key);
-        const tag = (event.kind === 'waiting_approval' ? 'approval:' : 'terminal:') + event.turnId;
+        const tag = (event.kind === 'approval_timeout' ? 'approval-timeout:'
+          : event.kind === 'waiting_approval' ? 'approval:' : 'terminal:') + event.turnId;
         const job = { event, tag, run: preference.autoReadRunId };
         if (!eligible(preference, job)) continue;
         const lane = sessions.get(key) ?? { queue: [] };

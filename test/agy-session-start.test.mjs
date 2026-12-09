@@ -80,9 +80,9 @@ test('技能与规范均明确分工、视觉前置、本端例外和返修派�
   const skill = readFileSync(new URL('../skills/native-bridge/SKILL.md', import.meta.url), 'utf8');
   const spec = readFileSync(new URL('../SPEC.md', import.meta.url), 'utf8');
   const skillRules = skill.match(/## 协作窗口默认分工原则([\s\S]*?)(?=\r?\n## )/)?.[1];
-  const specRules = spec.match(/- \*\*默认分工\*\*：([\s\S]*?)(?=\r?\n- \*\*本地双会话接力\*\*)/)?.[1];
+  const specRules = spec.match(/- (当前 Antigravity 对话已配对[\s\S]*?)(?=\r?\n- \*\*本地双会话接力\*\*)/)?.[1];
   for (const rules of [skillRules, specRules]) {
-    assert.match(rules, /已配对 Codex 或 DSH.*用户指定了协作窗口.*具体执行类工作默认交给协作窗口/);
+    assert.match(rules, /已配对 Codex、DSH 或 Cage Claude.*用户指定了协作窗口.*具体执行类工作默认交给协作窗口/);
     for (const work of ['大范围源码阅读与检索', '日志排查', '配置与文档梳理', '脚本执行', '代码改动和自测']) {
       assert.ok(rules.includes(work), work);
     }
@@ -96,7 +96,7 @@ test('技能与规范均明确分工、视觉前置、本端例外和返修派�
 
 test('Antigravity Hook 的实际命令找不到状态时输出空 JSON，doctor 执行真实本地 MCP 握手', () => {
   const hooks = JSON.parse(readFileSync(new URL('../hooks.json', import.meta.url), 'utf8'));
-  const hook = hooks['agy-native-bridge'].SessionStart[0];
+  const hook = hooks['agent-native-bridge'].SessionStart[0];
   assert.equal(hook.timeout, 2);
   assert.match(hook.command, /^node -e ".+"$/);
   const childEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^ANTIGRAVITY_/i.test(key)));

@@ -1,19 +1,21 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
+import { constants } from 'node:fs';
 import { copyFile, lstat, mkdir, readdir, readFile, realpath, rename, rm } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const name = 'agy-native-bridge';
-const displayName = 'AGY指挥中心';
+const name = 'agent-native-bridge';
+const legacyName = 'agy-native-bridge';
+const displayName = 'Agent指挥中心';
 const source = fileURLToPath(new URL('../', import.meta.url));
 const files = ['plugin.json', 'README.md', 'package.json', 'package-lock.json', 'logo.svg', 'mcp_config.json', 'hooks.json',
-  'scripts/doctor.ps1', 'scripts/101-turn-watcher.mjs', 'scripts/101-local-relay.mjs', 'bin/install.mjs'];
+  'scripts/doctor.ps1', 'scripts/install-codex-hook.ps1', 'scripts/101-turn-watcher.mjs', 'scripts/101-local-relay.mjs', 'bin/install.mjs'];
 const trees = ['src', 'skills', 'sidecars', 'configs', 'docs'];
 const installArgs = ['install', '--ignore-scripts', '--omit=dev', '--omit=optional', '--no-audit', '--no-fund', '--update-notifier=false'];
-const usage = '用法: agy-native-bridge [--dir <path>] [--dry-run] [--skip-npm] [--uninstall] [--help|-h]';
+const usage = '用法: agent-native-bridge [--dir <path>] [--dry-run] [--skip-npm] [--uninstall] [--help|-h]';
 
 function parseArgs(args) {
   const options = {};
@@ -70,6 +72,23 @@ async function* treeFiles(relative) {
   }
 }
 
+async function migrateState(config) {
+  const next = path.join(config, name);
+  const legacy = path.join(config, legacyName);
+  if (await statOrMissing(next) || !(await statOrMissing(legacy))?.isDirectory()) return;
+  const files = [];
+  for (const file of ['config.json', 'prefs.json', 'preferences.json']) {
+    if ((await statOrMissing(path.join(legacy, file)))?.isFile()) files.push(file);
+  }
+  if (!files.length) return;
+  try { await mkdir(next, { mode: 0o700 }); }
+  catch (error) { if (error.code === 'EEXIST') return; throw error; }
+  for (const file of files) {
+    await copyFile(path.join(legacy, file), path.join(next, file), constants.COPYFILE_EXCL);
+  }
+  console.log('已复制旧指挥中心的配置和偏好到 ' + next + '。');
+}
+
 function installNpm(directory) {
   const options = { cwd: directory, stdio: 'inherit', windowsHide: true };
   const npm = process.env.npm_execpath;
@@ -92,7 +111,8 @@ async function run(args, env) {
   const requested = path.resolve(options.directory ?? env.ANTIGRAVITY_PLUGIN_DIR ?? path.join(config, 'plugins', name));
   if ((await statOrMissing(requested))?.isSymbolicLink()) throw new Error('插件目录必须是普通目录。');
   const directory = await canonical(requested);
-  const protectedPaths = [source, path.join(config, name), env.AGY_NATIVE_BRIDGE_HOME].filter(Boolean);
+  const protectedPaths = [source, path.join(config, name), path.join(config, legacyName),
+    path.join(config, 'plugins', legacyName), env.AGENT_NATIVE_BRIDGE_HOME, env.AGY_NATIVE_BRIDGE_HOME].filter(Boolean);
   for (const protectedPath of protectedPaths) {
     const absolute = await canonical(path.resolve(protectedPath));
     if (inside(directory, absolute) || inside(absolute, directory)) throw new Error('插件路径与源码或用户配置目录重叠。');
@@ -135,6 +155,7 @@ async function run(args, env) {
     }
   }
   if (!options.skipNpm) installNpm(directory);
+  await migrateState(config);
   console.log(displayName + '已同步到 ' + directory + '。');
 }
 

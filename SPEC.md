@@ -1,6 +1,6 @@
-# AGY指挥中心工程规格书（Codex 施工基准）
+# Agent指挥中心工程规格书（Codex 施工基准）
 
-> 本文档是 AGY指挥中心的工程规格书，仓库名为 `agy-native-bridge`，面向执行开发的本机 Codex（P1 → P5 分阶段实现）。所有协议细节、路径、工具契约、安全护栏和纪律均已核实并写明，请先通读后再动手编码。
+> 本文档是 Agent指挥中心的工程规格书，仓库名为 `agent-native-bridge`，面向执行开发的本机 Codex（P1 → P5 分阶段实现）。所有协议细节、路径、工具契约、安全护栏和纪律均已核实并写明，请先通读后再动手编码。
 
 ---
 
@@ -24,11 +24,11 @@
 | P1 首批接入范围 | **双端 Codex**：Windows 本机 Codex + 101 Ubuntu Codex（DSH 留到 P3） |
 | Windows 本机管道发现 | **完全独立、零依赖旧协作台服务**的极简 Hook |
 | 心跳默认节奏 | • 有 `active` 或 `waiting_approval` 任务：**30 秒**<br>• 全空闲：**5 分钟**<br>• 窗口 / 侧边栏激活：**15 秒防抖刷新**<br>• 连续探测离线退避：**10 分钟**<br>• 动作后（派活/中断/新建）：**即时 + 第 5 秒 + 第 15 秒补探** |
-| 插件展示名 | AGY指挥中心 |
-| 仓库与插件标识 | `agy-native-bridge` |
+| 插件展示名 | Agent指挥中心 |
+| 仓库与插件标识 | `agent-native-bridge` |
 | 源码目录 | `<workspace>/projects/agy-native-bridge/` |
-| 插件安装目录 | `%USERPROFILE%\.gemini\config\plugins\agy-native-bridge\` |
-| 本地状态目录 | `%USERPROFILE%\.gemini\config\agy-native-bridge\` |
+| 插件安装目录 | `%USERPROFILE%\.gemini\config\plugins\agent-native-bridge\` |
+| 本地状态目录 | `%USERPROFILE%\.gemini\config\agent-native-bridge\` |
 | 分工模式 | 本机 Codex 按阶段编码 + 跑单测/离线自检；每个阶段结束后由用户与 Antigravity 验收，确认通过后再启动下一阶段 |
 
 ---
@@ -60,7 +60,7 @@
 - 核心适配器：`src/adapters/win-codex.mjs`、`src/adapters/win-pipe.mjs`、`src/adapters/desktop-codex.mjs`、`src/adapters/win-rollout.mjs`（大历史 `rollout-*.jsonl` 增量流式读取最终回答兜底）、`src/shared/conversation.mjs`（公开消息过滤、敏感字段脱敏、字符预算裁剪）。
 - Windows 免 Hook 自动发现 + 可选 Hook 提示（无本地常驻网关依赖）：
   - **默认免 Hook 自动发现（`win-codex.mjs`）**：启动连接时直接扫描本机 `\\.\pipe\`，匹配 `app-tools` 管道正则 `^\\\\\.\\pipe\\codex-app-tools-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$`（忽略大小写；不接受 `browser-use` 管道），并从 `win.sessionsRoot` 下最新修改的 `rollout-*-<uuid>.jsonl` 提取真实调用会话 UUID（也支持 `config.json` 可选配置 `win.callerThreadId`）；Codex 桌面端重启换管道后自动重连，无需强依赖 Hook。
-  - **可选极简 Hook 提示（`codex-pipe-hook.mjs`）**：当存在多窗口并配置启用 Hook 时，在 `SessionStart` / `UserPromptSubmit` 校验 `process.platform === 'win32'`、`CODEX_APP_TOOLS_PIPE_PATH` 合法且 `session_id`（与可选 `CODEX_THREAD_ID`）匹配后，原子写入 `%USERPROFILE%\.gemini\config\agy-native-bridge\win-codex-pipe.json`（仅 `{ endpoint, callerThreadId, updatedAt }`，不含正文、prompt 或凭据；支持 `AGY_NATIVE_BRIDGE_HOME` 隔离）。若发现文件指向旧失效管道，自动跳过并选用活动管道；非桌面场景静默退出。
+  - **可选极简 Hook 提示（`codex-pipe-hook.mjs`）**：当存在多窗口并配置启用 Hook 时，在 `SessionStart` / `UserPromptSubmit` 校验 `process.platform === 'win32'`、`CODEX_APP_TOOLS_PIPE_PATH` 合法且 `session_id`（与可选 `CODEX_THREAD_ID`）匹配后，原子写入 `%USERPROFILE%\.gemini\config\agent-native-bridge\win-codex-pipe.json`（仅 `{ endpoint, callerThreadId, updatedAt }`，不含正文、prompt 或凭据；支持 `AGY_NATIVE_BRIDGE_HOME` 隔离）。若发现文件指向旧失效管道，自动跳过并选用活动管道；非桌面场景静默退出。
   - **协议与白名单**：4 字节小端长度头 + UTF-8 JSON-RPC，工具白名单与 101 桌面管道一致。
 
 ### 3.3 Antigravity 插件与 Sidecar 结构
@@ -69,7 +69,7 @@
   - Antigravity 内置 `mcp_config.json` 支持 `${PLUGIN_ROOT}` 占位符解析插件路径。
 - Sidecar 侧边栏看板：`sidecars/native_bridge/sidecar.json`
   - 结构须包含 `command`、`args`、`has_web_ui: true`、`restart_policy: "always"`，以及 `ui_config.views[].entrypoint: "SIDECAR_UI_ENTRYPOINT_AUX_PANE"`（`path: "/"`）。
-  - Sidecar 启动时将本地监听地址/端口写入 `%USERPROFILE%\.gemini\config\agy-native-bridge\sidecar-runtime.json`（含 `port`、`pid`、`updatedAt`），供 MCP 发送 `/api/nudge`；通知失败静默降级，绝不影响派活主流程与返回结果。
+  - Sidecar 启动时将本地监听地址/端口写入 `%USERPROFILE%\.gemini\config\agent-native-bridge\sidecar-runtime.json`（含 `port`、`pid`、`updatedAt`），供 MCP 发送 `/api/nudge`；通知失败静默降级，绝不影响派活主流程与返回结果。
 
 ### 3.4 微信通知与 DSH Bridge
 - Server酱请求：POST `https://sctapi.ftqq.com/${SCT_KEY}.send`（表单字段 `title` / `desp` / `noip=1`，校验 `code === 0`），SendKey 由远端守望进程从本机读取。
@@ -120,7 +120,7 @@ projects/agy-native-bridge/
 │       ├── sidecar.json             # [P2] Antigravity Sidecar 声明
 │       └── entry.mjs                # [P2] 转调 ../../src/sidecar/server.mjs
 ├── scripts/
-│   ├── install.ps1                  # [P1] 同步插件到 ~/.gemini/config/plugins/agy-native-bridge 并安装依赖
+│   ├── install.ps1                  # [P1] 同步插件到 ~/.gemini/config/plugins/agent-native-bridge 并安装依赖
 │   ├── install-codex-hook.ps1       # [P1] 安全地向本机 Codex hooks 注册/卸载管道发现 Hook（幂等、保留既有 Hook）
 │   └── 101-turn-watcher.mjs         # [P3] 101 侧一次性完成/卡审批 Server酱提醒脚本
 └── test/
@@ -133,7 +133,7 @@ projects/agy-native-bridge/
     └── heartbeat.test.mjs           # [P2]
 ```
 
-> 运行时与工程文件分离：本地用户配置 `config.json`、管道发现缓存 `win-codex-pipe.json`、状态快照 `state.json` 全部放在 `%USERPROFILE%\.gemini\config\agy-native-bridge\`，不得污染插件安装目录或 Git 工作区。
+> 运行时与工程文件分离：本地用户配置 `config.json`、管道发现缓存 `win-codex-pipe.json`、状态快照 `state.json` 全部放在 `%USERPROFILE%\.gemini\config\agent-native-bridge\`，不得污染插件安装目录或 Git 工作区。
 
 ---
 
@@ -143,13 +143,13 @@ MCP 协议遵循 stdio JSON-RPC（兼容 `2024-11-05` / `2025-03-26` / `2025-11-
 
 ### 5.1 统一目标标识（`target`）
 - P1 支持：`'win-codex'` | `'101-codex'`（`bridge_list` 另外支持 `'all'`，默认 `'all'`）。
-- P3 扩展：`'win-dsh'` | `'101-dsh'`。
+- 可选目标为 `'win-dsh'`、`'101-dsh'` 和 `'cage-claude'`。
 - DSH 每端独立配置。未配置的目标不参加 `bridge_list(target="all")`、Sidecar 心跳和侧栏展示。显式调用时返回 `DSH_NOT_CONFIGURED`。
 
 ### 5.2 工具清单与输入输出规范
 
 #### 1. `bridge_list`（只读）
-- **输入**：`{ target?: 'all' | 'win-codex' | '101-codex' | 'win-dsh' | '101-dsh', fresh?: boolean, limit?: number }`
+- **输入**：`{ target?: 'all' | 'win-codex' | '101-codex' | 'win-dsh' | '101-dsh' | 'cage-claude', fresh?: boolean, limit?: number }`
 - **行为**：列出目标端最近/已加载原生会话。`fresh !== true` 时优先读 Sidecar 本地缓存（缓存有效上限为 **2 个当前心跳周期且最多 10 分钟**；P1 尚无 Sidecar 时直接实探）；`fresh === true` 强制实探并更新缓存。单端默认上限 30 条。
 - **返回字段**：`{ sampledAt, cacheAgeMs, stale, targets: { [target]: { reachable, error?, sessions: [{ target, sessionId, title, workspacePath, state, activeTurnId, activeFlags, updatedAt }] } } }`
 
@@ -247,7 +247,7 @@ MCP 协议遵循 stdio JSON-RPC（兼容 `2024-11-05` / `2025-03-26` / `2025-11-
 - **交付范围**：101 本地串行接力模板（不跨公网/内网、有最大返工轮次上限、完成发微信后退出），以及与既有协作服务的清晰分工文档。
 - **多窗口并行配对标识**：记录 Antigravity 对话 ID 与 Codex／DSH 会话的关联。在卡片上展示所属对话标题或自定义短标签，切换 Antigravity 窗口时自动高亮「当前对话」关联的会话，并提供「仅看当前对话」筛选。
 - **本地偏好**：`prefs.sessions[key]` 按会话记录 `pairedConversationId`、`pairedConversationTitle`、`pairLabel`、`pairedAt`。派发、新建及开启侧栏自动读取时自动关联，也支持在 `/api/prefs` 手动绑定、取消绑定或编辑标签。标题与标签清理控制字符并遮盖凭据，分别最多 80 和 32 字。宿主地址及令牌可用时，异步读取本机 `ConversationService/GetConversation`，3 秒超时，失败时显示标签或短 ID。手动配对独立于已授权的自动读取唤醒目标。
-- **默认分工**：当前 Antigravity 对话已配对 Codex 或 DSH，或用户指定了协作窗口时，具体执行类工作默认交给协作窗口，包括大范围源码阅读与检索、日志排查、配置与文档梳理、脚本执行、代码改动和自测。后续任务和返修统一用 `bridge_send` 交回同一协作窗口。
+- 当前 Antigravity 对话已配对 Codex、DSH 或 Cage Claude，或用户指定了协作窗口时，具体执行类工作默认交给协作窗口，包括大范围源码阅读与检索、日志排查、配置与文档梳理、脚本执行、代码改动和自测。后续任务和返修统一用 `bridge_send` 交回同一协作窗口。
   Antigravity 专注做大脑、轻量顺手活与验收：纯思考与输出任务（需求澄清、方案设计、问答分析、文案起草、评审决策），以及已定位清楚、只需改动几行的极简单微调在本端直接完成；其余仅在定向验收抽查（核对关键 diff 或测试结论）、用户明确要求本端直接动手或协作窗口缺乏所需环境、权限、工具时在本端操作。
   设计图、UI、网页布局、图片布局、视频剪辑等视觉与界面任务由 Antigravity 先确定设计样式、视觉规范与布局方案，协作窗口严格按规范落地。SessionStart 按当前对话注入简短分工提示，自动读取唤醒和技能同步该规则。
 - **本地双会话接力**：`scripts/101-local-relay.mjs` 在同一 Linux 主机校验两个独立原生会话的工作区，使用本机 Unix Socket，保持选定的桌面或显式 daemon 路径。串行派发和核对轮次，明确通过、达到返工上限、需审批、失败、中断、回执不明或超时时停止。默认最多 3 次返工，允许 1–10 次。单轮默认 15 分钟、上限 1 小时，总时限默认 2 小时、上限 8 小时。可选复用 Server酱，退出前最多通知一次。见 [本地双会话接力](docs/LOCAL-RELAY.md) 和 [平台分工](docs/PLATFORM-BOUNDARY.md)。
@@ -273,7 +273,7 @@ MCP 协议遵循 stdio JSON-RPC（兼容 `2024-11-05` / `2025-03-26` / `2025-11-
 
 ## 八、施工与安全纪律
 
-1. **作用域隔离**：只允许在 `agy-native-bridge` 仓库目录内新增/修改文件；严禁修改其他项目、中心服务、业务数据库或既有插件（安装脚本需由用户确认后再运行）。
+1. **作用域隔离**：只允许在 `agent-native-bridge` 仓库目录内新增/修改文件；严禁修改其他项目、中心服务、业务数据库或既有插件（安装脚本需由用户确认后再运行）。
 2. **禁止擅自提交**：写完代码后**严禁执行 `git commit` 或 `git push`**，必须等待用户 review 确认。
 3. **真机安全红线**：
    - 未经用户明确授权，**严禁向任何正在使用的 Codex 正式业务会话发测试消息**；

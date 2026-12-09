@@ -24,7 +24,7 @@ function quotaSummary(value, sampledAt) {
       resetsAt: Number.isFinite(row.resetsAt) ? row.resetsAt : null
     };
   }
-  return Object.keys(windows).length ? { sampledAt, windows } : null;
+  return Object.keys(windows).length ? { sampledAt: value.observedAt ?? sampledAt, windows } : null;
 }
 
 export function watchIds(row, fixed, { target, preferences = {} } = {}) {
@@ -35,7 +35,7 @@ export function watchIds(row, fixed, { target, preferences = {} } = {}) {
     .map(([key]) => key.slice(prefix.length));
   return [...new Set([
     ...Object.keys(fixed ?? {}),
-    ...row.sessions.filter(session => session.tracking || busy(session.state)).map(session => session.sessionId),
+    ...row.sessions.filter(session => !session.approvalTimedOut && (session.tracking || busy(session.state))).map(session => session.sessionId),
     ...watched
   ])];
 }
@@ -54,23 +54,26 @@ function mergeSession(prior, current, now, transitions) {
     : latest.id !== tracking.beforeTurnId || tracking.observedTurnId === latest.id);
   const priorTurn = prior?.latestTurn?.id ?? prior?.activeTurnId;
   const priorTurnMatches = busy(prior?.state) && (!priorTurn || priorTurn === latest?.id);
-  const finished = !isBusy && latest && ['completed', 'failed', 'interrupted'].includes(latest.status)
+  const finished = !isBusy && !prior?.approvalTimedOut && latest && ['completed', 'failed', 'interrupted'].includes(latest.status)
     && (matchedTracking || priorTurnMatches);
   const outcome = finished ? latest.status : isBusy ? null : prior?.outcome ?? null;
   let unread = prior?.unread ?? null;
-  const event = current.state === 'waiting_approval' && prior?.state !== 'waiting_approval'
+  const event = current.approvalTimedOut && !prior?.approvalTimedOut ? 'approval_timeout'
+    : current.state === 'waiting_approval' && prior?.state !== 'waiting_approval'
     ? 'waiting_approval' : finished ? outcome : null;
   if (event) {
     const turnId = latest?.id ?? (event === 'waiting_approval' ? current.activeTurnId : null);
     unread = { kind: event, at: now, turnId };
     transitions.push({ target: current.target, sessionId: current.sessionId, kind: event,
       turnId, workspacePath: current.workspacePath, title: current.title });
-  } else if (isBusy ? current.state !== 'waiting_approval' : !isUnreadFresh(unread, now)) {
+  } else if (isBusy ? current.state !== 'waiting_approval' : prior?.approvalTimedOut || !isUnreadFresh(unread, now)) {
     unread = null;
   }
   return {
     ...current, outcome, unread, outcomeAt: finished ? now : isBusy ? null : prior?.outcomeAt ?? null,
-    tracking: tracking && !finished
+    ...(current.target === 'cage-claude' && { receipt: current.receipt
+      ?? (prior?.approvalTimedOut && current.state === 'idle' ? null : prior?.receipt ?? null) }),
+    tracking: tracking && !finished && !current.approvalTimedOut
       ? { ...tracking, observedTurnId: isBusy && latest && (tracking.mode === 'steer' || latest.id !== tracking.beforeTurnId)
         ? latest.id : tracking.observedTurnId }
       : null
@@ -129,6 +132,7 @@ export function recordDispatch(state, notice, now) {
     workspacePath: notice.workspacePath, activeTurnId: null, activeFlags: [], updatedAt: null,
     ...previous,
     unread: null,
+    ...(notice.target === 'cage-claude' && { receipt: notice.receipt ?? 'accepted', approvalSince: null, approvalTimedOut: false }),
     tracking: { turnId: notice.turnId ?? null, beforeTurnId: notice.beforeTurnId ?? null, mode: notice.mode, acceptedAt: now }
   };
   return {

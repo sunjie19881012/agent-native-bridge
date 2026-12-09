@@ -8,12 +8,13 @@ import { thinkingLevels } from '../shared/creation.mjs';
 import { BridgeError, errorDetails } from '../shared/errors.mjs';
 import { cachedCatalog, postSidecar, readLocalJson } from '../shared/bridge-cache.mjs';
 import { latestQuota } from '../sidecar/snapshot.mjs';
-import { dshTargets, toolTargets } from '../shared/targets.mjs';
+import { cageTargets, optionalTargets, toolTargets } from '../shared/targets.mjs';
+import { cageNotConfigured } from '../adapters/cage-claude.mjs';
 import { validHostId } from '../shared/pairing.mjs';
 
 const versions = ['2025-11-25', '2025-03-26', '2024-11-05'];
 const targetNames = toolTargets;
-const unconfiguredDsh = () => new BridgeError('DSH_NOT_CONFIGURED', '该 DSH 目标未配置。');
+const unconfigured = id => cageTargets.includes(id) ? cageNotConfigured() : new BridgeError('DSH_NOT_CONFIGURED', '该 DSH 目标未配置。');
 const text = maxLength => ({ type: 'string', minLength: 1, maxLength });
 const number = (maximum, defaultValue) => ({ type: 'integer', minimum: 1, maximum, default: defaultValue });
 const target = { type: 'string', enum: targetNames };
@@ -44,7 +45,7 @@ const toolDefinitions = [
     notifyOnFinish: { type: 'boolean' },
     autoReadOnFinish: { type: 'boolean', description: '用户明确授权时，为本会话开启完成后自动读取。' }
   }, [...writeSessionKeys, 'prompt'], false),
-  toolDefinition('bridge_interrupt', '在显式 101 daemon 或已配置 DSH 中中断与 expectedTurnId 匹配的当前轮次。', {
+  toolDefinition('bridge_interrupt', '在显式 101 daemon 或已配置的 DSH、Cage 中中断与 expectedTurnId 匹配的当前轮次。', {
     ...writeSession, expectedTurnId: text(200)
   }, [...writeSessionKeys, 'expectedTurnId'], false),
   toolDefinition('bridge_create', '在指定工作区新建原生会话，可提供首条消息。', {
@@ -88,13 +89,14 @@ export function createToolInvoker(adapters, {
 
   async function list(args) {
     const selected = !args.target || args.target === 'all'
-      ? targetNames.filter(id => !dshTargets.includes(id) || adapters[id]) : [args.target];
+      ? targetNames.filter(id => !optionalTargets.includes(id) || adapters[id]) : [args.target];
     const snapshot = await load();
     const now = clock();
     const live = {};
     const entries = await Promise.all(selected.map(async id => {
-      if (dshTargets.includes(id) && !adapters[id]) {
-        return [id, { reachable: false, error: errorDetails(unconfiguredDsh()), sessions: [] }, 0, false];
+      if (optionalTargets.includes(id) && !adapters[id]) {
+        if (cageTargets.includes(id)) throw unconfigured(id);
+        return [id, { reachable: false, error: errorDetails(unconfigured(id)), sessions: [] }, 0, false];
       }
       const cached = cachedCatalog(snapshot, id, now);
       const limit = args.limit ?? 30;
@@ -141,6 +143,7 @@ export function createToolInvoker(adapters, {
       if (result.result === 'accepted') notify('/api/nudge', {
         action: 'send', target: args.target, sessionId: args.sessionId, workspacePath: args.expectedWorkspace,
         mode, turnId: result.turnId, beforeTurnId: result.beforeTurnId,
+        ...(result.receipt !== undefined && { receipt: result.receipt }),
         ...host,
         ...(args.autoReadOnFinish !== undefined && { autoReadOnFinish: args.autoReadOnFinish })
       });
@@ -163,7 +166,7 @@ export function createToolInvoker(adapters, {
   return async function invokeTool(name, args) {
     if (name === 'bridge_list') return list(args);
     const adapter = adapters[args.target];
-    if (!adapter && dshTargets.includes(args.target)) throw unconfiguredDsh();
+    if (!adapter && optionalTargets.includes(args.target)) throw unconfigured(args.target);
     if (name === 'bridge_create') {
       const result = await adapter.create({
         workspacePath: args.workspacePath, title: args.title, prompt: args.prompt,
@@ -176,7 +179,8 @@ export function createToolInvoker(adapters, {
           action: 'create', target: args.target, sessionId: result.sessionId, workspacePath: result.workspacePath,
           autoReadOnFinish: args.autoReadOnFinish !== false,
           ...host,
-          ...(started && { tracking: true, turnId: result.promptDelivery?.turnId, beforeTurnId: result.promptDelivery?.beforeTurnId })
+          ...(started && { tracking: true, turnId: result.promptDelivery?.turnId, beforeTurnId: result.promptDelivery?.beforeTurnId,
+            ...(result.promptDelivery?.receipt !== undefined && { receipt: result.promptDelivery.receipt }) })
         });
       }
       return result;
@@ -240,7 +244,7 @@ export async function serve(adapters, { input = process.stdin, output = process.
         return error(id, -32602, 'Invalid initialization parameters');
       }
       version = versions.includes(params.protocolVersion) ? params.protocolVersion : versions[0];
-      return respond(id, { result: { protocolVersion: version, capabilities: { tools: {} }, serverInfo: { name: 'agy-native-bridge', version: '0.1.0' } } });
+      return respond(id, { result: { protocolVersion: version, capabilities: { tools: {} }, serverInfo: { name: 'native-bridge', version: '0.1.0' } } });
     }
     if (method === 'ping') return respond(id, { result: {} });
     if (!ready) return error(id, -32002, 'Server not initialized');

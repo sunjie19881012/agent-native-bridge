@@ -61,14 +61,14 @@ function invalidCursor() {
 
 // Native APIs page different units. Keep unread public messages in the same
 // native page when it exceeds the public message limit.
-export async function readPublicPage(identity, { limit = 3, cursor, maxChars = 12_000 } = {}, fetchPage) {
+export async function readPublicPage(identity, { limit = 3, cursor, maxChars = 12_000, preserveBudget = false } = {}, fetchPage) {
   let position = { native: null, offset: 0, kind: null, anchor: null };
   if (cursor !== undefined) {
     try {
       if (typeof cursor !== 'string' || !/^[A-Za-z0-9_-]+$/.test(cursor)) throw invalidCursor();
       const decoded = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
       if (decoded.target !== identity.target || decoded.sessionId !== identity.sessionId
-          || !['win-turns', 'remote-desktop-turns', 'remote-items', 'remote-summary'].includes(decoded.kind)
+          || !['win-turns', 'remote-desktop-turns', 'remote-items', 'remote-summary', 'cage-turns'].includes(decoded.kind)
           || (decoded.native !== null && (typeof decoded.native !== 'string' || !decoded.native.length))
           || !Number.isSafeInteger(decoded.offset) || decoded.offset < 0
           || (decoded.offset > 0 && typeof decoded.anchor !== 'string')) throw invalidCursor();
@@ -78,6 +78,7 @@ export async function readPublicPage(identity, { limit = 3, cursor, maxChars = 1
     }
   }
   const messages = [];
+  let remaining = Math.min(maxChars, 24_000);
   let pageTruncated = false;
   let cursorAvailable = false;
   const seen = new Set();
@@ -87,8 +88,13 @@ export async function readPublicPage(identity, { limit = 3, cursor, maxChars = 1
     const visible = page.entries.map(publicMessage).filter(Boolean);
     if (position.offset && (position.anchor !== page.anchor || position.offset >= visible.length)) throw invalidCursor();
     pageTruncated ||= page.truncated === true;
-    const end = Math.min(visible.length, position.offset + limit - messages.length);
-    messages.push(...visible.slice(position.offset, end));
+    const limitEnd = Math.min(visible.length, position.offset + limit - messages.length);
+    let end = position.offset;
+    while (end < limitEnd && (!preserveBudget || remaining > 0)) {
+      const message = visible[end++];
+      remaining -= message.text.length;
+      messages.push(message);
+    }
     if (end < visible.length) {
       position = { ...position, offset: end, anchor: page.anchor, kind: page.kind };
       cursorAvailable = true;
@@ -102,7 +108,7 @@ export async function readPublicPage(identity, { limit = 3, cursor, maxChars = 1
     seen.add(page.nextCursor);
     position = { native: page.nextCursor, offset: 0, anchor: null, kind: page.kind };
     cursorAvailable = true;
-    if (messages.length === limit) break;
+    if (messages.length === limit || preserveBudget && remaining <= 0) break;
     if (scan === 19) pageTruncated = true;
   }
   const nextCursor = cursorAvailable ? Buffer.from(JSON.stringify({

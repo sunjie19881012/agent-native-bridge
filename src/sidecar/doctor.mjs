@@ -1,11 +1,12 @@
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DshAdapter } from '../adapters/dsh.mjs';
+import { CageClaude } from '../adapters/cage-claude.mjs';
 import { RemoteCodex } from '../adapters/remote-codex.mjs';
 import { WinCodex } from '../adapters/win-codex.mjs';
 import { readConfig } from '../shared/config.mjs';
 import { redact } from '../shared/conversation.mjs';
-import { dshTargets, windowsTarget } from '../shared/targets.mjs';
+import { cageTargets, dshTargets, windowsTarget } from '../shared/targets.mjs';
 
 const mcpPath = fileURLToPath(new URL('../mcp/server.mjs', import.meta.url));
 
@@ -13,7 +14,7 @@ export function checkMcp(env = process.env) {
   const version = '2025-11-25';
   const messages = [
     { jsonrpc: '2.0', id: 1, method: 'initialize', params: {
-      protocolVersion: version, capabilities: {}, clientInfo: { name: 'agy-native-bridge-doctor', version: '1' }
+      protocolVersion: version, capabilities: {}, clientInfo: { name: 'agent-native-bridge-doctor', version: '1' }
     } },
     { jsonrpc: '2.0', method: 'notifications/initialized' }
   ];
@@ -41,7 +42,7 @@ function dshErrorMessage(error, { token, bridgeToken }) {
 
 export async function runDoctor(env = process.env, {
   readConfig: loadConfig = readConfig,
-  adapters = { WinCodex, RemoteCodex, DshAdapter },
+  adapters = { WinCodex, RemoteCodex, DshAdapter, CageClaude },
   checkMcp: handshake = checkMcp,
   write = line => process.stdout.write(line)
 } = {}) {
@@ -72,6 +73,14 @@ export async function runDoctor(env = process.env, {
       await new adapters.DshAdapter(target, { ...config, dsh }).list(1);
       return '会话列表可读';
     }, error => dshErrorMessage(error, endpoint)]);
+  }
+  for (const target of cageTargets) {
+    const endpoint = config.cage?.[target];
+    if (!endpoint) continue;
+    checks.push(['Super-Cage Claude', async () => {
+      await new adapters.CageClaude({ ...endpoint, requestTimeoutMs: Math.min(8000, endpoint.requestTimeoutMs) }, { env }).list(1);
+      return 'WSL 桥接会话可读';
+    }]);
   }
   let failed = false;
   for (const [label, check, formatError = error => error.message] of checks) {

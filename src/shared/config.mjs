@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { BridgeError } from './errors.mjs';
 import { uuidPattern } from './state.mjs';
-import { dshTargets, toolTargets, windowsTarget } from './targets.mjs';
+import { cageTargets, dshTargets, toolTargets, windowsTarget } from './targets.mjs';
 
 export const maxWatcherTimeoutMs = 8 * 60 * 60_000;
 export const defaultWatcherTimeoutMs = maxWatcherTimeoutMs / 2;
@@ -12,8 +12,8 @@ export const defaultMaxAutoReads = 5;
 export const isAutoReadLimit = value => Number.isInteger(value) && value >= 1 && value <= 20;
 
 export function stateDirectory(env = process.env) {
-  return path.resolve(env.AGY_NATIVE_BRIDGE_HOME || path.join(
-    env.USERPROFILE || homedir(), '.gemini', 'config', 'agy-native-bridge'
+  return path.resolve(env.AGENT_NATIVE_BRIDGE_HOME || env.AGY_NATIVE_BRIDGE_HOME || path.join(
+    env.USERPROFILE || homedir(), '.gemini', 'config', 'agent-native-bridge'
   ));
 }
 
@@ -56,6 +56,29 @@ function dshEndpoints(raw) {
       token: endpoint.token, bridgeToken: endpoint.bridgeToken,
       requestTimeoutMs: endpoint.requestTimeoutMs ?? 15_000
     }];
+  }));
+}
+
+function cageEndpoints(raw) {
+  if (!object(raw)) throw new BridgeError('INVALID_CONFIG', 'cage 必须是目标与连接配置的映射。');
+  const keys = new Set(['wslDistro', 'cageBin', 'credentialPath', 'workspacePath', 'requestTimeoutMs',
+    'maxSendsPer5h', 'killSwitchPath', 'approvalTimeoutMs']);
+  return Object.fromEntries(Object.entries(raw).map(([target, entry]) => {
+    const invalid = () => new BridgeError('INVALID_CONFIG', '请核对 Cage 目标、WSL 路径、限频和审批等待配置。');
+    if (!cageTargets.includes(target) || !object(entry) || Object.keys(entry).some(key => !keys.has(key))) throw invalid();
+    const config = { cageBin: '/home/jay/.claude-cage-wsl/bin/cage', requestTimeoutMs: 20_000,
+      maxSendsPer5h: 10, approvalTimeoutMs: 900_000, ...entry };
+    if (!absoluteRemotePath(config.cageBin) || !absoluteRemotePath(config.credentialPath)
+        || !absoluteRemotePath(config.workspacePath) || !timeout(config.requestTimeoutMs)
+        || (config.wslDistro !== undefined && (typeof config.wslDistro !== 'string'
+          || !/^[A-Za-z0-9][A-Za-z0-9_. -]{0,79}$/.test(config.wslDistro)))
+        || (config.killSwitchPath !== undefined && !absoluteRemotePath(config.killSwitchPath)
+          && !(typeof config.killSwitchPath === 'string' && path.win32.isAbsolute(config.killSwitchPath)
+            && !/[\x00-\x1f\x7f]/.test(config.killSwitchPath)))
+        || !Number.isInteger(config.maxSendsPer5h) || config.maxSendsPer5h < 1 || config.maxSendsPer5h > 200
+        || !Number.isSafeInteger(config.approvalTimeoutMs) || config.approvalTimeoutMs < 1
+        || config.approvalTimeoutMs > 24 * 60 * 60_000) throw invalid();
+    return [target, config];
   }));
 }
 
@@ -107,7 +130,8 @@ export function validateConfig(value, env = process.env) {
       throw new BridgeError('INVALID_CONFIG', 'workspaces 需要按目标端填写会话与绝对工作区路径。');
     }
   }
-  return { win, remote, dsh: dshEndpoints(value.dsh === undefined ? {} : value.dsh), workspaces, sidecar };
+  return { win, remote, dsh: dshEndpoints(value.dsh === undefined ? {} : value.dsh),
+    cage: cageEndpoints(value.cage === undefined ? {} : value.cage), workspaces, sidecar };
 }
 
 export async function readConfig(env = process.env) {

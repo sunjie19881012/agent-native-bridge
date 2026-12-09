@@ -29,6 +29,17 @@
   "sidecar": {
     "maxAutoReads": 5
   },
+  "cage": {
+    "cage-claude": {
+      "wslDistro": "Ubuntu-26.04",
+      "cageBin": "/home/jay/.claude-cage-wsl/bin/cage",
+      "credentialPath": "/home/jay/.claude-cage-wsl/private/agent-native-bridge.json",
+      "workspacePath": "/home/jay/cage/projects/myWork",
+      "requestTimeoutMs": 20000,
+      "maxSendsPer5h": 10,
+      "approvalTimeoutMs": 900000
+    }
+  },
   "workspaces": {
     "win-codex": {},
     "101-codex": {},

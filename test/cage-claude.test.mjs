@@ -1,0 +1,375 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { Writable } from 'node:stream';
+import test from 'node:test';
+import { CageClaude } from '../src/adapters/cage-claude.mjs';
+import { cageDispatchLedger } from '../src/adapters/cage-dispatch.mjs';
+import { createAdapters } from '../src/adapters/targets.mjs';
+import { createToolInvoker } from '../src/mcp/server.mjs';
+import { stateDirectory, validateConfig } from '../src/shared/config.mjs';
+import { windowsTarget } from '../src/shared/targets.mjs';
+import { createAutoRead } from '../src/sidecar/auto-read.mjs';
+import { heartbeatMs } from '../src/sidecar/heartbeat.mjs';
+import { applySamples, initialSnapshot, recordDispatch, watchIds } from '../src/sidecar/snapshot.mjs';
+
+const target = 'cage-claude';
+const workspace = '/home/jay/cage/projects/myWork';
+const credentialPath = '/home/jay/private/bridge credential.json';
+const session = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const other = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+const turn = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+const api = '/api/mobile/cli/sessions';
+const now = Date.parse('2026-12-09T01:00:00Z');
+const row = (id = session, fields = {}) => ({
+  id, workspace, provider: 'claude', title: 'Cage 会话', active: false, running: false, updated_at: new Date(now).toISOString(), ...fields
+});
+const detail = (id = session, fields = {}) => row(id, { turns: [], bridge_ready: true, can_send: true, terminal_available: true, ...fields });
+const envelope = body => ({ protocol: 1, version: '0.1.35', status: 'completed', data: { http_status: 200, body } });
+const refusal = (code, http_status) => ({ packet: { protocol: 1, status: 'error', error: { code, http_status, message: 'token: hidden-secret' } },
+  error: { code: 1 } });
+
+async function fixture(t, reply, settings = {}) {
+  const directory = await mkdtemp(path.join(tmpdir(), 'cage-claude-test-'));
+  const config = validateConfig({ cage: { [target]: { credentialPath, workspacePath: workspace, ...settings } } }).cage[target];
+  const calls = [];
+  const ledgers = [];
+  let clock = now;
+  function exec(file, args, options, callback) {
+    const chunks = [];
+    return { stdin: new Writable({
+      write(chunk, _encoding, done) { chunks.push(chunk); done(); },
+      final(done) {
+        const index = args.indexOf('agent');
+        const [method, route] = index >= 0 ? args.slice(index + 2, index + 4) : [];
+        const call = { file, args, options, method, route,
+          ...(chunks.length && { body: JSON.parse(Buffer.concat(chunks).toString()) }) };
+        calls.push(call);
+        try {
+          const result = reply(call);
+          callback(result?.error ?? null, result?.packet ? JSON.stringify(result.packet)
+            : result?.error ? '' : JSON.stringify(envelope(result)));
+        } catch (error) { callback(error, ''); }
+        done();
+      }
+    }) };
+  }
+  function make(overrides = {}) {
+    const ledger = cageDispatchLedger(directory);
+    ledgers.push(ledger);
+    return new CageClaude({ ...config, ...overrides }, { directory, exec, sleep: async () => {}, clock: () => clock, ledger });
+  }
+  t.after(async () => {
+    await Promise.all(ledgers.map(ledger => ledger.close()));
+    await rm(directory, { recursive: true, force: true });
+  });
+  return { make, calls, directory, clock: value => { clock = value; } };
+}
+
+test('可选 Cage 目标、严格配置和新旧状态目录优先级', async () => {
+  const home = path.resolve('test', 'cage-home');
+  const old = path.resolve('test', 'cage-old-state');
+  const modern = path.resolve('test', 'cage-new-state');
+  assert.equal(stateDirectory({ USERPROFILE: home }), path.join(home, '.gemini', 'config', 'agent-native-bridge'));
+  assert.equal(stateDirectory({ USERPROFILE: home, AGY_NATIVE_BRIDGE_HOME: old }), old);
+  assert.equal(stateDirectory({ USERPROFILE: home, AGY_NATIVE_BRIDGE_HOME: old, AGENT_NATIVE_BRIDGE_HOME: modern }), modern);
+  const absent = createAdapters(validateConfig({}, { USERPROFILE: home }));
+  assert.equal(absent[target], undefined);
+  const invoke = createToolInvoker({ 'win-codex': { list: async () => [] }, '101-codex': { list: async () => [] } },
+    { loadState: () => null, post: async () => false });
+  assert.equal((await invoke('bridge_list', { target: 'all' })).targets[target], undefined);
+  await assert.rejects(invoke('bridge_list', { target }), { code: 'CAGE_NOT_CONFIGURED' });
+  await assert.rejects(invoke('bridge_status', { target, sessionId: session }), { code: 'CAGE_NOT_CONFIGURED' });
+  const config = validateConfig({ cage: { [target]: { credentialPath, workspacePath: workspace } } });
+  assert.ok(createAdapters(config)[target] instanceof CageClaude);
+  assert.equal(windowsTarget(target), false);
+  assert.equal(config.cage[target].maxSendsPer5h, 10);
+  assert.equal(config.cage[target].requestTimeoutMs, 20_000);
+  assert.equal(config.cage[target].approvalTimeoutMs, 900_000);
+  for (const invalid of [{ credentialPath: 'C:/credential' }, { workspacePath: 'relative' },
+    { wslDistro: '--exec' }, { maxSendsPer5h: 201 }, { maxSendsPer5h: 0 }, { approvalTimeoutMs: 0 }, { killSwitchPath: 'relative' }, { other: 1 }]) {
+    assert.throws(() => validateConfig({ cage: { [target]: { credentialPath, workspacePath: workspace, ...invalid } } }), { code: 'INVALID_CONFIG' });
+  }
+  assert.throws(() => validateConfig({ cage: { '101-codex': { credentialPath, workspacePath: workspace } } }), { code: 'INVALID_CONFIG' });
+});
+
+test('精确 WSL argv、仅取在途详情、审批脱敏与缓存配额', async t => {
+  const f = await fixture(t, ({ route }) => {
+    if (route === api) return { sessions: [row(), row(other, { active: true })] };
+    if (route === api + '/' + other) return detail(other, { active: true,
+      turns: [{ id: turn, status: 'running', approval: { id: 'secret', input: { secret: 'input' }, tool: 'Bash', preview: true } }] });
+    return { accounts: [{ account_id: 'private', quota: { observed_at: now / 1000, five_hour: { used_percentage: 15, resets_at: now / 1000 + 1 },
+      seven_day: { used_percentage: 42, resets_at: now / 1000 + 2 } } }] };
+  }, { wslDistro: 'Ubuntu-26.04' });
+  const adapter = f.make();
+  const sample = await adapter.heartbeat({ sessionIds: [session], includeQuota: true });
+  assert.deepEqual(f.calls.map(call => call.route), [api, api + '/' + other, '/api/bridge/quota']);
+  assert.equal(f.calls[0].file, 'wsl');
+  assert.deepEqual(f.calls[0].args, ['--distribution', 'Ubuntu-26.04', '--exec', '/home/jay/.claude-cage-wsl/bin/cage',
+    'agent', 'request', 'GET', api, '--scope', 'local', '--bridge-credential', credentialPath]);
+  assert.equal(f.calls[0].options.shell, undefined);
+  assert.equal(sample.sessions[0].state, 'idle');
+  assert.equal(sample.sessions[1].state, 'waiting_approval');
+  assert.deepEqual(sample.sessions[1].approval, { tool: 'Bash', preview: true });
+  assert.equal(sample.sessions[1].receipt, 'received');
+  assert.equal(sample.quota.rateLimits.secondary.windowDurationMins, 10080);
+  const { state } = applySamples(initialSnapshot(undefined, [target]), [[target, sample]], now);
+  assert.equal(state.targets[target].rateLimits.windows['5h'].remainingPercent, 85);
+  assert.equal(state.targets[target].rateLimits.windows['7d'].remainingPercent, 58);
+});
+
+test('锁定、离线、凭据失效和禁调路由，个人会话只收到只读检查', async t => {
+  let result = refusal('account_locked', 423);
+  const f = await fixture(t, () => result);
+  const adapter = f.make();
+  assert.equal((await adapter.status(session)).state, 'locked');
+  result = refusal('service_unavailable', 503);
+  assert.equal((await adapter.status(session)).state, 'offline');
+  result = refusal('bridge_credential_invalid', 401);
+  assert.equal((await adapter.status(session)).error.code, 'CAGE_AUTH_FAILED');
+  const count = f.calls.length;
+  for (const route of [api + '/' + session + '/approval', '/api/account/lock', '/api/proxy/select', '/api/safety/check', api + '/' + session + '/open/']) {
+    await assert.rejects(adapter.request('POST', route, {}), { code: 'CAGE_FORBIDDEN' });
+  }
+  assert.equal(f.calls.length, count);
+  result = refusal('bridge_forbidden', 403);
+  await assert.rejects(adapter.send({ sessionId: session, expectedWorkspace: workspace, prompt: 'test' }), { code: 'CAGE_FORBIDDEN' });
+  assert.equal(f.calls.at(-1).method, 'GET');
+  await assert.rejects(adapter.send({ sessionId: session, expectedWorkspace: workspace + '/other', prompt: 'test' }), { code: 'CAGE_FORBIDDEN' });
+  assert.equal(f.calls.length, count + 1);
+});
+
+test('拒绝忙碌、审批、未就绪和本地或 WSL 停用开关', async t => {
+  let current = detail(session, { active: true });
+  let exists = true;
+  const f = await fixture(t, ({ method }) => method ? current : exists ? { packet: {}, error: null } : { error: { code: 1 } });
+  const send = adapter => adapter.send({ sessionId: session, expectedWorkspace: workspace, prompt: 'test' });
+  assert.equal((await send(f.make())).reason, 'queue_waiting_for_idle');
+  current = detail(session, { turns: [{ id: turn, status: 'running', approval: { tool: 'Bash' } }] });
+  assert.equal((await send(f.make())).reason, 'waiting_approval');
+  current = detail(session, { can_send: false });
+  assert.equal((await send(f.make())).reason, 'bridge_not_ready');
+  const marker = path.join(f.directory, 'stop');
+  if (process.platform === 'win32') {
+    await writeFile(marker, '');
+    await assert.rejects(send(f.make({ killSwitchPath: marker })), { code: 'CAGE_KILL_SWITCH_ACTIVE' });
+  }
+  const posix = f.make({ killSwitchPath: '/home/jay/cage-off' });
+  await assert.rejects(send(posix), { code: 'CAGE_KILL_SWITCH_ACTIVE' });
+  assert.deepEqual(f.calls.at(-1).args, ['--exec', '/usr/bin/test', '-e', '/home/jay/cage-off', '-o', '-L', '/home/jay/cage-off']);
+  exists = false;
+  assert.equal((await send(posix)).reason, 'bridge_not_ready');
+  assert.equal(f.calls.some(call => call.method === 'POST'), false);
+});
+
+test('三态回执与公开历史保留原始 operationId，超时绝不重发', async t => {
+  let last = [];
+  let loseReceipt = false;
+  const f = await fixture(t, ({ method, body }) => {
+    if (method === 'GET') return detail(session, { turns: last });
+    if (loseReceipt) return { error: { killed: true, signal: 'SIGTERM' } };
+    last = [{ id: body.request_id, status: 'queued', prompt: body.text, text: '' }];
+    return detail(session, { turns: last, acknowledged_request_id: body.request_id });
+  });
+  const adapter = f.make();
+  const opts = { sessionId: session, expectedWorkspace: workspace, operationId: 'project:task-1', prompt: '[来自 Agent指挥中心]\nsecret=hidden-token' };
+  const accepted = await adapter.send(opts);
+  assert.equal(accepted.receipt, 'accepted');
+  assert.equal(accepted.result, 'accepted');
+  assert.match(accepted.requestId, /^[a-f0-9-]{14}4[a-f0-9-]{21}$/);
+  const post = f.calls.find(call => call.method === 'POST');
+  assert.deepEqual(post.args.slice(-2), ['--input', '-']);
+  assert.deepEqual(post.body, { request_id: accepted.requestId, text: opts.prompt });
+  last[0].status = 'running';
+  assert.equal((await adapter.send(opts)).receipt, 'received');
+  last[0].status = 'completed';
+  last[0].text = '完成';
+  assert.equal((await adapter.status(session)).receipt, 'completed');
+  const page = await adapter.read(session, { limit: 1, maxChars: 30 });
+  assert.equal(page.messages[0].role, 'assistant');
+  const older = await adapter.read(session, { limit: 1, cursor: page.nextCursor });
+  assert.equal(older.messages[0].operationId, opts.operationId);
+  assert.equal(older.messages[0].turnId, accepted.requestId);
+  assert.doesNotMatch(older.messages[0].text, /hidden-token/);
+  const short = await adapter.read(session, { limit: 20, maxChars: 1 });
+  assert.ok(short.nextCursor);
+  assert.equal((await adapter.read(session, { cursor: short.nextCursor })).messages[0].operationId, opts.operationId);
+  loseReceipt = true;
+  const second = { ...opts, operationId: 'project:task-2' };
+  const lost = await adapter.send(second);
+  assert.equal(lost.result, 'unknown');
+  assert.equal((await f.make().send(second)).requestId, lost.requestId);
+  assert.equal(f.calls.filter(call => call.method === 'POST').length, 2);
+});
+
+test('SQLite 滑窗按持久回执计次，窗口到期后可派新单', async t => {
+  const f = await fixture(t, ({ method, body }) => method === 'GET' ? detail()
+    : detail(session, { acknowledged_request_id: body.request_id }), { maxSendsPer5h: 1 });
+  const opts = { sessionId: session, expectedWorkspace: workspace, prompt: 'first', operationId: 'first' };
+  const outcomes = await Promise.all([f.make().send(opts), f.make().send({ ...opts, operationId: 'second' })]);
+  assert.deepEqual(outcomes.map(x => x.result).sort(), ['accepted', 'not_sent']);
+  assert.equal(outcomes.find(x => x.result === 'not_sent').reason, 'cage_rate_limit_exceeded');
+  assert.equal((await f.make().create({ workspacePath: workspace, title: 'blocked' })).reason, 'cage_rate_limit_exceeded');
+  f.clock(now + 5 * 60 * 60_000);
+  assert.equal((await f.make().send({ ...opts, operationId: 'after-window' })).result, 'accepted');
+});
+
+test('创建后工作区和开通状态复核，发送首条消息，中断只作用于指定在途轮次', async t => {
+  let id, ready = false, currentTurn;
+  const f = await fixture(t, ({ route, method, body }) => {
+    if (route === api && method === 'POST') {
+      assert.equal(body.workspace, workspace);
+      id = body.id;
+      return detail(id, { bridge_ready: false, terminal_available: false });
+    }
+    if (route.endsWith('/open')) { ready = true; return detail(id); }
+    if (route.endsWith('/messages')) {
+      currentTurn = body.request_id;
+      return detail(id, { acknowledged_request_id: currentTurn });
+    }
+    if (route.endsWith('/stop')) {
+      assert.equal(body.request_id, currentTurn);
+      return detail(id, { turns: [{ id: currentTurn, status: 'stopped' }] });
+    }
+    return detail(id, { bridge_ready: ready, active: Boolean(currentTurn),
+      turns: currentTurn ? [{ id: currentTurn, status: 'running' }] : [] });
+  });
+  const adapter = f.make();
+  const result = await adapter.create({ workspacePath: workspace, title: 'new', prompt: 'hello' });
+  assert.equal(result.result, 'created');
+  assert.equal(result.promptDelivery.receipt, 'accepted');
+  assert.equal(f.calls.filter(call => call.route.endsWith('/open')).length, 1);
+  const input = { sessionId: id, expectedWorkspace: workspace, expectedTurnId: turn };
+  assert.equal((await adapter.interrupt(input)).reason, 'turn_mismatch');
+  assert.equal((await adapter.interrupt({ ...input, expectedTurnId: currentTurn })).result, 'accepted');
+});
+
+test('Cage 审批超时只提醒一次，停止详情高频轮询与自动读取', async t => {
+  const f = await fixture(t, ({ route }) => route === api ? { sessions: [row(session, { active: true })] }
+    : detail(session, { active: true, turns: [{ id: turn, status: 'running', approval: { tool: 'Bash' } }] }));
+  const adapter = f.make();
+  const started = await adapter.heartbeat();
+  let next = applySamples(initialSnapshot(undefined, [target]), [[target, started]], now);
+  assert.equal(next.state.intervalMs, heartbeatMs.active);
+  f.clock(now + 900_000);
+  const before = f.calls.length;
+  const expired = await adapter.heartbeat({ previousSessions: next.state.targets[target].sessions });
+  assert.deepEqual(f.calls.slice(before).map(call => call.route), [api]);
+  next = applySamples(next.state, [[target, expired]], now + 900_000);
+  assert.equal(next.state.intervalMs, heartbeatMs.idle);
+  assert.equal(next.transitions[0].kind, 'approval_timeout');
+  assert.equal(watchIds(next.state.targets[target], {}, { target }).length, 0);
+  assert.deepEqual(applySamples(next.state, [[target, expired]], now + 901_000).transitions, []);
+  assert.equal(recordDispatch(next.state, { action: 'send', target, sessionId: session }, now + 901_000)
+    .targets[target].sessions[0].approvalTimedOut, false);
+  let prefs = { autoRead: true, autoReadRunId: 'run-one', autoReadConversationId: 'chat_a' };
+  const notices = [];
+  let notified;
+  const receiptReady = new Promise(resolve => { notified = resolve; });
+  const follow = createAutoRead({
+    getPreference: () => prefs, updatePreference: async (_key, fn) => { prefs = fn(prefs); },
+    read: async () => assert.fail('timeout must not read a turn'), sendMessage: async (_id, message) => { notices.push(message); notified(); },
+    max: 5, clock: () => now + 900_000, timers: globalThis, paused: () => false
+  });
+  t.after(() => follow.stop());
+  follow.offer(next.transitions);
+  await receiptReady;
+  follow.offer(next.transitions);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(notices.length, 1);
+  assert.match(notices[0], /审批等待超时/);
+  assert.equal(prefs.autoRead, false);
+});
+
+test('空闲的活终端只读摘要，派单后摘要滞后时仍跟踪该轮直到结束', async t => {
+  let nativeTurn = 'queued';
+  const f = await fixture(t, ({ route }) => route === api
+    ? { sessions: [row(session, { running: true, active: false })] }
+    : detail(session, { running: true, turns: [{ id: turn, status: nativeTurn }] }));
+  const adapter = f.make();
+  const idle = await adapter.sample();
+  assert.deepEqual(f.calls.map(call => call.route), [api]);
+  assert.equal(idle.sessions[0].state, 'idle');
+  const initial = applySamples(initialSnapshot(undefined, [target]), [[target, idle]], now).state;
+  assert.equal(initial.intervalMs, heartbeatMs.idle);
+
+  const dispatched = recordDispatch(initial, { action: 'send', target, sessionId: session, turnId: turn }, now);
+  const queued = await adapter.heartbeat({ previousSessions: dispatched.targets[target].sessions });
+  assert.deepEqual(f.calls.slice(-2).map(call => call.route), [api, api + '/' + session]);
+  assert.equal(queued.sessions[0].state, 'active');
+  const tracking = applySamples(dispatched, [[target, queued]], now + 1).state;
+  nativeTurn = 'completed';
+  const completed = await adapter.heartbeat({ previousSessions: tracking.targets[target].sessions });
+  const result = applySamples(tracking, [[target, completed]], now + 2);
+  assert.equal(result.transitions[0].kind, 'completed');
+  assert.equal(result.state.targets[target].sessions[0].tracking, null);
+  const before = f.calls.length;
+  await adapter.heartbeat({ previousSessions: result.state.targets[target].sessions });
+  assert.deepEqual(f.calls.slice(before).map(call => call.route), [api]);
+});
+
+test('审批超时后处理完审批，终端保持打开时解除超时并恢复空闲', async t => {
+  let active = true;
+  const f = await fixture(t, ({ route }) => route === api ? { sessions: [row(session, { running: true, active })] }
+    : detail(session, { running: true, active, turns: [{ id: turn, status: 'running', approval: { tool: 'Bash' } }] }));
+  const adapter = f.make();
+  const started = applySamples(initialSnapshot(undefined, [target]), [[target, await adapter.heartbeat()]], now).state;
+  f.clock(now + 900_000);
+  const expired = await adapter.heartbeat({ previousSessions: started.targets[target].sessions });
+  const frozen = applySamples(started, [[target, expired]], now + 900_000).state;
+  assert.equal(frozen.targets[target].sessions[0].approvalTimedOut, true);
+
+  active = false;
+  f.clock(now + 901_000);
+  const before = f.calls.length;
+  const recovered = await adapter.heartbeat({ previousSessions: frozen.targets[target].sessions });
+  assert.deepEqual(f.calls.slice(before).map(call => call.route), [api]);
+  const result = applySamples(frozen, [[target, recovered]], now + 901_000);
+  const [live] = result.state.targets[target].sessions;
+  assert.equal(live.state, 'idle');
+  assert.equal(live.approvalTimedOut, undefined);
+  assert.equal(live.approval, undefined);
+  assert.equal(live.unread, null);
+  assert.equal(live.receipt, null);
+  assert.equal(result.state.intervalMs, heartbeatMs.idle);
+  assert.deepEqual(result.transitions, []);
+});
+
+test('网页拒批产生的尾部中断记录归并回原派单轮次并触发已中断自动读取', async t => {
+  let stage = 'waiting_approval';
+  const dispatched = '5b646c4d-85b5-4d43-a086-79e1abcf8a3b';
+  const marker = '048fda69-8f61-4b74-8894-24e539886261';
+  const f = await fixture(t, ({ route }) => {
+    const active = stage === 'waiting_approval';
+    if (route === api) return { sessions: [row(session, { running: true, active })] };
+    return detail(session, {
+      running: true, active,
+      turns: active
+        ? [{ id: dispatched, prompt: '[来自 Agent指挥中心]\n执行受控命令', text: '', status: 'running',
+          approval: { tool: 'Bash', preview: true } }]
+        : [{ id: dispatched, prompt: '[来自 Agent指挥中心]\n执行受控命令', text: '', status: 'completed' },
+          { id: marker, prompt: '[Request interrupted by user for tool use]', text: '', status: 'completed' }]
+    });
+  });
+  const adapter = f.make();
+  const dispatchedState = recordDispatch(initialSnapshot(undefined, [target]), {
+    action: 'send', target, sessionId: session, workspacePath: workspace, mode: 'queue', turnId: dispatched
+  }, now);
+  const waiting = applySamples(dispatchedState, [[target, await adapter.heartbeat({ previousSessions: dispatchedState.targets[target].sessions })]], now + 1000).state;
+  assert.equal(waiting.targets[target].sessions[0].state, 'waiting_approval');
+
+  stage = 'denied';
+  const after = applySamples(waiting, [[target, await adapter.heartbeat({ previousSessions: waiting.targets[target].sessions })]], now + 5000);
+  const [live] = after.state.targets[target].sessions;
+  assert.equal(live.state, 'idle');
+  assert.deepEqual(live.latestTurn, { id: dispatched, status: 'interrupted' });
+  assert.equal(live.tracking, null);
+  assert.deepEqual(after.transitions.map(item => [item.kind, item.turnId]), [['interrupted', dispatched]]);
+
+  const page = await adapter.read(session, { limit: 4 });
+  assert.deepEqual(page.messages.map(item => [item.turnId, item.role, item.text]), [
+    [dispatched, 'user', '[来自 Agent指挥中心]\n执行受控命令'],
+    [dispatched, 'assistant', '[Request interrupted by user for tool use]']
+  ]);
+});
