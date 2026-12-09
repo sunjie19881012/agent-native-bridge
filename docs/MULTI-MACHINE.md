@@ -24,8 +24,12 @@ wsl --distribution Ubuntu-26.04 --exec mkdir -p -m 700 /home/jay/.claude-cage-ws
 
 1. 在运行 Cage 和 Windows Codex 的机器上，用 PowerShell 打开插件目录，运行 `pwsh -File .\scripts\start-dashboard.ps1 -Open`。固定入口为 [127.0.0.1:17788](http://127.0.0.1:17788/?dashboard=1)，可用 `-Status` 查询 PID 和地址，用 `-Stop` 停止独立实例。两种启动顺序都使用这个固定入口和同一套状态。需要更换书签端口时，在启动独立看板和 Antigravity 的环境中设置同一个 `AGENT_NATIVE_BRIDGE_PORT`。
 2. 保持 Cage 工作台打开。在 Edge 的「设置及其他 → 更多工具 → 应用」安装当前站点，或在 Chrome 的「更多 → 投放、保存和分享」安装当前网页。把两个窗口并排放置。浏览器应用窗口只负责显示，关掉窗口后看板后台仍会继续监控。 [Edge 安装说明](https://support.microsoft.com/en-us/edge/install-manage-or-uninstall-apps-in-microsoft-edge) · [Chrome 安装说明](https://support.google.com/chrome/answer/9658361)
-3. 展开约翰、马克、大肥鱼或小肥鱼的来源会话，从「回推目标」选一条在线的克小姐桥接托管会话。选「不自动回推」可关闭。待审批提醒提醒老板在来源会话的原生窗口操作。若回执未知，用卡片显示的 `operationId` 在克小姐会话公开历史中核对。
-4. 已连接独立看板时，克小姐用 Cage MCP 派单会触发即时跟踪。它向看板发送跟踪通知，完成结果按已选目标回推。原 Antigravity 绑定留在同一偏好文件中，启动内嵌侧栏后可继续使用。
+3. 从克小姐或吉米尼所在的会话派单。执行会话卡片会显示最后一次成功派单的发起方。遇到待审批，到执行会话的原生窗口处理。
+4. Cage MCP 用会话标记验证发起方，回推进入克小姐的同一条已授权会话。个人会话需由用户显式授权，再接续原会话以载入审批配置。传 `autoReadOnFinish: false` 可关闭本次回推。
+
+发起会话回推需要新版 Super-Cage 控制端与 Agent指挥中心。WSL 下保留原 `~/.local/bin/agent-native-bridge-mcp`，把 `scripts/wsl-origin-mcp.sh` 安装为 `~/.local/bin/agent-native-bridge-mcp-origin`。在 Cage 项目为 `native-bridge` MCP 配置 `scripts/cage-origin-mcp.sh`（可用 `/bin/sh` 加脚本的容器内绝对路径）。保留其余 MCP 条目。重新打开需自动回推的 Cage 终端以重新启动 MCP。
+
+`native-bridge` 的配置同时传入 `"env": { "CAGE_BRIDGE_ORIGIN": "${CAGE_BRIDGE_ORIGIN:-unavailable}" }`。会话凭证由 Cage 在启动时签发，配置文件只保存变量引用。[Claude Code 的 MCP 环境变量展开规则](https://code.claude.com/docs/en/mcp#environment-variable-expansion-in-mcpjson)
 
 ## 配置与安装
 
@@ -53,9 +57,9 @@ wsl --distribution Ubuntu-26.04 --exec mkdir -p -m 700 /home/jay/.claude-cage-ws
 
 每端独立配置 `baseUrl`（Bridge 根地址）、`id`（协作插件主机 ID）、`environmentId`、`token`（协作插件令牌，至少 32 字符）、可选 `bridgeToken` 和 `requestTimeoutMs`。启用了 Bridge 2.10 访问令牌时才填写 `bridgeToken`。实值只填各自电脑的用户配置。跨机连接宜使用受信 HTTPS。未配置的端不会出现在侧栏和 `bridge_list(target="all")` 中。
 
-## 对话配对与本地接力
+## 主会话与本地接力
 
-配对、短标签和自动读取偏好保存在各自机器。办公室与家里电脑可对同一原生会话建立不同的 Antigravity 配对。在要调度的窗口打开侧栏并绑定，再按「仅看当前对话」查看归属。自动读取已开启时，重新配对不会改变原唤醒目标。
+每条执行会话的主会话记录保存在本机。Antigravity 侧栏按宿主当前对话筛选，独立看板按最近一次已识别的发起对话筛选。结果只回发起方一次。
 
 如果实现和评审会话都运行在同一 Linux 主机，可以直接在那台主机上运行有界接力。见 [本地双会话接力](LOCAL-RELAY.md) 和 [平台分工](PLATFORM-BOUNDARY.md)。
 

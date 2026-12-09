@@ -7,6 +7,7 @@ const localThread = thread => [undefined, null, 'local'].includes(thread?.hostId
   && (!thread?.kind || thread.kind === 'codex');
 const maxOutputCharsPerItem = 20_000;
 const itemPagePrefix = 'desktop-item-page:';
+const nativeDispatchEnvelope = /^<codex_delegation>\s*<source_thread_id>[0-9a-f-]{36}<\/source_thread_id>\s*<input>\s*\[AGY_BRIDGE_OP:([A-Za-z0-9][A-Za-z0-9_.:-]{0,127})\](?:\r?\n|$)/;
 
 function supportedOverrides(client, tool, { thinking, model }) {
   return {
@@ -45,8 +46,9 @@ export class DesktopCodex {
   }
 
   async snapshot(client, sessionId, options = {}) {
+    const turnLimit = options.turnLimit ?? 1;
     const result = await client.call('read_thread', {
-      threadId: sessionId, hostId: 'local', turnLimit: 1, includeOutputs: false,
+      threadId: sessionId, hostId: 'local', turnLimit, includeOutputs: options.includeOutputs === true,
       maxOutputCharsPerItem: options.metadata ? 0 : options.content ? maxOutputCharsPerItem : 256,
       ...(options.metadata && { itemLimit: 1 }),
       ...(options.cursor && { cursor: options.cursor })
@@ -54,7 +56,7 @@ export class DesktopCodex {
     const thread = result?.thread;
     checkIdentity(this.target, thread, sessionId, this.workspaces.get(sessionId), options.expectedWorkspace);
     if (!localThread(thread)) throw new BridgeError('SESSION_IDENTITY_MISMATCH', '桌面管道仅接入该桌面所在主机的 Codex 会话。');
-    if (result.page?.order !== 'newest_first' || !Array.isArray(result.turns) || result.turns.length > 1) {
+    if (result.page?.order !== 'newest_first' || !Array.isArray(result.turns) || result.turns.length > turnLimit) {
       throw new BridgeError('INVALID_NATIVE_RESPONSE', this.label + ' 会话分页回执格式有误。');
     }
     this.workspaces.set(sessionId, thread.cwd);
@@ -105,7 +107,7 @@ export class DesktopCodex {
     });
   }
 
-  async heartbeat({ sessionIds, includeQuota }) {
+  async heartbeat({ sessionIds, includeQuota, overlappingReturns = [] }) {
     return this.withPipe(async client => {
       let listingError;
       const catalog = await this.listViews(client, 100).catch(error => {
@@ -113,14 +115,16 @@ export class DesktopCodex {
         return new Map();
       });
       const watched = new Set(sessionIds);
+      const overlapping = new Set(overlappingReturns);
       for (const row of catalog.values()) {
         if (['active', 'waiting_approval'].includes(row.state)) watched.add(row.sessionId);
       }
       const sessions = [];
       for (const id of watched) {
         try {
-          const { thread, turns } = await this.snapshot(client, id, { metadata: true });
+          const { thread, turns } = await this.snapshot(client, id, { metadata: true, turnLimit: overlapping.has(id) ? 12 : 1 });
           const status = withLatest(sessionView(this.target, thread, turns[0]), turns[0]);
+          if (overlapping.has(id)) status.recentTurns = turns.map(({ id, status }) => ({ id, status }));
           catalog.set(id, status);
           sessions.push(status);
         } catch {
@@ -178,6 +182,32 @@ export class DesktopCodex {
           truncated: page.page.pageTruncated === true || page.page.truncated === true || turn?.truncated === true
         };
       });
+    });
+  }
+
+  async matchesDispatch({ sessionId, expectedWorkspace, turnId, operationId }) {
+    if (typeof operationId !== 'string' || !operationId) return false;
+    const found = await this.findDispatches({ sessionId, expectedWorkspace, operationIds: [operationId], turnLimit: 1 });
+    return found[operationId] === turnId;
+  }
+
+  async findDispatches({ sessionId, expectedWorkspace, operationIds, turnLimit }) {
+    const wanted = new Set(operationIds);
+    return this.withPipe(async client => {
+      const { turns } = await this.snapshot(client, sessionId, {
+        expectedWorkspace, content: true, includeOutputs: true, turnLimit: Math.min(turnLimit, 12)
+      });
+      // Desktop dispatch enters Codex as a native delegation, outside the public transcript.
+      const found = Object.create(null);
+      for (const turn of turns) {
+        for (const item of Array.isArray(turn.items) ? turn.items : []) {
+          if (item?.type !== 'functionCallOutput' || item.namespace !== 'codex_app'
+              || !['create_thread', 'send_message_to_thread'].includes(item.name) || typeof item.output?.text !== 'string') continue;
+          const operationId = nativeDispatchEnvelope.exec(item.output.text)?.[1];
+          if (wanted.delete(operationId)) found[operationId] = turn.id;
+        }
+      }
+      return found;
     });
   }
 

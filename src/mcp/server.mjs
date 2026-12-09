@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import manifest from '../../package.json' with { type: 'json' };
 import { createAdapters } from '../adapters/targets.mjs';
 import { startRemoteWatcher } from '../adapters/remote-watcher.mjs';
 import { readConfig } from '../shared/config.mjs';
@@ -26,7 +27,7 @@ const toolDefinition = (name, description, properties, required, readOnlyHint) =
   annotations: { readOnlyHint }
 });
 
-function defineTools(targetNames, autoWake) {
+function defineTools(targetNames, autoWake, cageOriginStdin) {
   const target = { type: 'string', enum: targetNames };
   const session = { target, sessionId };
   const writeSession = { ...session, expectedWorkspace: { ...text(4096), description: '目标会话预期的绝对工作区路径。' } };
@@ -43,19 +44,20 @@ function defineTools(targetNames, autoWake) {
       ...writeSession, prompt: text(128_000), ...overrides,
       mode: { type: 'string', enum: ['queue', 'steer'], default: 'queue' },
       operationId: { ...text(128), pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$' },
-      ...(autoWake && {
-        notifyOnFinish: { type: 'boolean' },
-        autoReadOnFinish: { type: 'boolean', description: '用户明确授权时，为本会话开启完成后自动读取。' }
-      })
+      ...(autoWake && { notifyOnFinish: { type: 'boolean' } }),
+      ...((autoWake || cageOriginStdin) && { autoReadOnFinish: { type: 'boolean', description: cageOriginStdin
+        ? '默认把本次任务结果回推到发起派单的已授权 Cage 会话。传 false 关闭本轮回推。'
+        : '默认将本轮结果回推到发起对话。传 false 关闭本轮回推。' } })
     }, [...writeSessionKeys, 'prompt'], false),
     toolDefinition('bridge_interrupt', '在显式 101 daemon 或已配置的 DSH、Cage 中中断与 expectedTurnId 匹配的当前轮次。', {
       ...writeSession, expectedTurnId: text(200)
     }, [...writeSessionKeys, 'expectedTurnId'], false),
     toolDefinition('bridge_create', '在指定工作区新建原生会话，可提供首条消息。', {
       target, workspacePath: text(4096), title: text(512), prompt: text(128_000), ...overrides,
-      ...(autoWake && {
+      ...((autoWake || cageOriginStdin) && {
         autoReadOnFinish: { type: 'boolean', default: true,
-          description: '默认开启新会话的自动读取，默认最多 5 轮并回读到当前对话。传 false 关闭。' }
+          description: cageOriginStdin ? '有首条消息时，默认将结果回推到发起派单的已授权 Cage 会话。传 false 关闭。'
+            : '有首条消息时，默认将本轮结果回推到发起对话。传 false 关闭。' }
       })
     }, ['target', 'workspacePath', 'title'], false)
   ];
@@ -83,7 +85,8 @@ function validateArgs(tool, args) {
 
 export function createToolInvoker(adapters, {
   clock = Date.now, loadState = () => readLocalJson('state.json'), post = postSidecar, launchWatcher, env = process.env,
-  excludedTargets = new Set(), autoWake = true
+  excludedTargets = new Set(), autoWake = true, cageOrigin,
+  dispatchClock = () => performance.timeOrigin + performance.now()
 } = {}) {
   const recentSends = new Map();
   const load = () => Promise.resolve().then(loadState).catch(() => null);
@@ -99,6 +102,15 @@ export function createToolInvoker(adapters, {
     ...(validHostId(env.ANTIGRAVITY_CONVERSATION_ID) && { conversationId: env.ANTIGRAVITY_CONVERSATION_ID }),
     ...(validHostId(env.ANTIGRAVITY_PROJECT_ID) && { projectId: env.ANTIGRAVITY_PROJECT_ID })
   };
+  const originRequest = (route, body) => Promise.resolve().then(() => post(route, body, { timeoutMs: 8000 })).catch(() => false);
+  const originUnavailable = { result: 'not_sent', reason: 'cage_origin_unavailable',
+    message: '无法确认发起会话的回推授权。请核对后重试。' };
+  const hasCageOrigin = typeof cageOrigin === 'string';
+  function reportRoute(result, available) {
+    return { ...result, returnToOrigin: available ? 'registered' : 'unavailable', ...(!available && {
+      returnMessage: '原会话自动回推未登记，可用 bridge_read 核对任务结果，请勿重复派单。'
+    }) };
+  }
 
   async function list(args) {
     const selected = !args.target || args.target === 'all'
@@ -137,6 +149,7 @@ export function createToolInvoker(adapters, {
   }
 
   async function send(adapter, args) {
+    const dispatchStartedAt = dispatchClock();
     const now = clock();
     for (const [key, value] of recentSends) if (value.expiresAt <= now) recentSends.delete(key);
     const key = createHash('sha256').update(JSON.stringify([args.target, args.sessionId, args.prompt])).digest('hex');
@@ -146,20 +159,34 @@ export function createToolInvoker(adapters, {
     const mode = args.mode ?? 'queue';
     const guard = { operationId, expiresAt: Infinity };
     recentSends.set(key, guard);
+    const route = { target: args.target, sessionId: args.sessionId, operationId };
+    const original = hasCageOrigin;
+    let reserved = false;
     try {
+      if (original) {
+        reserved = await originRequest('/api/origin-dispatch', { ...route, action: 'reserve', proof: cageOrigin });
+        if (!reserved) { recentSends.delete(key); return originUnavailable; }
+      }
       const result = await adapter.send({
         sessionId: args.sessionId, expectedWorkspace: args.expectedWorkspace, prompt: args.prompt, mode, operationId,
         ...(args.thinking !== undefined && { thinking: args.thinking }),
         ...(args.model !== undefined && { model: args.model })
       });
       if (result.result === 'not_sent') recentSends.delete(key);
-      if (result.result === 'accepted') notify({
+      const notice = {
         action: 'send', target: args.target, sessionId: args.sessionId, workspacePath: args.expectedWorkspace,
         mode, turnId: result.turnId, beforeTurnId: result.beforeTurnId,
         ...(result.receipt !== undefined && { receipt: result.receipt }),
-        ...host,
+        ...host, operationId, dispatchStartedAt,
         ...(args.autoReadOnFinish !== undefined && { autoReadOnFinish: args.autoReadOnFinish })
-      });
+      };
+      if (result.result === 'accepted' && cageOrigin !== undefined) {
+        const saved = await originRequest('/api/nudge', { ...notice, ...route, trackingOnly: true,
+          returnToCage: original ? 'reserved' : false });
+        if (saved && original) reserved = false;
+        return args.autoReadOnFinish !== false ? reportRoute(result, original && saved) : result;
+      }
+      if (result.result === 'accepted') notify(notice);
       if (autoWake && result.result === 'accepted' && args.target === '101-codex' && args.notifyOnFinish === true) {
         let watcher = { started: false, reason: 'watcher_launch_failed' };
         try {
@@ -172,6 +199,7 @@ export function createToolInvoker(adapters, {
       }
       return result;
     } finally {
+      if (reserved) await originRequest('/api/origin-dispatch', { ...route, action: 'release' });
       guard.expiresAt = clock() + 60_000;
     }
   }
@@ -184,20 +212,34 @@ export function createToolInvoker(adapters, {
     const adapter = adapters[args.target];
     if (!adapter && optionalTargets.includes(args.target)) throw unconfigured(args.target);
     if (name === 'bridge_create') {
+      const dispatchStartedAt = dispatchClock();
+      const original = hasCageOrigin && args.prompt !== undefined;
+      if (original && !await originRequest('/api/origin-dispatch', { target: args.target, action: 'check', proof: cageOrigin })) {
+        return originUnavailable;
+      }
+      const operationId = original || (autoWake && args.prompt !== undefined) ? randomUUID() : undefined;
       const result = await adapter.create({
-        workspacePath: args.workspacePath, title: args.title, prompt: args.prompt,
+        workspacePath: args.workspacePath, title: args.title,
+        prompt: operationId ? '[AGY_BRIDGE_OP:' + operationId + ']\n' + args.prompt : args.prompt,
         ...(args.thinking !== undefined && { thinking: args.thinking }),
         ...(args.model !== undefined && { model: args.model })
       });
       if (result.result === 'created') {
         const started = args.prompt !== undefined && (result.promptDelivery === undefined || result.promptDelivery.result === 'accepted');
-        notify({
+        const notice = {
           action: 'create', target: args.target, sessionId: result.sessionId, workspacePath: result.workspacePath,
           autoReadOnFinish: args.autoReadOnFinish !== false,
-          ...host,
+          ...host, ...(operationId && { operationId, dispatchStartedAt }),
           ...(started && { tracking: true, turnId: result.promptDelivery?.turnId, beforeTurnId: result.promptDelivery?.beforeTurnId,
             ...(result.promptDelivery?.receipt !== undefined && { receipt: result.promptDelivery.receipt }) })
-        });
+        };
+        if (started && cageOrigin !== undefined) {
+          const saved = await originRequest('/api/nudge', { ...notice, trackingOnly: true,
+            returnToCage: original ? 'created' : false,
+            ...(original && { operationId, proof: cageOrigin }) });
+          return args.autoReadOnFinish !== false ? reportRoute(result, original && saved) : result;
+        }
+        notify(notice);
       }
       return result;
     }
@@ -236,11 +278,15 @@ export function createToolInvoker(adapters, {
 }
 
 export async function serve(adapters, {
-  input = process.stdin, output = process.stdout, excludedTargets = new Set(), autoWake = true, ...options
+  input = process.stdin, output = process.stdout, excludedTargets = new Set(), autoWake = true, cageOriginStdin = false, ...options
 } = {}) {
-  const toolDefinitions = defineTools(toolTargets.filter(id => !excludedTargets.has(id)), autoWake);
+  if (cageOriginStdin) {
+    excludedTargets = new Set([...excludedTargets, 'cage-claude']);
+    autoWake = false;
+  }
+  const toolDefinitions = defineTools(toolTargets.filter(id => !excludedTargets.has(id)), autoWake, cageOriginStdin);
   const toolsByName = new Map(toolDefinitions.map(tool => [tool.name, tool]));
-  const invokeTool = createToolInvoker(adapters, { ...options, excludedTargets, autoWake });
+  let invokeTool = cageOriginStdin ? null : createToolInvoker(adapters, { ...options, excludedTargets, autoWake });
   const lines = createInterface({ input, crlfDelay: Infinity });
   const tasks = new Set();
   let version;
@@ -264,7 +310,7 @@ export async function serve(adapters, {
         return error(id, -32602, 'Invalid initialization parameters');
       }
       version = versions.includes(params.protocolVersion) ? params.protocolVersion : versions[0];
-      return respond(id, { result: { protocolVersion: version, capabilities: { tools: {} }, serverInfo: { name: 'native-bridge', version: '0.1.0' } } });
+      return respond(id, { result: { protocolVersion: version, capabilities: { tools: {} }, serverInfo: { name: 'native-bridge', version: manifest.version } } });
     }
     if (method === 'ping') return respond(id, { result: {} });
     if (!ready) return error(id, -32002, 'Server not initialized');
@@ -308,6 +354,12 @@ export async function serve(adapters, {
   }
 
   for await (const line of lines) {
+    if (!invokeTool) {
+      const proof = /^CAGE-ORIGIN (-|[0-9a-f-]{36}\.[0-9a-f-]{36}\.[0-9a-f]{64})$/.exec(line)?.[1];
+      if (!proof) throw new BridgeError('INVALID_CAGE_ORIGIN', 'Cage MCP 发起会话握手失败。');
+      invokeTool = createToolInvoker(adapters, { ...options, excludedTargets, autoWake: false, cageOrigin: proof === '-' ? null : proof });
+      continue;
+    }
     if (!line.trim()) continue;
     const task = handleLine(line).then(response => {
       if (response) output.write(JSON.stringify(response) + '\n');
@@ -321,7 +373,7 @@ export async function serve(adapters, {
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   try {
     const { values } = parseArgs({
-      options: { 'exclude-targets': { type: 'string' }, 'no-auto-wake': { type: 'boolean' } }
+      options: { 'exclude-targets': { type: 'string' }, 'no-auto-wake': { type: 'boolean' }, 'cage-origin-stdin': { type: 'boolean' } }
     });
     const exclusions = values['exclude-targets'] ?? process.env.AGENT_BRIDGE_EXCLUDE_TARGETS ?? '';
     const excludedTargets = new Set(exclusions.split(',').map(value => value.trim()).filter(Boolean));
@@ -330,8 +382,10 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
       throw new BridgeError('INVALID_ARGUMENTS', '请为 --exclude-targets 或 AGENT_BRIDGE_EXCLUDE_TARGETS 提供有效目标。');
     }
     const config = await readConfig();
+    const originStdin = values['cage-origin-stdin'] || process.env.AGENT_NATIVE_BRIDGE_CAGE_ORIGIN_STDIN === '1';
     await serve(createAdapters(config), {
-      excludedTargets, autoWake: !values['no-auto-wake'], launchWatcher: input => startRemoteWatcher(config.remote, input)
+      excludedTargets, autoWake: !values['no-auto-wake'], cageOriginStdin: originStdin,
+      launchWatcher: input => startRemoteWatcher(config.remote, input)
     });
   } catch (error) {
     process.stderr.write(errorDetails(error).message + '\n');

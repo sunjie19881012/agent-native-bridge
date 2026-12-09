@@ -2,6 +2,12 @@ import { BridgeError } from './errors.mjs';
 
 const privateContext = /# AGENTS\.md instructions|<(?:environment_context|permissions instructions|system|developer)(?:\s|>)/i;
 
+export function hasDispatchedTurn(messages, turnId, operationId) {
+  return Array.isArray(messages) && messages.some(row => row?.role === 'user' && row.turnId === turnId
+    && (row.operationId === operationId || (typeof row.text === 'string'
+      && row.text.split(/\r?\n/).includes('[AGY_BRIDGE_OP:' + operationId + ']'))));
+}
+
 export function redact(text) {
   return text
     .replace(/-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-]*PRIVATE KEY-----|$)/g, '[已遮盖]')
@@ -61,7 +67,7 @@ function invalidCursor() {
 
 // Native APIs page different units. Keep unread public messages in the same
 // native page when it exceeds the public message limit.
-export async function readPublicPage(identity, { limit = 3, cursor, maxChars = 12_000, preserveBudget = false } = {}, fetchPage) {
+export async function readPublicPage(identity, { limit = 3, cursor, maxChars = 12_000, preserveBudget = false, turnId } = {}, fetchPage) {
   let position = { native: null, offset: 0, kind: null, anchor: null };
   if (cursor !== undefined) {
     try {
@@ -85,7 +91,7 @@ export async function readPublicPage(identity, { limit = 3, cursor, maxChars = 1
   for (let scan = 0; scan < 20; scan++) {
     const page = await fetchPage(position, limit);
     if (position.kind && page.kind !== position.kind) throw invalidCursor();
-    const visible = page.entries.map(publicMessage).filter(Boolean);
+    const visible = page.entries.filter(entry => !turnId || entry.turnId === turnId).map(publicMessage).filter(Boolean);
     if (position.offset && (position.anchor !== page.anchor || position.offset >= visible.length)) throw invalidCursor();
     pageTruncated ||= page.truncated === true;
     const limitEnd = Math.min(visible.length, position.offset + limit - messages.length);

@@ -33,7 +33,8 @@ function pairedSummary(snapshot, prefs, conversationId) {
   if (!validHostId(conversationId)) return null;
   const sessions = [];
   for (const [key, pref] of Object.entries(prefs?.sessions ?? {})) {
-    if (pref?.pairedConversationId !== conversationId || pref.hidden === true) continue;
+    const source = pref?.mainSession;
+    if (source?.target !== 'antigravity' || source.sessionId !== conversationId || pref.hidden === true) continue;
     const separator = key.indexOf(':');
     const target = key.slice(0, separator);
     const sessionId = key.slice(separator + 1);
@@ -42,8 +43,8 @@ function pairedSummary(snapshot, prefs, conversationId) {
     const match = row => row.sessionId === sessionId;
     const find = rows => Array.isArray(rows) ? rows.find(match) : undefined;
     const row = find(group?.sessions) ?? find(group?.catalog?.sessions);
-    const label = cleanPairText(pref.pairLabel ?? pref.pairedConversationTitle ?? row?.title, 12)?.replace(/[「」]/g, '');
-    sessions.push({ target, sessionId, label, pairedAt: Date.parse(pref.pairedAt) || 0 });
+    const label = cleanPairText(pref.pairLabel ?? row?.title, 12)?.replace(/[「」]/g, '');
+    sessions.push({ target, sessionId, label, pairedAt: source.acceptedAt ?? 0 });
   }
   sessions.sort((a, b) => b.pairedAt - a.pairedAt);
   if (!sessions.length) return null;

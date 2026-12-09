@@ -174,6 +174,34 @@ test('快照跟踪派发前后轮次、审批和完成未读，额度只保存 C
   assert.equal(update('idle', 'last', 'interrupted').row.unread.kind, 'interrupted');
 });
 
+test('和旧派单匹配的心跳结果不能回推给抢先登记的新发起会话', () => {
+  const target = '101-codex';
+  const sessionId = 'worker';
+  const source = { target: 'antigravity', sessionId: 'new-chat', operationId: 'new-op', dispatchId: 'new-op', returnEnabled: true };
+  const state = recordDispatch(initialSnapshot(), { action: 'send', target, sessionId, mainSession: source }, 10_000);
+  const sample = operationId => ({ sessions: [{ target, sessionId, state: 'idle', workspacePath: '/work',
+    latestTurn: { id: 'same-turn', status: 'completed' }, dispatchMatches: { [operationId]: 'same-turn' } }], catalog: [] });
+  const stale = applySamples(state, [[target, sample('old-op')]], 10_010);
+  assert.deepEqual(stale.transitions.filter(event => event.source), []);
+  assert.equal(stale.state.targets[target].sessions[0].pendingReturns[0].source.sessionId, 'new-chat');
+  const current = applySamples(stale.state, [[target, sample('new-op')]], 10_020);
+  assert.equal(current.transitions.length, 1);
+  assert.deepEqual(current.transitions[0].source, source);
+});
+
+test('24 小时还未匹配的回推标记过期，离线期间也能显示', () => {
+  const target = '101-codex';
+  const source = { target: 'antigravity', sessionId: 'origin', dispatchId: 'old-op', returnEnabled: true };
+  const started = 1000;
+  const state = recordDispatch(initialSnapshot(), { action: 'send', target, sessionId: 'worker', mainSession: source }, started);
+  const failure = [[target, { error: { code: 'UNAVAILABLE' } }]];
+  assert.equal(applySamples(state, failure, started + 6 * 60 * 60_000).state.targets[target].sessions[0].pendingReturns.length, 1);
+  const expires = started + 24 * 60 * 60_000;
+  const row = applySamples(state, failure, expires).state.targets[target].sessions[0];
+  assert.equal(row.returnExpiredAt, expires);
+  assert.deepEqual(row.pendingReturns, []);
+});
+
 test('过期终态未读会从快照清掉，仍被探测的会话清除未读，待审批保持未读', () => {
   const target = '101-codex';
   const at = 10_000;

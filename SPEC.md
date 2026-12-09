@@ -175,7 +175,7 @@ MCP 协议遵循 stdio JSON-RPC（兼容 `2024-11-05` / `2025-03-26` / `2025-11-
   6. 若 `Sidecar` 已启用（P2），发送成功后读取 `sidecar-runtime.json` 触发 `/api/nudge`（即时 + 5s + 15s 补探），通知失败静默忽略，不影响派活返回；
   7. 仅在 `101-codex` 派发获原生 `accepted` 且 `notifyOnFinish === true` 时，单条短 SSH 在 101 脱离启动一次性守望。回执额外报告 `notifyWatcher: { started, reason? }`，守望失败不改变原派发结果。守望沿原传输只读检查目标轮次，每 15 秒探测，审批等待提醒最多一次，完成、失败、中断或超时提醒后退出。默认 4 小时，配置上限 8 小时。SendKey 仅在 101 从 `SCT_KEY`、`~/.sct-key` 或 `remote.notifyKeyPath` 依次读取，微信内容只含状态及任务标识。
   8. DSH 使用协作插件原生操作，写入前核对目标主机、工作区和会话。只有明确鉴权拒绝才可换取 Bridge 2.10 Cookie，写入回执不明时返回 `unknown`。
-  9. 收到 `accepted` 后在 nudge 带上宿主环境提供的对话 ID、项目 ID 及可选 `autoReadOnFinish`。显式设为 `true` 时为该会话开启自动读取。处于熔断状态的会话只能从侧栏重新开启。
+  9. 收到 `accepted` 后在 nudge 带上宿主环境提供的对话 ID、项目 ID 及可选 `autoReadOnFinish`。已识别的发起对话默认接收本轮回推。
 
 #### 5. `bridge_interrupt`（写操作）
 - **输入**：`{ target, sessionId, expectedWorkspace, expectedTurnId }`（全部必填）
@@ -184,7 +184,7 @@ MCP 协议遵循 stdio JSON-RPC（兼容 `2024-11-05` / `2025-03-26` / `2025-11-
 #### 6. `bridge_create`（写操作）
 - **输入**：`{ target, workspacePath, title, prompt?, thinking?, model?, autoReadOnFinish? }`
 - **行为**：桌面 Codex 先用 `list_projects` 唯一匹配归一化的本地项目，再调用 `create_thread`。没有唯一匹配返回 `not_sent`。如果原生工具声明必需首条消息但未提供 `prompt`，返回 `not_sent / initial_prompt_required`。仅在显式提供且原生工具支持时下传 `thinking`、`model`。101 显式 daemon 使用 `thread/start`。DSH 在同工作区定位现有会话后调用 `create`，校验 `hostId`、`workspacePath`、`nativeTaskId`、`independent`。
-- **回执**：`{ result: 'created', target, sessionId, workspacePath, title, reminder }`。`reminder` 为「请在原窗口核对新会话的模型、思考强度与审批策略。」显式 daemon 和 DSH 可返回独立的首轮派发回执。创建回执不明时去原窗口核对，不自动重试。创建成功后尽力通知 Sidecar。识别到当前 Antigravity 对话时自动绑定并开启自动读取，默认最多跟进 5 轮。传 `autoReadOnFinish: false` 可关闭默认开启。
+- **回执**：`{ result: 'created', target, sessionId, workspacePath, title, reminder }`。`reminder` 为「请在原窗口核对新会话的模型、思考强度与审批策略。」显式 daemon 和 DSH 可返回独立的首轮派发回执。创建回执不明时去原窗口核对，不自动重试。创建成功后尽力通知 Sidecar。只在首条消息确认受理并识别发起方后登记主会话。传 `autoReadOnFinish: false` 可关闭本轮回推。
 
 ---
 
@@ -240,13 +240,13 @@ MCP 协议遵循 stdio JSON-RPC（兼容 `2024-11-05` / `2025-03-26` / `2025-11-
 ### 阶段 3（P3）：微信提醒、DSH、新建会话、多机配置与 Markdown
 - **交付范围**：`scripts/101-turn-watcher.mjs`、`src/adapters/dsh.mjs`、四端 `bridge_create`、`configs/config.example.json` 和 `docs/MULTI-MACHINE.md`。侧栏「读会话」用 DOM 渲染 Markdown，原始 HTML 按文字显示，仅 HTTP(S) 链接可点击，MCP 公开问答结构保持一致。
 - **离线验收**：覆盖守望状态跃迁、超时、密钥脱敏与启动失败降级，DSH 认证、四端新建、未配置静默、写入回执不明和 Markdown 的常见语法及 XSS 防护。
-- **按会话自动读取**：已有会话默认关闭，MCP `bridge_create` 新建并绑定的会话默认开启，支持显式关闭。侧栏开启时依次使用当前 Antigravity 对话 ID、最近派发记录、Sidecar 环境变量。缺少有效对话时返回 400。绑定只用于对应会话，未隐藏的启用会话纳入心跳监控。会话跃迁到完成、失败或中断后，Sidecar 按轮次读取脱敏的公开问答，构建不超过 4,000 字符的消息，并异步调用宿主 `agentapi send-message`（30 秒超时）。消息包含目标、会话 ID、标题、预期工作区、轮次 ID 和计数。Antigravity 按已获授权的原任务验收，遇到完成、审批或需用户决策时停止派发。
-- **去重和上限**：终态推送按 `turnId` 去重，间隔不少于 30 秒。等待审批时每轮只推送一次提醒，正文读取和轮次计数均跳过。上限取会话 `prefs.sessions[key].autoReadLimit`，其次取 `config.sidecar.maxAutoReads`，默认 5，范围 1 到 20。控件只在开启后出现。最后一轮提示停止派发并将开关关闭、落盘。手动重新开启时归零，保留已推送轮次记录。原生读取或宿主调用失败在卡片显示简要错误，心跳继续运行。
+- **按轮次回推**：完成、失败或中断后，Sidecar 按已登记轮次读取脱敏的公开问答，生成最多 4,000 字符的回执。Cage 走已有桥接权限，Antigravity 走宿主的 agentapi。回执只给该轮的当前主会话。
+- **去重和待审批**：按派单编号与轮次区分终态及待审批提醒。待审批仅提醒原窗口处理。回推前再次检查主会话是否已被后来的派单覆盖。
 
 ### 阶段 4（P4）：101 本地双会话自动接力脚本 + 平台分工收口
 - **交付范围**：101 本地串行接力模板（不跨公网/内网、有最大返工轮次上限、完成发微信后退出），以及与既有协作服务的清晰分工文档。
-- **多窗口并行配对标识**：记录 Antigravity 对话 ID 与 Codex／DSH 会话的关联。在卡片上展示所属对话标题或自定义短标签，切换 Antigravity 窗口时自动高亮「当前对话」关联的会话，并提供「仅看当前对话」筛选。
-- **本地偏好**：`prefs.sessions[key]` 按会话记录 `pairedConversationId`、`pairedConversationTitle`、`pairLabel`、`pairedAt`。派发、新建及开启侧栏自动读取时自动关联，也支持在 `/api/prefs` 手动绑定、取消绑定或编辑标签。标题与标签清理控制字符并遮盖凭据，分别最多 80 和 32 字。宿主地址及令牌可用时，异步读取本机 `ConversationService/GetConversation`，3 秒超时，失败时显示标签或短 ID。手动配对独立于已授权的自动读取唤醒目标。
+- **多窗口主会话**：每条执行会话在已受理的派单中，按发起时间显示最新的发起对话。Antigravity 侧栏按宿主对话筛选，独立看板按最近一次已识别的发起对话筛选。每轮回执只投递给该轮发起方，最长跟踪 24 小时，过期后在卡片提示。
+- **本地记录**：每条执行会话在 prefs.sessions[key].mainSession 保存经确认的发起方、派单编号和登记时间。派单成功后更新记录，只读查看、空会话新建与原生窗口任务不会登记。
 - 当前 Antigravity 对话已配对 Codex、DSH 或 Cage Claude，或用户指定了协作窗口时，具体执行类工作默认交给协作窗口，包括大范围源码阅读与检索、日志排查、配置与文档梳理、脚本执行、代码改动和自测。后续任务和返修统一用 `bridge_send` 交回同一协作窗口。
   Antigravity 专注做大脑、轻量顺手活与验收：纯思考与输出任务（需求澄清、方案设计、问答分析、文案起草、评审决策），以及已定位清楚、只需改动几行的极简单微调在本端直接完成；其余仅在定向验收抽查（核对关键 diff 或测试结论）、用户明确要求本端直接动手或协作窗口缺乏所需环境、权限、工具时在本端操作。
   设计图、UI、网页布局、图片布局、视频剪辑等视觉与界面任务由 Antigravity 先确定设计样式、视觉规范与布局方案，协作窗口严格按规范落地。SessionStart 按当前对话注入简短分工提示，自动读取唤醒和技能同步该规则。
@@ -264,9 +264,9 @@ MCP 协议遵循 stdio JSON-RPC（兼容 `2024-11-05` / `2025-03-26` / `2025-11-
   1. **插件与侧栏图标（`logo.svg`）**：由 Antigravity 设计简洁高辨识度的矢量品牌图标 `logo.svg`，接入 `plugin.json`（`"logo": "logo.svg"`）、同步更新 `scripts/install.ps1` 安装文件清单，并在侧边栏标题／页面 favicon 中统一复用；
   2. **现代 IDE 视觉令牌**：重构亮/暗双主题中性表面层级、细腻描边、圆角与低饱和语义色，统一字体、字号、字重与间距节奏；
   3. **紧凑顶栏与单行筛选**：精简标题与同步状态指示，紧凑呈现 5h/7d 额度胶囊，将刷新/暂停/通知收拢为轻量化图标/紧凑按钮，搜索框与「仅看当前对话」并入高密度筛选条；
-  4. **卡片信息分层与低频收纳**：主排左侧提供「读会话」「引用」和「全自动」，开启自动读取后显示 38px 轮数输入框。右侧放星标和「···」，更多面板收纳标签、配对和隐藏操作，刷新后保留展开状态。状态点、两行标题、单行工作区和配对芯片保持信息层次，终态保留新回复提示。
+  4. **卡片信息分层与低频收纳**：左侧提供「读会话」「引用」，右侧提供星标和「···」。卡片显示主会话、工作区及状态。隐藏操作放在更多面板。
   5. **摘要阅读与窄屏适配**：打磨 Markdown 摘要内的代码块、表格、引用与角色分隔样式；保障 260px 窄侧栏不溢出、键盘导航与 ARIA 语义完整。
-- **当前对话聚焦**：同一 Antigravity 对话可跨端关联多个会话。有未隐藏关联时默认只显示这些会话和所属分组，用户手动选择按对话保留到侧栏重新加载。聚焦视图若有其他未隐藏待审批会话，工具栏下方显示查看全部入口。SessionStart 有多条关联时提示总数和最近关联会话，保留默认分工。
+- **当前对话聚焦**：默认显示全部会话。「仅看当前对话」筛选主会话为当前发起方的执行会话，有其他待审批会话时提供查看全部的入口。
 - **离线与真机验收**：保留全部既有 Sidecar API、状态机、配对筛选、自动读取与防 XSS 断言，补充图标、聚焦、更多面板和 SessionStart 一对多测试。真机在 Antigravity 亮／暗主题与窄／宽侧栏下目视验收。
 
 ---

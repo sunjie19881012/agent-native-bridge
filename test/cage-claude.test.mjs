@@ -250,7 +250,10 @@ test('Cage 审批超时只提醒一次，停止详情高频轮询与自动读取
     : detail(session, { active: true, turns: [{ id: turn, status: 'running', approval: { tool: 'Bash' } }] }));
   const adapter = f.make();
   const started = await adapter.heartbeat();
-  let next = applySamples(initialSnapshot(undefined, [target]), [[target, started]], now);
+  const source = { target: 'antigravity', sessionId: 'chat_a', dispatchId: 'run-one', acceptedAt: now, returnEnabled: true };
+  const tracked = recordDispatch(initialSnapshot(undefined, [target]), { action: 'send', target, sessionId: session,
+    workspacePath: workspace, turnId: turn, mainSession: source }, now);
+  let next = applySamples(tracked, [[target, started]], now);
   assert.equal(next.state.intervalMs, heartbeatMs.active);
   f.clock(now + 900_000);
   const before = f.calls.length;
@@ -260,10 +263,10 @@ test('Cage 审批超时只提醒一次，停止详情高频轮询与自动读取
   assert.equal(next.state.intervalMs, heartbeatMs.idle);
   assert.equal(next.transitions[0].kind, 'approval_timeout');
   assert.equal(watchIds(next.state.targets[target], {}, { target }).length, 0);
-  assert.deepEqual(applySamples(next.state, [[target, expired]], now + 901_000).transitions, []);
+  assert.deepEqual(applySamples(next.state, [[target, expired]], now + 901_000).transitions.map(event => event.kind), ['approval_timeout']);
   assert.equal(recordDispatch(next.state, { action: 'send', target, sessionId: session }, now + 901_000)
     .targets[target].sessions[0].approvalTimedOut, false);
-  let prefs = { autoRead: true, autoReadRunId: 'run-one', autoReadConversationId: 'chat_a' };
+  let prefs = {};
   const notices = [];
   let notified;
   const receiptReady = new Promise(resolve => { notified = resolve; });
@@ -279,7 +282,7 @@ test('Cage 审批超时只提醒一次，停止详情高频轮询与自动读取
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(notices.length, 1);
   assert.match(notices[0], /审批等待超时/);
-  assert.equal(prefs.autoRead, false);
+  assert.equal(prefs.returnHistory.length, 1);
 });
 
 test('空闲的活终端只读摘要，派单后摘要滞后时仍跟踪该轮直到结束', async t => {

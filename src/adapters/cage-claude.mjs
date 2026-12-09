@@ -12,6 +12,7 @@ import { BridgeError, errorDetails, notSent } from '../shared/errors.mjs';
 const target = 'cage-claude';
 const sessions = '/api/mobile/cli/sessions';
 const quota = '/api/bridge/quota';
+const origin = '/api/bridge/origin';
 const source = '[来自 Agent指挥中心]';
 const uuid4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const operationPattern = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
@@ -39,7 +40,7 @@ function sessionPath(id) {
 
 function allowedRoute(method, route) {
   if (method === 'GET' && (route === sessions || route === quota)) return true;
-  if (method === 'POST' && route === sessions) return true;
+  if (method === 'POST' && (route === sessions || route === origin)) return true;
   if (!route.startsWith(sessions + '/')) return false;
   const [id, action, extra] = route.slice(sessions.length + 1).split('/');
   return extra === undefined && uuid4.test(id)
@@ -176,6 +177,13 @@ export class CageClaude {
     return this.verify(await this.request('GET', sessionPath(id)), id);
   }
 
+  async verifyOrigin(proof) {
+    const value = await this.request('POST', origin, { proof });
+    sessionPath(value.session_id);
+    if (value.workspace !== this.config.workspacePath) throw forbidden();
+    return { sessionId: value.session_id, expectedWorkspace: value.workspace };
+  }
+
   summary(row, detailed = false) {
     const turns = detailed ? normalizeTurns(row.turns) : row.turns;
     const latest = turns?.at(-1);
@@ -200,10 +208,11 @@ export class CageClaude {
     return (await this.sample({ limit })).sessions;
   }
 
-  async sample({ limit = 100, previousSessions = [], includeQuota = false } = {}) {
+  async sample({ limit = 100, previousSessions = [], includeQuota = false, overlappingReturns = [] } = {}) {
     const value = await this.request('GET', sessions);
     if (!Array.isArray(value.sessions)) throw invalid();
     const priorById = new Map(previousSessions.map(item => [item.sessionId, item]));
+    const overlapping = new Set(overlappingReturns);
     const now = this.clock();
     const details = await Promise.all(value.sessions.slice(0, limit).map(async raw => {
       const row = this.verify(raw);
@@ -216,10 +225,14 @@ export class CageClaude {
       }
       // An admitted or previously active turn also gets one final detail read
       // when the catalog goes idle, so a completed receipt can be observed.
-      if (!inFlight && (!prior || prior.approvalTimedOut || (!prior.tracking && !['active', 'waiting_approval'].includes(prior.state)))) {
+      if (!inFlight && !overlapping.has(row.id) && (!prior || prior.approvalTimedOut
+          || (!prior.tracking && !prior.pendingReturns?.length && !['active', 'waiting_approval'].includes(prior.state)))) {
         return this.summary(row);
       }
-      const current = this.summary(await this.detail(row.id), true);
+      const detail = await this.detail(row.id);
+      const current = this.summary(detail, true);
+      if (overlapping.has(row.id)) current.recentTurns = normalizeTurns(detail.turns).slice(-24)
+        .map(turn => ({ id: turn.id, status: turnStatus(turn.status) }));
       if (current.state === 'waiting_approval') {
         current.approvalSince = prior?.state === 'waiting_approval' && prior.activeTurnId === current.activeTurnId
           ? prior.approvalSince ?? now : now;

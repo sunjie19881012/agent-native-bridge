@@ -106,8 +106,8 @@ export class RemoteCodex {
     return this.withDaemon(client => client.request('account/rateLimits/read', {}));
   }
 
-  async heartbeat({ sessionIds, includeQuota }) {
-    if (this.desktop) return this.desktop.heartbeat({ sessionIds, includeQuota });
+  async heartbeat({ sessionIds, includeQuota, overlappingReturns = [] }) {
+    if (this.desktop) return this.desktop.heartbeat({ sessionIds, includeQuota, overlappingReturns });
     return this.withDaemon(async client => {
       const wanted = new Set(sessionIds);
       const cursors = new Set();
@@ -120,11 +120,15 @@ export class RemoteCodex {
         cursors.add(cursor);
       }
       const sessions = [];
+      const overlapping = new Set(overlappingReturns);
       for (const id of wanted) {
         try {
           const thread = await this.identity(client, id);
-          const [latest] = await this.turns(client, id, 1);
-          sessions.push(withLatest(sessionView(target, thread, latest), latest));
+          const turns = await this.turns(client, id, overlapping.has(id) ? 12 : 1);
+          const [latest] = turns;
+          const status = withLatest(sessionView(target, thread, latest), latest);
+          if (overlapping.has(id)) status.recentTurns = turns.map(({ id, status }) => ({ id, status }));
+          sessions.push(status);
         } catch { /* other loaded chats may still be available */ }
       }
       const quota = includeQuota ? await client.request('account/rateLimits/read', {}).catch(() => null) : null;
@@ -149,6 +153,14 @@ export class RemoteCodex {
       kind: 'remote-summary', anchor: turn?.id, nextCursor: page.nextCursor, truncated: turn?.truncated === true,
       entries: (turn?.items ?? []).slice().reverse().map(item => ({ turnId: turn.id, item }))
     };
+  }
+
+  matchesDispatch(dispatch) {
+    return this.desktop?.matchesDispatch(dispatch) ?? false;
+  }
+
+  async findDispatches(dispatch) {
+    return await this.desktop?.findDispatches(dispatch) ?? {};
   }
 
   async read(sessionId, options) {

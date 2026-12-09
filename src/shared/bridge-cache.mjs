@@ -33,7 +33,7 @@ export function cachedCatalog(state, target, now) {
   };
 }
 
-export async function postSidecar(route, value, { directory, fetch = globalThis.fetch, read = readLocalJson } = {}) {
+export async function postSidecar(route, value, { directory, fetch = globalThis.fetch, read = readLocalJson, timeoutMs = 1000 } = {}) {
   try {
     const runtime = await read('sidecar-runtime.json', { directory });
     if (!Number.isInteger(runtime?.port) || runtime.port < 1 || runtime.port > 65_535
@@ -41,7 +41,7 @@ export async function postSidecar(route, value, { directory, fetch = globalThis.
     if (route === '/api/nudge' && value.trackingOnly === true
         && runtime.mode !== 'standalone' && runtime.trackingOnlyNudge !== true) return false;
     const reply = await fetch('http://127.0.0.1:' + runtime.port + route, {
-      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(1000),
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(timeoutMs),
       headers: { 'Content-Type': 'application/json', 'X-Bridge-Token': runtime.nudgeToken },
       body: JSON.stringify(value)
     });

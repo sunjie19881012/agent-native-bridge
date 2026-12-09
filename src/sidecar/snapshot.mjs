@@ -1,6 +1,8 @@
 import { bridgeTargets, sampleAge } from '../shared/bridge-cache.mjs';
 import { busy, heartbeatMs, intervalFor, recentUnreadMs } from './heartbeat.mjs';
 
+export const originTrackingMs = 24 * 60 * 60_000;
+
 export function initialSnapshot(value, targets = bridgeTargets) {
   return {
     sampledAt: value?.sampledAt ?? null,
@@ -31,11 +33,11 @@ export function watchIds(row, fixed, { target, preferences = {} } = {}) {
   const prefix = target + ':';
   const watched = Object.entries(preferences)
     .filter(([key, value]) => key.startsWith(prefix) && key.length > prefix.length
-      && value?.hidden !== true && (value?.starred === true || value?.autoRead === true))
+      && value?.hidden !== true && value?.starred === true)
     .map(([key]) => key.slice(prefix.length));
   return [...new Set([
     ...Object.keys(fixed ?? {}),
-    ...row.sessions.filter(session => !session.approvalTimedOut && (session.tracking || busy(session.state))).map(session => session.sessionId),
+    ...row.sessions.filter(session => !session.approvalTimedOut && (session.tracking || returnRoutes(session).length || busy(session.state))).map(session => session.sessionId),
     ...watched
   ])];
 }
@@ -45,40 +47,75 @@ function isUnreadFresh(unread, now) {
     || (Number.isFinite(unread.at) && now - unread.at <= recentUnreadMs));
 }
 
-function mergeSession(prior, current, now, transitions) {
+export function returnRoutes(session) {
+  if (Array.isArray(session?.pendingReturns)) return session.pendingReturns;
+  const route = session?.tracking;
+  const source = route?.mainSession ?? (route?.cageReturn && {
+    ...route.cageReturn, target: 'cage-claude', dispatchId: route.cageReturn.operationId, returnEnabled: true
+  });
+  return source?.returnEnabled && source.dispatchId ? [{
+    source, turnId: route.turnId, beforeTurnId: route.beforeTurnId,
+    acceptedAt: route.acceptedAt, workspacePath: session.workspacePath
+  }] : [];
+}
+
+function expireReturns(session, now) {
+  const routes = returnRoutes(session);
+  const pendingReturns = routes.filter(({ acceptedAt }) => now - acceptedAt < originTrackingMs);
+  const returnExpiredAt = pendingReturns.length < routes.length ? now : session?.returnExpiredAt;
+  return { pendingReturns, ...(returnExpiredAt && { returnExpiredAt }) };
+}
+
+const terminal = new Set(['completed', 'failed', 'interrupted']);
+
+function mergeSession(prior, { dispatchMatches, recentTurns, ...current }, now, transitions) {
   const latest = current.latestTurn;
-  const tracking = prior?.tracking;
+  const track = prior?.tracking;
   const isBusy = busy(current.state);
-  const matchedTracking = latest && tracking && (tracking.turnId
-    ? latest.id === tracking.turnId
-    : latest.id !== tracking.beforeTurnId || tracking.observedTurnId === latest.id);
   const priorTurn = prior?.latestTurn?.id ?? prior?.activeTurnId;
-  const priorTurnMatches = busy(prior?.state) && (!priorTurn || priorTurn === latest?.id);
-  const finished = !isBusy && !prior?.approvalTimedOut && latest && ['completed', 'failed', 'interrupted'].includes(latest.status)
-    && (matchedTracking || priorTurnMatches);
+  const tracked = track && latest && (track.turnId ? latest.id === track.turnId : latest.id !== track.beforeTurnId);
+  const finished = !isBusy && !prior?.approvalTimedOut && terminal.has(latest?.status)
+    && (tracked || (busy(prior?.state) && (!priorTurn || priorTurn === latest.id)));
   const outcome = finished ? latest.status : isBusy ? null : prior?.outcome ?? null;
-  let unread = prior?.unread ?? null;
-  const event = current.approvalTimedOut && !prior?.approvalTimedOut ? 'approval_timeout'
-    : current.state === 'waiting_approval' && prior?.state !== 'waiting_approval'
-    ? 'waiting_approval' : finished ? outcome : null;
-  if (event) {
-    const turnId = latest?.id ?? (event === 'waiting_approval' ? current.activeTurnId : null);
-    unread = { kind: event, at: now, turnId };
-    transitions.push({ target: current.target, sessionId: current.sessionId, kind: event,
-      turnId, workspacePath: current.workspacePath, title: current.title,
-      ...(tracking?.dashboardOnly && (matchedTracking || tracking.turnId === turnId) && { dashboardOnly: true }) });
-  } else if (isBusy ? current.state !== 'waiting_approval' : prior?.approvalTimedOut || !isUnreadFresh(unread, now)) {
-    unread = null;
-  }
-  return {
-    ...current, outcome, unread, outcomeAt: finished ? now : isBusy ? null : prior?.outcomeAt ?? null,
+  const next = { ...current, outcome, outcomeAt: finished ? now : isBusy ? null : prior?.outcomeAt ?? null,
+    unread: prior?.unread ?? null,
     ...(current.target === 'cage-claude' && { receipt: current.receipt
       ?? (prior?.approvalTimedOut && current.state === 'idle' ? null : prior?.receipt ?? null) }),
-    tracking: tracking && !finished && !current.approvalTimedOut
-      ? { ...tracking, observedTurnId: isBusy && latest && (tracking.mode === 'steer' || latest.id !== tracking.beforeTurnId)
-        ? latest.id : tracking.observedTurnId }
-      : null
+    tracking: track && !finished && !current.approvalTimedOut && now - track.acceptedAt < originTrackingMs ? track : null,
+    ...expireReturns(prior, now)
   };
+  const observed = new Map((recentTurns ?? []).map(turn => [turn.id, turn.status]));
+  if (latest?.id) observed.set(latest.id, latest.status);
+  const identity = { target: current.target, sessionId: current.sessionId, title: current.title };
+  if (current.approvalTimedOut && !prior?.approvalTimedOut) {
+    const turnId = latest?.id ?? current.activeTurnId;
+    next.unread = { kind: 'approval_timeout', at: now, turnId };
+    transitions.push({ ...identity, turnId, kind: 'approval_timeout', workspacePath: current.workspacePath });
+  } else if (current.state === 'waiting_approval' && prior?.state !== 'waiting_approval' || finished) {
+    const kind = finished ? outcome : 'waiting_approval';
+    const turnId = latest?.id ?? current.activeTurnId;
+    next.unread = { kind, at: now, turnId };
+    transitions.push({ ...identity, turnId, kind, workspacePath: current.workspacePath });
+  } else if (isBusy ? current.state !== 'waiting_approval' : prior?.approvalTimedOut || !isUnreadFresh(next.unread, now)) {
+    next.unread = null;
+  }
+
+  const ownedTurns = new Set([...(prior?.returnTurnIds ?? []), ...next.pendingReturns.map(route => route.turnId).filter(Boolean)]);
+  next.pendingReturns = next.pendingReturns.map(route => {
+    const operation = route.source.operationId;
+    const turnId = route.turnId ?? (dispatchMatches && Object.hasOwn(dispatchMatches, operation) ? dispatchMatches[operation] : null);
+    if (!turnId) return route;
+    if (!route.turnId && ownedTurns.has(turnId)) return route;
+    ownedTurns.add(turnId);
+    const status = observed.get(turnId);
+    const result = route.result ?? (terminal.has(status) ? status : null);
+    const kind = result ?? (turnId === (current.activeTurnId ?? latest?.id) &&
+      (current.approvalTimedOut ? 'approval_timeout' : current.state === 'waiting_approval' ? 'waiting_approval' : null));
+    if (kind) transitions.push({ ...identity, turnId, kind, workspacePath: route.workspacePath, source: route.source });
+    return { ...route, turnId, ...(result && { result }) };
+  });
+  if (ownedTurns.size) next.returnTurnIds = [...ownedTurns].slice(-128);
+  return next;
 }
 
 export function applySamples(state, results, now) {
@@ -91,6 +128,7 @@ export function applySamples(state, results, now) {
       const failures = (before.failures ?? 0) + 1;
       targets[target] = {
         ...before, reachable: false, error: sample.error, sampledAt, failures,
+        sessions: before.sessions.map(session => ({ ...session, ...expireReturns(session, now) })),
         retryAt: failures >= 2 ? now + heartbeatMs.offline : null
       };
       continue;
@@ -103,12 +141,13 @@ export function applySamples(state, results, now) {
     });
     for (const session of old.values()) {
       const unreadFresh = isUnreadFresh(session.unread, now);
-      const retained = session.tracking || busy(session.state) || unreadFresh
+      const returns = expireReturns(session, now);
+      const retained = session.tracking || returns.pendingReturns.length || returns.returnExpiredAt || busy(session.state) || unreadFresh
         || (session.outcomeAt && now - session.outcomeAt <= recentUnreadMs);
       if (!retained) continue;
       const unread = unreadFresh ? session.unread : null;
       sessions.push(busy(session.state) && !session.tracking
-        ? { ...session, unread, state: 'unknown', activeTurnId: null } : { ...session, unread });
+        ? { ...session, ...returns, unread, state: 'unknown', activeTurnId: null } : { ...session, ...returns, unread });
     }
     targets[target] = {
       reachable: true, failures: 0, retryAt: null, sampledAt, sessions,
@@ -124,18 +163,25 @@ export function applySamples(state, results, now) {
   };
 }
 
-export function recordDispatch(state, notice, now) {
+export function recordDispatch(state, notice, now, primary = true) {
   if (notice.action !== 'send' && !(notice.action === 'create' && notice.tracking === true)) return state;
   const row = state.targets[notice.target];
   const previous = row.sessions.find(session => session.sessionId === notice.sessionId);
+  const pendingReturns = returnRoutes(previous);
+  const source = notice.mainSession;
+  const turnId = notice.turnId ?? null;
+  // Steering an existing native turn does not start a new turn.
+  const sameTurn = turnId && (previous?.returnTurnIds?.includes(turnId) || pendingReturns.some(route => route.turnId === turnId));
+  const append = source?.returnEnabled && !sameTurn;
   const session = {
     target: notice.target, sessionId: notice.sessionId, title: '', state: 'unknown',
     workspacePath: notice.workspacePath, activeTurnId: null, activeFlags: [], updatedAt: null,
     ...previous,
-    unread: null,
-    ...(notice.target === 'cage-claude' && { receipt: notice.receipt ?? 'accepted', approvalSince: null, approvalTimedOut: false }),
-    tracking: { turnId: notice.turnId ?? null, beforeTurnId: notice.beforeTurnId ?? null, mode: notice.mode, acceptedAt: now,
-      ...(notice.trackingOnly === true && { dashboardOnly: true }) }
+    pendingReturns: append ? [...pendingReturns, { source, turnId, beforeTurnId: notice.beforeTurnId ?? null,
+      acceptedAt: now, workspacePath: notice.workspacePath }] : pendingReturns,
+    ...(primary && { unread: null, returnExpiredAt: null }),
+    ...(primary && notice.target === 'cage-claude' && { receipt: notice.receipt ?? 'accepted', approvalSince: null, approvalTimedOut: false }),
+    ...(primary && { tracking: { turnId, beforeTurnId: notice.beforeTurnId ?? null, mode: notice.mode, acceptedAt: now } })
   };
   return {
     ...state, targets: { ...state.targets, [notice.target]: {

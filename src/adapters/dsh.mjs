@@ -205,17 +205,34 @@ export class DshAdapter {
     return (await this.inspect(sessionId)).status;
   }
 
-  async read(sessionId, { limit = 3, cursor, maxChars = 12_000 } = {}) {
+  async read(sessionId, { limit = 3, cursor, maxChars = 12_000, turnId, includeTurnStatus = false } = {}) {
     const identity = this.identity(sessionId, await this.directory());
-    const response = await this.call('conversation', { ...identity, limit, ...(cursor && { cursor }) });
-    this.checkSession(response, identity, false);
-    if (!Array.isArray(response.messages)) throw invalid();
-    return formatConversation({
+    const selected = [];
+    const completed = new Set();
+    const seen = new Set();
+    let nextCursor = cursor;
+    let response;
+    for (let page = 0; page < (turnId ? 12 : 1); page++) {
+      response = await this.call('conversation', { ...identity, limit, ...(nextCursor && { cursor: nextCursor }) });
+      this.checkSession(response, identity, false);
+      if (!Array.isArray(response.messages)) throw invalid();
+      for (const message of response.messages.slice(-limit).reverse()) {
+        if (includeTurnStatus && message?.role === 'assistant' && message.completed === true && typeof message.turnId === 'string') {
+          completed.add(message.turnId);
+        }
+        if (!turnId || message?.turnId === turnId) selected.push(message);
+      }
+      nextCursor = typeof response.nextCursor === 'string' ? response.nextCursor : null;
+      if (selected.length >= limit || !nextCursor || seen.has(nextCursor)) break;
+      seen.add(nextCursor);
+    }
+    const view = formatConversation({
       target: this.target, sessionId, workspacePath: identity.workspacePath,
-      messages: response.messages.slice(-limit).reverse().map(row => toPublicMessage(row, text => this.conceal(text))).filter(Boolean),
-      nextCursor: typeof response.nextCursor === 'string' ? response.nextCursor : null,
+      messages: selected.slice(0, limit).map(row => toPublicMessage(row, text => this.conceal(text))).filter(Boolean),
+      nextCursor,
       pageTruncated: response.pageTruncated === true || response.messages.length > limit
     }, maxChars);
+    return includeTurnStatus ? { ...view, recentTurns: [...completed].map(id => ({ id, status: 'completed' })) } : view;
   }
 
   async send({ sessionId, expectedWorkspace, prompt, operationId = randomUUID(), mode = 'queue' }) {

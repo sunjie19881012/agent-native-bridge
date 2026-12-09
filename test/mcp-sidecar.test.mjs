@@ -115,16 +115,16 @@ test('派发或中断成功时异步补探，Sidecar 请求异常不改变回执
   const invoke = createToolInvoker({ [target]: {
     send: async () => ({ result: 'accepted', turnId: null, beforeTurnId: 'older' }),
     interrupt: async () => ({ result: 'accepted', turnId: 'active' })
-  } }, { env: {}, post: (...call) => {
+  } }, { env: {}, dispatchClock: () => 1500, post: (...call) => {
     notifications.push(call);
     if (notifications.length === 1) return new Promise(() => {});
     throw new Error('fixture disconnect');
   } });
-  assert.equal((await invoke('bridge_send', args)).result, 'accepted');
+  assert.equal((await invoke('bridge_send', { ...args, operationId: 'dispatch-one' })).result, 'accepted');
   assert.equal((await invoke('bridge_interrupt', args)).result, 'accepted');
   await flush();
   assert.deepEqual(notifications, [
-    ['/api/nudge', { action: 'send', target, sessionId: 'fixture', workspacePath: '/mock', mode: 'queue', turnId: null, beforeTurnId: 'older' }],
+    ['/api/nudge', { action: 'send', target, sessionId: 'fixture', workspacePath: '/mock', mode: 'queue', turnId: null, beforeTurnId: 'older', operationId: 'dispatch-one', dispatchStartedAt: 1500 }],
     ['/api/nudge', { action: 'interrupt', target, sessionId: 'fixture', turnId: 'active' }]
   ]);
 });

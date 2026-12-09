@@ -24,12 +24,95 @@ const hosted = (directory, port, options = {}) => runSidecar({
   ANTIGRAVITY_SIDECAR_UI_TOKEN: 'fixture-ui-token'
 }, { config: {}, adapters: mockAdapters(), ...options });
 
+test('桌面看板可以在服务重启后重新获取回环会话', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'bridge-dashboard-reconnect-'));
+  const fixed = await unusedPort();
+  const first = await hosted(directory, fixed);
+  const browser = baseUrl(fixed);
+  const before = tokenFrom(await fetch(dashboardUrlFor(fixed)).then(response => response.text()));
+  await first.close();
+  const second = await hosted(directory, fixed);
+  t.after(() => second.close());
+  const state = token => fetch(browser + '/api/state', { headers: { 'X-Sidecar-Token': token } });
+  assert.equal((await state(before)).status, 401);
+  const endpoint = browser + '/api/dashboard-session';
+  const renewed = await fetch(endpoint);
+  assert.equal(renewed.headers.get('cache-control'), 'no-store');
+  const { token } = await renewed.json();
+  assert.notEqual(token, before);
+  assert.equal((await state(token)).status, 200);
+  assert.equal((await fetch(endpoint, { headers: { Origin: 'https://example.com' } })).status, 403);
+  assert.equal((await fetch(baseUrl(second.port) + '/api/dashboard-session')).status, 404);
+});
+
 async function unusedPort() {
   const socket = http.createServer();
   const port = await listenLoopback(socket, 0);
   await new Promise(resolve => socket.close(resolve));
   return port;
 }
+
+test('吉米尼只读索引在两个入口共用，不能用会话读写 API 操作', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'bridge-dashboard-readonly-'));
+  const source = { target: 'win-antigravity', sessionId: 'fixture', title: 'index title', state: 'idle' };
+  const catalog = { readOnly: true, reachable: true, sessions: [], catalog: { sessions: [source] } };
+  const fixed = await unusedPort();
+  const app = await hosted(directory, fixed, { readAntigravity: () => catalog });
+  t.after(() => app.close());
+  const browser = baseUrl(app.dashboardPort);
+  const html = await fetch(dashboardUrlFor(app.dashboardPort)).then(response => response.text());
+  const headers = { 'X-Sidecar-Token': tokenFrom(html), 'Content-Type': 'application/json' };
+  const visible = await fetch(browser + '/api/state', { headers }).then(response => response.json());
+  assert.deepEqual(visible.targets['win-antigravity'], catalog);
+  const host = await fetch(baseUrl(app.port) + '/api/state', { headers: { 'X-Sidecar-Token': 'fixture-ui-token' } })
+    .then(response => response.json());
+  assert.deepEqual(host.targets['win-antigravity'], catalog);
+  assert.equal((await fetch(browser + '/api/summary?target=win-antigravity&sessionId=fixture', { headers })).status, 404);
+  assert.equal((await fetch(browser + '/api/create', { method: 'POST', headers, body: JSON.stringify({
+    target: 'win-antigravity', workspacePath: 'C:\\fixture', prompt: 'ignored'
+  }) })).status, 400);
+});
+
+test('独立窗口和宿主侧栏共享按派单登记的主会话', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'bridge-dashboard-parity-'));
+  const cage = { target: 'cage-claude', sessionId: 'cage-managed', title: 'Cage 主会话', state: 'idle', workspacePath: '/project' };
+  const worker = { target: 'win-codex', sessionId: 'worker', title: '任务', state: 'idle', workspacePath: 'C:\\project' };
+  const agy = { target: 'win-antigravity', sessionId: 'agy-index', projectId: 'host-project', title: '吉米尼', state: 'idle' };
+  const adapters = mockAdapters();
+  adapters['cage-claude'] = { heartbeat: async () => ({ sessions: [cage], catalog: [cage] }) };
+  adapters['win-codex'] = {
+    heartbeat: async () => ({ sessions: [worker], catalog: [worker] }),
+    create: async () => ({ result: 'created', target: worker.target, sessionId: 'created-worker', workspacePath: worker.workspacePath })
+  };
+  const fixed = await unusedPort();
+  const app = await hosted(directory, fixed, { adapters, readAntigravity: () => ({
+    readOnly: true, reachable: true, sessions: [], catalog: { sessions: [agy] }
+  }) });
+  t.after(() => app.close());
+  const browserToken = tokenFrom(await fetch(dashboardUrlFor(fixed)).then(response => response.text()));
+  const local = (route, body) => request(fixed, browserToken, route, body);
+  const host = (route, body) => request(app.port, 'fixture-ui-token', route, body, { 'X-Agy-Conversation-Id': 'other-host-chat' });
+  function request(port, token, route, body, extra) {
+    return fetch(baseUrl(port) + route, { method: body ? 'POST' : 'GET',
+      headers: { 'X-Sidecar-Token': token, 'Content-Type': 'application/json', ...extra }, body: body ? JSON.stringify(body) : undefined });
+  }
+  const state = async call => (await call('/api/state')).json();
+  await local('/api/refresh', {});
+  const source = { target: worker.target, sessionId: worker.sessionId };
+  assert.equal((await local('/api/prefs', { selectedController: 'cage:cage-managed' })).status, 400);
+  assert.equal((await host('/api/prefs', { ...source, pairCurrent: true })).status, 400);
+  assert.equal((await host('/api/prefs', { ...source, starred: true })).status, 200);
+  const stale = await local('/api/create', { target: worker.target, workspacePath: worker.workspacePath,
+    prompt: 'fixture', controllerId: 'cage:cage-managed' }).then(response => response.json());
+  assert.equal(stale.state.prefs.sessions['win-codex:created-worker'].mainSession, null);
+  const created = await host('/api/create', { target: worker.target, workspacePath: worker.workspacePath,
+    prompt: 'fixture host' }).then(response => response.json());
+  assert.equal(created.created.bound, true);
+  const main = (await state(local)).prefs.sessions['win-codex:created-worker'].mainSession;
+  assert.equal(main.sessionId, 'other-host-chat');
+  assert.deepEqual((await state(host)).prefs.sessions['win-codex:created-worker'].mainSession, main);
+  assert.equal((await state(local)).prefs.sessions['win-codex:worker'].starred, true);
+});
 
 test('独立看板只有一个状态所有者，健康与关闭可由 CLI 查询并回收自己的记录', async t => {
   const directory = await mkdtemp(path.join(tmpdir(), 'bridge-dashboard-'));
@@ -49,7 +132,7 @@ test('独立看板只有一个状态所有者，健康与关闭可由 CLI 查询
   assert.equal(owner.server.address().address, '127.0.0.1');
   const base = 'http://127.0.0.1:' + owner.port;
   const health = await fetch(base + '/api/health').then(response => response.json());
-  assert.deepEqual(health, { ok: true, mode: 'standalone', port: owner.port, pid: process.pid,
+  assert.deepEqual(health, { ok: true, version: '0.1.1', mode: 'standalone', port: owner.port, pid: process.pid,
     dashboardPort: owner.port, dashboardUrl: dashboardUrlFor(owner.port) });
   assert.equal((await fetch(base + '/api/state')).status, 401);
   assert.equal((await fetch(base + '/api/health', { headers: { Origin: 'https://example.org' } })).status, 403);
@@ -165,14 +248,13 @@ test('独立看板优先时 Antigravity 代理保留宿主头，共享状态并�
   assert.equal((await fetch(endpoint + '/api/shutdown', { method: 'POST', headers: hostHeaders })).status, 404);
   assert.equal((await fetch(endpoint + '/api/host-callback', { method: 'POST', headers: hostHeaders })).status, 401);
   assert.equal((await fetch(endpoint + '/api/state', { headers: hostHeaders }).then(response => response.json())).mode, 'antigravity');
-  const paired = await fetch(endpoint + '/api/prefs', {
+  const starred = await fetch(endpoint + '/api/prefs', {
     method: 'POST', headers: { ...hostHeaders, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ target: 'win-codex', sessionId: 'demo', pairCurrent: true, autoRead: true })
+    body: JSON.stringify({ target: 'win-codex', sessionId: 'demo', starred: true })
   });
-  assert.equal(paired.status, 200);
-  const pref = (await paired.json()).prefs.sessions['win-codex:demo'];
-  assert.equal(pref.pairedConversationId, 'proxy_conversation');
-  assert.equal(pref.autoReadProjectId, 'proxy_project');
+  assert.equal(starred.status, 200);
+  const pref = (await starred.json()).prefs.sessions['win-codex:demo'];
+  assert.equal(pref.starred, true);
   const dashboard = await fetch(dashboardUrlFor(fixed));
   const browserToken = tokenFrom(await dashboard.text());
   assert.ok(browserToken);
@@ -204,6 +286,12 @@ test('独立看板优先时 Antigravity 代理保留宿主头，共享状态并�
   assert.deepEqual(wakes, []);
   busy = true;
   turn = 'hosted_turn';
+  const dispatched = await fetch(browser + '/api/nudge', { method: 'POST',
+    headers: { 'X-Bridge-Token': runtime.nudgeToken, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ target: 'win-codex', sessionId: 'demo', action: 'send', turnId: turn,
+      operationId: 'hosted-dispatch', workspacePath: 'C:\\fixture', conversationId: 'proxy_conversation', projectId: 'proxy_project' })
+  });
+  assert.equal(dispatched.status, 202);
   await refresh();
   busy = false;
   await refresh();

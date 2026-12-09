@@ -35,15 +35,16 @@ test('SessionStart 在缓存缺失、过期、全空闲、离线或未读太旧�
 test('SessionStart 只注入当前对话的未隐藏配对和分工，未关联对话静默', () => {
   const state = sample([{ sessionId: 'second', state: 'idle', title: '原生标题' }]);
   const prefs = { sessions: {
-    'win-dsh:paired-task': { pairedConversationId: 'chat_a', pairLabel: '示例任务', pairedAt: new Date(now).toISOString() },
-    '101-codex:second': { pairedConversationId: 'chat_b' },
-    'win-codex:excluded': { pairedConversationId: 'chat_a', hidden: true, pairLabel: '不应注入' }
+    'win-dsh:paired-task': { mainSession: { target: 'antigravity', sessionId: 'chat_a' }, pairLabel: '示例任务', pairedAt: new Date(now).toISOString() },
+    'win-codex:legacy': { pairedConversationId: 'chat_a' },
+    '101-codex:second': { mainSession: { target: 'antigravity', sessionId: 'chat_b' } },
+    'win-codex:excluded': { mainSession: { target: 'antigravity', sessionId: 'chat_a' }, hidden: true, pairLabel: '不应注入' }
   } };
   const message = (conversationId, snapshot = state) =>
     sessionStartSummary(snapshot, now, { prefs, conversationId }).injectSteps?.[0].systemMessage.systemMessage;
   const first = message('chat_a', null);
   assert.equal(first, '配对 win-dsh paired-task「示例任务」' + delegation);
-  assert.doesNotMatch(first, /excluded|不应注入|second/);
+  assert.doesNotMatch(first, /legacy|excluded|不应注入|second/);
   assert.equal(first.split('\n').length, 1);
   assert.ok(Array.from(first).length < 120);
   assert.match(message('chat_b'), /101-codex second「原生标题」/);
@@ -63,11 +64,11 @@ test('SessionStart 从 stdin 识别对话 ID，空或非法内容安全回退到
 
 test('SessionStart 一对多只摘要未隐藏关联总数和最近关联会话', () => {
   const prefs = { sessions: {
-    'win-codex:earlier': { pairedConversationId: 'fixture_chat', pairedAt: new Date(now - 2000).toISOString() },
-    'win-codex:same-end': { pairedConversationId: 'fixture_chat', pairedAt: new Date(now - 1000).toISOString() },
-    '101-dsh:recent-fixture': { pairedConversationId: 'fixture_chat', pairedAt: new Date(now).toISOString(), pairLabel: '最近评审任务' },
-    '101-codex:hidden-item': { pairedConversationId: 'fixture_chat', hidden: true, pairedAt: new Date(now + 1000).toISOString() },
-    'win-dsh:other-chat': { pairedConversationId: 'other_chat', pairedAt: new Date(now + 2000).toISOString() }
+    'win-codex:earlier': { mainSession: { target: 'antigravity', sessionId: 'fixture_chat', acceptedAt: now - 2000 } },
+    'win-codex:same-end': { mainSession: { target: 'antigravity', sessionId: 'fixture_chat', acceptedAt: now - 1000 } },
+    '101-dsh:recent-fixture': { mainSession: { target: 'antigravity', sessionId: 'fixture_chat', acceptedAt: now }, pairLabel: '最近评审任务' },
+    '101-codex:hidden-item': { mainSession: { target: 'antigravity', sessionId: 'fixture_chat', acceptedAt: now + 1000 }, hidden: true },
+    'win-dsh:other-chat': { mainSession: { target: 'antigravity', sessionId: 'other_chat', acceptedAt: now + 2000 } }
   } };
   const result = sessionStartSummary(null, now, { prefs, conversationId: 'fixture_chat' });
   const message = result.injectSteps[0].systemMessage.systemMessage;

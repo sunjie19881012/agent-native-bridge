@@ -1,31 +1,36 @@
 import { spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { readFile, unlink } from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import manifest from '../../package.json' with { type: 'json' };
 import { createAdapters } from '../adapters/targets.mjs';
 import { bridgeTargets, quotaPeriodMs, readLocalJson } from '../shared/bridge-cache.mjs';
 import { combineCodexCatalog, normalizeCodexModel } from '../shared/codex-models.mjs';
-import { defaultMaxAutoReads, isAutoReadLimit, readConfig, stateDirectory, writeJsonAtomic } from '../shared/config.mjs';
+import { readConfig, stateDirectory, writeJsonAtomic } from '../shared/config.mjs';
+import { hasDispatchedTurn } from '../shared/conversation.mjs';
 import { thinkingLevels, workspaceProjects } from '../shared/creation.mjs';
 import { getDeepSeekPricingTier, readDshUsageSummary } from '../shared/dsh-usage.mjs';
 import { errorDetails } from '../shared/errors.mjs';
 import { workspaceKey } from '../shared/state.mjs';
 import { cageTargets, dshTargets, optionalTargets } from '../shared/targets.mjs';
-import { cleanPairText, pairConversation, validHostId } from '../shared/pairing.mjs';
-import { cageAutoReadSources, createAutoRead, enableAutoRead, findBinding, missingBinding, sendHostMessage } from './auto-read.mjs';
+import { cleanPairText, validHostId } from '../shared/pairing.mjs';
+import { antigravityCatalogTarget, createAntigravityCatalog } from './antigravity-catalog.mjs';
+import { cageAutoReadSources, createAutoRead, sendHostMessage } from './auto-read.mjs';
 import { listRunningConversations, readConversationInfo } from './conversation-title.mjs';
 import { createHeartbeat } from './heartbeat.mjs';
 import { startHostProxy } from './host-proxy.mjs';
 import { bodyJson, isLoopbackHost, isLoopbackOrigin, listenLoopback, sendJson, tokenMatches } from './http.mjs';
 import { dashboardUrlFor, defaultDashboardPort, runtimeName, runtimeUrl, startOwnedSidecar, validPort } from './runtime.mjs';
-import { applySamples, initialSnapshot, latestQuota, recordDispatch, watchIds } from './snapshot.mjs';
+import { applySamples, initialSnapshot, latestQuota, originTrackingMs, recordDispatch, returnRoutes, watchIds } from './snapshot.mjs';
 
 const uiPath = new URL('./ui.html', import.meta.url);
 const activeConversationMs = 10 * 60_000;
-const draftBatchMs = 60_000;
+const matchingRetryMs = 2 * 60_000;
+const originReservationMs = 120_000;
+const validOperationId = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(value);
 const themeModes = new Set(['auto', 'dark', 'light']);
 const creationMessages = {
   initial_prompt_required: '该端新建会话需要填写首条消息',
@@ -64,24 +69,20 @@ function notifyWindows(events) {
   child.unref();
 }
 
-function asPrefs(value, now) {
-  const migrated = [];
-  const sessions = Object.fromEntries(Object.entries(object(value?.sessions) ? value.sessions : {}).map(([key, pref]) => {
-    if (pref?.pairedConversationId === null && pref.pairManualUnbound !== true) {
-      migrated.push([key, null]);
-      return [key, pairConversation(pref, null, now)];
-    }
-    if (validHostId(pref?.autoReadConversationId) && pref.pairedConversationId === undefined && pref.pairManualUnbound !== true) {
-      migrated.push([key, pref.autoReadConversationId]);
-      return [key, pairConversation(pref, pref.autoReadConversationId, now)];
-    }
-    return [key, pref];
-  }));
-  return {
-    prefs: { paused: value?.paused === true, notifications: value?.notifications === true,
-      theme: themeModes.has(value?.theme) ? value.theme : 'auto', sessions },
-    migrated
-  };
+function asPrefs(value) {
+  const sessions = Object.fromEntries(Object.entries(object(value?.sessions) ? value.sessions : {}).filter(([, row]) => object(row))
+    .map(([key, row]) => [key, Object.fromEntries(Object.entries(row).filter(([field]) =>
+      !/^(autoRead|pairedConversation|pairLabel|pairedAt|pairManualUnbound|lastAutoRead|lastDispatchConversation|lastDispatchProject|lastOriginReturn|dispatchOrder)/.test(field)))]));
+  return { paused: value?.paused === true, notifications: value?.notifications === true,
+    theme: themeModes.has(value?.theme) ? value.theme : 'auto', sessions };
+}
+
+function dispatchRank(source) {
+  return { startedAt: source?.dispatchStartedAt ?? source?.acceptedAt ?? 0, id: source?.dispatchId ?? '' };
+}
+
+function compareDispatch(left, right) {
+  return left.startedAt - right.startedAt || left.id.localeCompare(right.id);
 }
 
 function sessionPreference(body) {
@@ -97,6 +98,7 @@ export async function startSidecar({
   lookupConversation = lookupTitle ? async id => ({ title: await lookupTitle(id), createTime: null })
     : id => readConversationInfo(id, { env }),
   lookupRunning = () => listRunningConversations({ env }),
+  readAntigravity = createAntigravityCatalog({ env, clock }),
   readDshUsage = options => readDshUsageSummary({ ...options, env }),
   remove = unlink, listen = server => server.listen({ host: '127.0.0.1', port })
 } = {}) {
@@ -108,19 +110,18 @@ export async function startSidecar({
   const hasDsh = targets.some(target => dshTargets.includes(target));
   const isTarget = value => targets.includes(value);
   let state = initialSnapshot(previous, targets);
-  const { prefs: normalizedPrefs, migrated } = asPrefs(savedPrefs, clock());
-  let prefs = normalizedPrefs;
+  let prefs = asPrefs(savedPrefs);
+  const migrated = savedPrefs && JSON.stringify(prefs) !== JSON.stringify(savedPrefs);
   let activeConversation;
   let writes = Promise.resolve();
   let closing = false;
-  const titleLookups = new Map();
-  const draftBatches = new Map();
+  const matchAttempts = new Map();
+  const originReservations = new Map();
   const nudgeToken = randomBytes(32).toString('hex');
   const dashboardToken = randomBytes(32).toString('hex');
   const independent = mode === 'standalone';
   let companion;
   const hasHost = () => !independent || (companion?.expiresAt ?? 0) > clock();
-  const maxAutoReads = config.sidecar?.maxAutoReads ?? defaultMaxAutoReads;
   let usageInFlight;
   let usageCheckedAt = -Infinity;
   let dshUsage = { balance: null, todayUsage: null, todayCalls: null, currency: 'CNY', source: 'local' };
@@ -220,53 +221,8 @@ export async function startSidecar({
         : active?.id === selected.conversationId ? active.projectId : undefined;
       return { conversationId: selected.conversationId, projectId, title: selected.title, explicit: false, fromRunning: true };
     }
+    if (Array.isArray(running) && running.length > 1) return { explicit: false };
     return nudgeConversation(body);
-  }
-  function fillPairTitle(key, conversationId) {
-    if (!conversationId || closing) return;
-    let lookup = titleLookups.get(conversationId);
-    if (!lookup) {
-      lookup = Promise.resolve().then(async () => !independent && lookupTitle ? lookupTitle(conversationId)
-        : (await hostConversation(conversationId))?.title)
-        .finally(() => titleLookups.delete(conversationId));
-      titleLookups.set(conversationId, lookup);
-    }
-    void lookup.then(title => {
-      if (closing || !title) return;
-      const clean = cleanPairText(title, 80);
-      if (!clean) return;
-      return updatePreference(key, prior => prior.pairedConversationId === conversationId && prior.pairedConversationTitle !== clean
-        ? { ...prior, pairedConversationTitle: clean } : prior);
-    }).catch(() => {});
-  }
-
-  function draftBatch(batchId, pairId) {
-    const now = clock();
-    for (const [id, batch] of draftBatches) {
-      if (batch.expiresAt <= now) draftBatches.delete(id);
-    }
-    const batch = draftBatches.get(batchId);
-    return batch?.pairId === pairId ? batch : undefined;
-  }
-
-  function draftConflict(pairId, key, batchId) {
-    const batch = draftBatch(batchId, pairId);
-    if (Object.entries(prefs.sessions).some(([sessionKey, pref]) =>
-      pref?.pairedConversationId === pairId && batch?.committed.get(sessionKey) !== pref)) {
-      return { error: 'draft_target_not_new', message: '目标对话已存在绑定，已跳过草稿自动落盘' };
-    }
-    const existing = preference(key).pairedConversationId;
-    if (existing && existing !== pairId) {
-      return { error: 'draft_session_already_paired', message: '该会话已被其他对话绑定' };
-    }
-    return null;
-  }
-
-  function rememberDraft(batchId, pairId, key, pairedPreference) {
-    if (!batchId) return;
-    const batch = draftBatch(batchId, pairId) ?? { pairId, expiresAt: clock() + draftBatchMs, committed: new Map() };
-    batch.committed.set(key, pairedPreference);
-    draftBatches.set(batchId, batch);
   }
   const autoRead = createAutoRead({
     getPreference: preference, updatePreference,
@@ -276,8 +232,118 @@ export async function startSidecar({
     approvalPending: event => state.targets[event.target]?.sessions.some(row => row.sessionId === event.sessionId
       && row.state === 'waiting_approval' && (row.activeTurnId ?? row.latestTurn?.id) === event.turnId),
     allowHost: hasHost,
-    max: maxAutoReads, clock, timers, paused: () => prefs.paused
+    complete: ({ target, sessionId, source }) => {
+      const row = state.targets[target];
+      const session = row.sessions.find(item => item.sessionId === sessionId);
+      const pendingReturns = returnRoutes(session).filter(route => route.source.dispatchId !== source.dispatchId);
+      if (!session || pendingReturns.length === returnRoutes(session).length) return;
+      const sessions = row.sessions.map(item => item === session ? { ...item, pendingReturns } : item);
+      return commit({ ...state, targets: { ...state.targets, [target]: { ...row, sessions } } });
+    },
+    clock, timers, paused: () => prefs.paused
   });
+
+  function rememberDispatch(notice, source) {
+    const at = clock();
+    const operationId = validOperationId(notice.operationId) ? notice.operationId : randomUUID();
+    const key = notice.target + ':' + notice.sessionId;
+    const previous = preference(key);
+    const operations = previous.dispatchOperations ?? [];
+    if (operations.includes(operationId)) return Promise.resolve();
+    const startedAt = notice.dispatchStartedAt > 0 && Number.isFinite(notice.dispatchStartedAt)
+      && notice.dispatchStartedAt <= at + 5_000 ? notice.dispatchStartedAt : at;
+    const rank = { startedAt, id: operationId };
+    const primary = compareDispatch(rank, previous.latestDispatch ?? dispatchRank(previous.mainSession)) >= 0;
+    const mainSession = source ? { ...source, operationId, dispatchId: operationId, dispatchStartedAt: startedAt,
+      acceptedAt: at, returnEnabled: notice.autoReadOnFinish !== false } : null;
+    const next = recordDispatch(state, { ...notice, mainSession }, at, primary);
+    if (next === state) return Promise.resolve();
+    const saved = updatePreference(key, prior => ({ ...prior, dispatchOperations: [...operations.slice(-127), operationId],
+      ...(primary && { mainSession, latestDispatch: rank, returnError: null }) }));
+    const committed = commit(next);
+    if (primary && mainSession && !mainSession.title && mainSession.target === 'antigravity') {
+      const lookup = !independent && lookupTitle ? Promise.resolve().then(() => lookupTitle(mainSession.sessionId))
+        : hostConversation(mainSession.sessionId).then(info => info?.title);
+      void lookup.then(value => {
+        const title = cleanPairText(value, 80);
+        if (title && !closing) return updatePreference(key, prior => prior.mainSession?.dispatchId === mainSession.dispatchId
+          ? { ...prior, mainSession: { ...prior.mainSession, title } } : prior);
+      }).catch(() => {});
+    }
+    return Promise.all([saved, committed]);
+  }
+
+  async function verifyOrigin(proof) {
+    if (typeof proof !== 'string' || !/^[0-9a-f-]{36}\.[0-9a-f-]{36}\.[0-9a-f]{64}$/.test(proof)) return null;
+    return await Promise.resolve().then(() => adapters['cage-claude']?.verifyOrigin(proof)).catch(() => null);
+  }
+
+  async function reserveOrigin(body, answer) {
+    if (!isTarget(body.target) || !cageAutoReadSources.includes(body.target)) return answer(400, { error: 'invalid_origin_target' });
+    if (body.action === 'check') return (await verifyOrigin(body.proof))
+      ? answer(200, { ok: true }) : answer(403, { error: 'invalid_cage_origin' });
+    if (!isSession(body.sessionId) || !validOperationId(body.operationId)) return answer(400, { error: 'invalid_origin_dispatch' });
+    const key = body.target + ':' + body.sessionId + ':' + body.operationId;
+    if (body.action === 'release') {
+      originReservations.delete(key);
+      return answer(200, { ok: true });
+    }
+    if (body.action !== 'reserve') return answer(400, { error: 'invalid_origin_dispatch' });
+    const destination = await verifyOrigin(body.proof);
+    if (!destination) return answer(403, { error: 'invalid_cage_origin' });
+    const now = clock();
+    for (const [worker, reservation] of originReservations) if (reservation.expiresAt <= now) originReservations.delete(worker);
+    originReservations.set(key, { operationId: body.operationId, destination, expiresAt: now + originReservationMs });
+    return answer(200, { ok: true });
+  }
+
+  async function matchOriginTurns(target, adapter, priorRows, sample) {
+    const now = clock();
+    const pending = new Map(priorRows.map(row => [row.sessionId,
+      returnRoutes(row).filter(route => !route.result && now - route.acceptedAt < originTrackingMs)]));
+    for (const [key, attempt] of matchAttempts) {
+      if (now - attempt.at >= matchingRetryMs) matchAttempts.delete(key);
+    }
+    const sessions = await Promise.all(sample.sessions.map(async row => {
+      const routes = pending.get(row.sessionId);
+      const latest = row.latestTurn;
+      if (!routes?.length || !latest?.id) return row;
+      const known = [latest.id, ...(row.recentTurns ?? []).map(turn => turn.id)];
+      const needsHistory = dshTargets.includes(target) && (routes.length > 1
+        || routes.some(route => route.turnId && route.turnId !== latest.id));
+      const candidates = routes.filter(route => !route.turnId && (needsHistory || known.some(id => id !== route.beforeTurnId)));
+      if (!candidates.length && !needsHistory) return row;
+      const key = target + ':' + row.sessionId;
+      const signature = JSON.stringify([known, latest.status, routes.map(route => route.source.dispatchId)]);
+      if (matchAttempts.get(key)?.signature === signature) return row;
+      matchAttempts.set(key, { at: now, signature });
+      const page = await Promise.resolve().then(() => adapter.read(row.sessionId, { limit: 40, maxChars: 24_000,
+        ...(needsHistory && { includeTurnStatus: true }) })).catch(() => null);
+      const recentTurns = [...row.recentTurns ?? [], ...page?.recentTurns ?? []];
+      const candidateIds = [...new Set([latest.id, ...recentTurns.map(turn => turn.id)])];
+      const matches = Object.assign(Object.create(null), Object.fromEntries(candidates.flatMap(route => {
+        const { operationId } = route.source;
+        const turn = candidateIds.find(id => id !== route.beforeTurnId && hasDispatchedTurn(page?.messages, id, operationId));
+        return turn ? [[operationId, turn]] : [];
+      })));
+      const unmatched = candidates.filter(route => !matches[route.source.operationId]);
+      if (unmatched.length && adapter.findDispatches) {
+        const found = await adapter.findDispatches({ sessionId: row.sessionId, expectedWorkspace: row.workspacePath,
+          operationIds: unmatched.map(route => route.source.operationId), turnLimit: candidateIds.length }).catch(() => ({}));
+        for (const { source, beforeTurnId } of unmatched) {
+          if (found[source.operationId] && found[source.operationId] !== beforeTurnId) matches[source.operationId] = found[source.operationId];
+        }
+      } else {
+        for (const { source, beforeTurnId } of unmatched) {
+          if (latest.id !== beforeTurnId && await Promise.resolve().then(() => adapter.matchesDispatch?.({
+            sessionId: row.sessionId, expectedWorkspace: row.workspacePath, turnId: latest.id, operationId: source.operationId
+          })).catch(() => false)) matches[source.operationId] = latest.id;
+        }
+      }
+      return { ...row, recentTurns, dispatchMatches: matches };
+    }));
+    return { ...sample, sessions };
+  }
 
   const heartbeat = createHeartbeat({
     clock, timers, paused: prefs.paused,
@@ -291,9 +357,11 @@ export async function startSidecar({
         try {
           const sample = await adapters[target].heartbeat({
             sessionIds: watchIds(row, config.workspaces?.[target], { target, preferences: prefs.sessions }), includeQuota,
+            overlappingReturns: row.sessions.filter(session => returnRoutes(session).length > 1
+              || returnRoutes(session).some(route => route.turnId && route.turnId !== session.latestTurn?.id)).map(session => session.sessionId),
             ...(cageTargets.includes(target) && { previousSessions: row.sessions })
           });
-          return [target, { ...sample, quotaChecked: includeQuota }];
+          return [target, { ...await matchOriginTurns(target, adapters[target], row.sessions, sample), quotaChecked: includeQuota }];
         } catch (error) {
           return [target, { error: errorDetails(error) }];
         }
@@ -302,7 +370,7 @@ export async function startSidecar({
       await commit(next.state);
       autoRead.offer(next.transitions);
       if (prefs.notifications && next.transitions.length) {
-        try { notify(next.transitions); } catch { /* notifications are optional */ }
+        try { notify(next.transitions.filter(event => !event.source)); } catch { /* notifications are optional */ }
       }
       return { intervalMs: next.state.intervalMs };
     }
@@ -317,15 +385,21 @@ export async function startSidecar({
       .map(({ sessionId, title, workspacePath }) => ({ sessionId, title, workspacePath }));
   }
 
-  const view = (hostView = false) => {
+  const view = (hostView = false, refreshCatalog = false) => {
     refreshDshUsage();
     const now = clock();
+    const visibleTargets = Object.fromEntries(targets.map(target => [
+      target, { ...state.targets[target], rateLimits: latestQuota(state, target, now) }
+    ]));
+    const localCatalog = readAntigravity({ fresh: refreshCatalog });
+    if (localCatalog) visibleTargets[antigravityCatalogTarget] = localCatalog;
+    const currentInitiator = Object.values(prefs.sessions).reduce((latest, row) => row?.mainSession
+      && (!latest || compareDispatch(dispatchRank(row.mainSession), dispatchRank(latest)) > 0) ? row.mainSession : latest, null);
     return {
-      ...state, prefs, maxAutoReads, mode: hostView ? 'antigravity' : mode, cageDestinations: cageDestinations(),
+      ...state, prefs, mode: hostView ? 'antigravity' : mode, cageDestinations: cageDestinations(),
+      antigravityConnected: hasHost(), currentInitiator,
       ...(hasDsh && { dshUsage: { ...dshUsage, pricingTier: getDeepSeekPricingTier(now) } }),
-      targets: Object.fromEntries(targets.map(target => [
-        target, { ...state.targets[target], rateLimits: latestQuota(state, target, now) }
-      ]))
+      targets: visibleTargets
     };
   };
 
@@ -370,8 +444,12 @@ export async function startSidecar({
       return answer(400, { error: 'initial_prompt_required', message: creationMessages.initial_prompt_required });
     }
     const title = body.title?.trim() || [...(prompt?.trim().split(/\r?\n/, 1)[0] ?? '')].slice(0, 36).join('') || '新会话';
+    const conversationId = validHostId(body.conversationId) ? body.conversationId : uiConversationId;
+    const operationId = validHostId(conversationId) && prompt !== undefined ? randomUUID() : undefined;
+    const dispatchStartedAt = clock();
     const result = await adapters[target].create({
-      workspacePath, title, ...(prompt !== undefined && { prompt }), ...(thinking && { thinking }), ...(model && { model })
+      workspacePath, title, ...(prompt !== undefined && { prompt: operationId ? '[AGY_BRIDGE_OP:' + operationId + ']\n' + prompt : prompt }),
+      ...(thinking && { thinking }), ...(model && { model })
     });
     if (result.result !== 'created') {
       const unknown = result.result === 'unknown';
@@ -379,21 +457,15 @@ export async function startSidecar({
         : Object.hasOwn(creationMessages, result.reason) ? creationMessages[result.reason] : '目标端未创建会话，请核对工作区和连接状态';
       return answer(unknown ? 409 : 400, { error: result.reason ?? 'create_failed', message });
     }
-    const conversationId = validHostId(body.conversationId) ? body.conversationId : uiConversationId;
-    if (validHostId(conversationId)) {
-      const key = target + ':' + result.sessionId;
-      await updatePreference(key, prior => pairConversation(prior, conversationId, clock()));
-      fillPairTitle(key, conversationId);
-    }
-    if (prompt !== undefined && (cageTargets.includes(target)
-      ? result.promptDelivery?.result === 'accepted' : result.promptDelivery?.result !== 'not_sent')) {
-      await commit(recordDispatch(state, {
-        action: 'create', target, sessionId: result.sessionId, workspacePath: result.workspacePath, tracking: true,
+    const started = prompt !== undefined && (result.promptDelivery?.result === 'accepted'
+      || (!cageTargets.includes(target) && result.promptDelivery === undefined));
+    if (started) {
+      await rememberDispatch({ action: 'create', target, sessionId: result.sessionId, workspacePath: result.workspacePath, tracking: true, operationId, dispatchStartedAt,
         turnId: result.promptDelivery?.turnId, beforeTurnId: result.promptDelivery?.beforeTurnId, receipt: result.promptDelivery?.receipt
-      }, clock()));
+      }, operationId && { target: 'antigravity', sessionId: conversationId, projectId: body.projectId });
     }
     heartbeat.nudge(target);
-    return answer(200, { created: result, state: view(hostView) });
+    return answer(200, { created: { ...result, ...((started && operationId) && { bound: true }) }, state: view(hostView) });
   }
 
   function mergeCatalog(body) {
@@ -435,10 +507,14 @@ export async function startSidecar({
         return response.end(dashboardPage ? ui.replace("const dashboardToken = '';", 'const dashboardToken = ' + JSON.stringify(dashboardToken) + ';') : ui);
       }
       if (!url.pathname.startsWith('/api/')) return answer(404, { error: 'not_found' });
+      if (request.method === 'GET' && url.pathname === '/api/dashboard-session') {
+        if (!dashboardPage) return answer(404, { error: 'not_found' });
+        return answer(closing ? 503 : 200, closing ? { error: 'unavailable' } : { token: dashboardToken });
+      }
       if (request.method === 'GET' && url.pathname === '/api/health') {
         if (request.headers['x-bridge-token'] !== undefined
             && !tokenMatches(request.headers['x-bridge-token'], nudgeToken)) return answer(401, { error: 'invalid_token' });
-        return answer(closing ? 503 : 200, { ok: !closing, mode, port: selectedPort, pid: process.pid,
+        return answer(closing ? 503 : 200, { ok: !closing, version: manifest.version, mode, port: selectedPort, pid: process.pid,
           dashboardPort: fixedPort, dashboardUrl });
       }
       if (request.method === 'POST' && url.pathname === '/api/shutdown') {
@@ -458,7 +534,7 @@ export async function startSidecar({
         } else companion = { port: peer.port, token: peer.token, expiresAt: clock() + 15_000 };
         return answer(200, { ok: true });
       }
-      const internal = ['/api/nudge', '/api/catalog'].includes(url.pathname);
+      const internal = ['/api/nudge', '/api/catalog', '/api/origin-dispatch'].includes(url.pathname);
       if (internal && !tokenMatches(request.headers['x-bridge-token'], nudgeToken)) return answer(401, { error: 'invalid_token' });
       if (!internal && !fromDashboard && !relayed && (dashboardListener || independent
           || (uiToken && !tokenMatches(request.headers['x-sidecar-token'], uiToken)))) {
@@ -503,6 +579,7 @@ export async function startSidecar({
       if (request.method !== 'POST') return answer(404, { error: 'not_found' });
       const body = await bodyJson(request);
       if (!object(body)) return answer(400, { error: 'invalid_json' });
+      if (url.pathname === '/api/origin-dispatch') return await reserveOrigin(body, answer);
       if (url.pathname === '/api/create') {
         return await createSession(dashboard ? { ...body, conversationId: undefined, projectId: undefined } : body,
           uiConversationId, answer, relayed);
@@ -511,110 +588,23 @@ export async function startSidecar({
         const reason = url.searchParams.get('reason') === 'focus' ? 'focus' : 'manual';
         refreshDshUsage(reason === 'manual');
         const result = await heartbeat.refresh(reason);
-        return answer(200, { ...view(relayed), ...result });
+        return answer(200, { ...view(relayed, reason === 'manual'), ...result });
       }
       if (url.pathname === '/api/prefs') {
-        const hasTheme = Object.hasOwn(body, 'theme');
-        const isDraft = Object.hasOwn(body, 'draftAt');
-        if (isDraft && (!Number.isSafeInteger(body.draftAt) || body.draftAt <= 0 || body.pairCurrent !== true
-            || !isTarget(body.target) || !isSession(body.sessionId))) {
-          return answer(400, { error: 'invalid_draft', message: '草稿时间戳或绑定参数无效' });
+        if (Object.keys(body).some(key => !['target', 'sessionId', 'starred', 'hidden', 'theme', 'paused', 'notifications'].includes(key))
+            || (Object.hasOwn(body, 'theme') && !themeModes.has(body.theme))
+            || ['paused', 'notifications', 'starred', 'hidden'].some(key => Object.hasOwn(body, key) && typeof body[key] !== 'boolean')) {
+          return answer(400, { error: 'invalid_preferences' });
         }
-        if (hasTheme && !themeModes.has(body.theme)) return answer(400, { error: 'invalid_preferences' });
-        if (isTarget(body.target) && isSession(body.sessionId)) {
-          const key = body.target + ':' + body.sessionId;
-          if (invalidHostIds(body)) return answer(400, { error: 'invalid_host_id', message: 'Antigravity 对话或项目 ID 格式无效' });
-          if ((body.pairCurrent !== undefined && typeof body.pairCurrent !== 'boolean')
-              || (body.pairedConversationId != null && !validHostId(body.pairedConversationId))
-              || (body.pairLabel !== undefined && typeof body.pairLabel !== 'string')) {
-            return answer(400, { error: 'invalid_pairing', message: '对话 ID 或配对标签格式无效' });
-          }
-          if (body.autoReadLimit !== undefined && !isAutoReadLimit(body.autoReadLimit)) {
-            return answer(400, { error: 'invalid_auto_read_limit', message: '跟进轮数上限必须是 1 到 20 的整数' });
-          }
-          const uiBinding = validHostId(body.conversationId) ? body
-            : { conversationId: validHostId(uiConversationId) ? uiConversationId : undefined,
-              projectId: validHostId(uiProjectId) ? uiProjectId : undefined };
-          let pairId = body.pairedConversationId;
-          if (body.pairCurrent === true) {
-            if (!uiBinding.conversationId) {
-              return answer(400, { error: 'missing_conversation_id', message: '请先打开要绑定的 Antigravity 对话' });
-            }
-            pairId = uiBinding.conversationId;
-          } else if (body.pairCurrent === false) pairId = null;
-          const batchHeader = request.headers['x-agy-draft-batch'];
-          const batchId = isDraft && validHostId(batchHeader) ? batchHeader : undefined;
-          let draftTitle;
-          if (isDraft) {
-            const conflict = draftConflict(pairId, key, batchId);
-            if (conflict) return answer(409, conflict);
-            const info = await Promise.resolve().then(() => hostConversation(pairId)).catch(() => null);
-            const latestConflict = draftConflict(pairId, key, batchId);
-            if (latestConflict) return answer(409, latestConflict);
-            if (Number.isFinite(info?.createTime) && info.createTime < body.draftAt - 2000) {
-              return answer(409, { error: 'draft_target_not_new', message: '已切换至既有对话，已跳过草稿自动落盘' });
-            }
-            draftTitle = cleanPairText(info?.title, 80);
-          }
-          const current = preference(key);
-          let automatic = {};
-          if (body.autoRead === true) {
-            if (body.autoReadTarget === 'cage-claude') {
-              if (!cageAutoReadSources.includes(body.target)) {
-                return answer(400, { error: 'invalid_auto_read_source', message: 'Cage 会话不能自动回推给 Cage。' });
-              }
-              const destination = cageDestinations().find(row => row.sessionId === body.autoReadSessionId);
-              if (!destination || (body.autoReadWorkspacePath !== undefined && body.autoReadWorkspacePath !== destination.workspacePath)) {
-                return answer(400, { error: 'invalid_auto_read_destination', message: '请选择可访问的 Cage 桥接会话。' });
-              }
-              if (!current.autoRead || current.autoReadTarget !== 'cage-claude'
-                  || current.autoReadSessionId !== destination.sessionId || current.autoReadWorkspacePath !== destination.workspacePath) {
-                automatic = enableAutoRead(current, { ...destination, target: 'cage-claude' });
-              }
-            } else {
-              if (dashboard || (body.autoReadTarget !== undefined && body.autoReadTarget !== 'antigravity')) {
-                return answer(400, { error: 'invalid_auto_read_destination', message: '请选择回推目标。' });
-              }
-              const destination = findBinding(uiBinding, current, env);
-              if (!destination && (current.autoRead !== true || current.autoReadTarget === 'cage-claude')) {
-                return answer(400, { error: 'missing_conversation_id', message: missingBinding });
-              }
-              if (current.autoRead !== true || current.autoReadTarget === 'cage-claude') {
-                automatic = enableAutoRead(current, destination);
-              }
-              if (pairId === undefined) pairId = destination?.conversationId;
-            }
-          } else if (body.autoRead === false) {
-            automatic = { autoRead: false, autoReadRunId: null, autoReadError: null };
-          }
-          if (body.autoReadLimit !== undefined) {
-            automatic.autoReadLimit = body.autoReadLimit;
-            if (body.autoRead !== true && current.autoRead && current.autoReadCount >= body.autoReadLimit) {
-              Object.assign(automatic, { autoRead: false, autoReadRunId: null, autoReadLimitReached: true,
-                autoReadError: '跟进轮数已达到新上限，自动读取已关闭' });
-            }
-          }
-          applyGlobalPreferences(body);
-          const saving = updatePreference(key, prior => {
-            const changed = { ...prior, ...automatic, ...sessionPreference(body) };
-            if (body.pairLabel !== undefined) changed.pairLabel = cleanPairText(body.pairLabel, 32);
-            if (pairId === undefined) return changed;
-            const paired = pairConversation(changed, pairId, clock());
-            if (draftTitle) paired.pairedConversationTitle = draftTitle;
-            return paired;
-          });
-          const pairedPreference = preference(key);
-          await saving;
-          if (isDraft) rememberDraft(batchId, pairId, key, pairedPreference);
-          else fillPairTitle(key, pairId);
-          autoRead.changed(key);
-        } else {
-          if (!hasTheme && typeof body.paused !== 'boolean' && typeof body.notifications !== 'boolean') {
-            return answer(400, { error: 'invalid_preferences' });
-          }
-          applyGlobalPreferences(body);
-          await save('prefs.json', prefs);
+        const sessionFields = sessionPreference(body);
+        const sessionEdit = Object.keys(sessionFields).length > 0;
+        const globalEdit = ['theme', 'paused', 'notifications'].some(key => Object.hasOwn(body, key));
+        if ((sessionEdit && (!isTarget(body.target) || !isSession(body.sessionId))) || (!sessionEdit && !globalEdit)) {
+          return answer(400, { error: 'invalid_preferences' });
         }
+        applyGlobalPreferences(body);
+        if (sessionEdit) await updatePreference(body.target + ':' + body.sessionId, prior => ({ ...prior, ...sessionFields }));
+        else await save('prefs.json', prefs);
         return answer(200, view(relayed));
       }
       if (url.pathname === '/api/nudge') {
@@ -626,50 +616,35 @@ export async function startSidecar({
           await markRead(body);
           return answer(202, { ok: true });
         }
-        if (!hasHost() || body.trackingOnly === true) {
-          const dispatched = recordDispatch(state, body, clock());
-          if (dispatched !== state) await commit(dispatched);
+        if (body.returnToCage === 'reserved' || body.returnToCage === 'created') {
+          if (body.trackingOnly !== true || !cageAutoReadSources.includes(body.target) || !validOperationId(body.operationId)) {
+            return answer(400, { error: 'invalid_origin_dispatch' });
+          }
+          const key = body.target + ':' + body.sessionId;
+          if (preference(key).dispatchOperations?.includes(body.operationId)) return answer(202, { ok: true });
+          const reservationKey = key + ':' + body.operationId;
+          const reservation = originReservations.get(reservationKey);
+          let destination;
+          if (body.returnToCage === 'reserved' && body.action === 'send'
+              && reservation?.operationId === body.operationId && reservation.expiresAt > clock()) destination = reservation.destination;
+          if (body.returnToCage === 'created' && body.action === 'create' && body.tracking === true) {
+            destination = await verifyOrigin(body.proof);
+          }
+          if (!destination) return answer(403, { error: 'invalid_cage_origin' });
+          const { proof, ...notice } = body;
+          originReservations.delete(reservationKey);
+          const title = cageDestinations().find(row => row.sessionId === destination.sessionId)?.title;
+          await rememberDispatch(notice, { ...destination, target: 'cage-claude', title });
           heartbeat.nudge(body.target);
           return answer(202, { ok: true });
         }
-        const destination = await resolveNudgeConversation(body);
-        const key = body.target + ':' + body.sessionId;
-        let missingConversation = false;
-        if (body.action === 'send' || body.action === 'create') {
-          let pairId;
-          let pairTitle;
-          await updatePreference(key, prior => {
-            const paired = validHostId(prior.pairedConversationId);
-            let recipient = destination;
-            if (!destination.explicit && paired) {
-              recipient = {
-                conversationId: prior.pairedConversationId,
-                projectId: prior.lastDispatchConversationId === prior.pairedConversationId && validHostId(prior.lastDispatchProjectId)
-                  ? prior.lastDispatchProjectId : destination.conversationId === prior.pairedConversationId ? destination.projectId : undefined
-              };
-            } else if (!destination.explicit && prior.autoRead === true && validHostId(prior.autoReadConversationId)) {
-              recipient = { conversationId: prior.autoReadConversationId, projectId: prior.autoReadProjectId };
-            }
-            if (destination.explicit || !paired) pairId = recipient.conversationId;
-            let next = pairId ? { ...prior, lastDispatchConversationId: pairId,
-              lastDispatchProjectId: validHostId(recipient.projectId) ? recipient.projectId : null } : prior;
-            if (body.autoReadOnFinish === true && !prior.autoRead && !prior.autoReadLimitReached) {
-              const binding = findBinding(recipient, next, env);
-              missingConversation = !binding;
-              next = binding ? enableAutoRead(next, binding) : { ...next, autoReadError: missingBinding };
-            }
-            if (!pairId) return next;
-            pairTitle = cleanPairText(recipient.title, 80);
-            const pairedPreference = pairConversation(next, pairId, clock());
-            return pairTitle ? { ...pairedPreference, pairedConversationTitle: pairTitle } : pairedPreference;
-          });
-          if (pairId && !pairTitle) fillPairTitle(key, pairId);
-        }
         if (body.action === 'send' || (body.action === 'create' && body.tracking === true)) {
-          await commit(recordDispatch(state, body, clock()));
+          const destination = body.trackingOnly === true || (!hasHost() && !validHostId(body.conversationId))
+            ? {} : await resolveNudgeConversation(body);
+          await rememberDispatch(body, validHostId(destination.conversationId) && { target: 'antigravity',
+            sessionId: destination.conversationId, projectId: destination.projectId, title: cleanPairText(destination.title, 80) });
         }
         heartbeat.nudge(body.target);
-        if (missingConversation) return answer(400, { error: 'missing_conversation_id', message: missingBinding });
         return answer(202, { ok: true });
       }
       if (url.pathname === '/api/catalog') {
@@ -706,7 +681,7 @@ export async function startSidecar({
   }
   dashboardUrl = dashboardUrlFor(fixedPort ?? selectedPort);
   try {
-    if (migrated.length) await save('prefs.json', prefs);
+    if (migrated) await save('prefs.json', prefs);
     await save(runtimeName, { port: selectedPort, pid: process.pid, mode,
       dashboardPort: fixedPort, dashboardUrl, trackingOnlyNudge: true, updatedAt: new Date(clock()).toISOString(), nudgeToken });
   } catch (error) {
@@ -715,7 +690,6 @@ export async function startSidecar({
     throw error;
   }
   primary?.setHandler(handle);
-  for (const [key, conversationId] of migrated) fillPairTitle(key, conversationId);
   refreshDshUsage();
   heartbeat.start();
   function close() {

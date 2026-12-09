@@ -51,7 +51,15 @@
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
   body { margin: 0; background: var(--bg); color: var(--text); }
-  main { max-width: 680px; margin: 0 auto; padding: 12px; }
+  main { max-width: 680px; height: 100vh; height: 100dvh; margin: 0 auto; padding: 12px;
+    display: flex; flex-direction: column; }
+  main > :not(#targets) { flex-shrink: 0; }
+  #targets { min-height: 0; flex: 1 1 auto; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain;
+    scrollbar-gutter: stable; padding-right: 3px; }
+  @media (max-height: 440px) {
+    main { height: auto; }
+    #targets { overflow: visible; }
+  }
   p, h1, h2, h3 { margin: 0; }
   .muted { color: var(--muted); }
   .top-row, .brand, .usage, .sync-status, .toolbar, .toolbar-main, .group-head, .card-head,
@@ -96,8 +104,7 @@
   .primary:hover { background: var(--accent-soft); border-color: var(--accent); }
   .icon-button { width: 25px; padding: 0; }
   .clear-search { min-height: 20px; color: var(--muted); padding: 0 3px; border-color: transparent; }
-  .target-tabs { display: flex; align-items: center; gap: 4px; padding: 6px 0 2px; overflow-x: auto; scrollbar-width: none; }
-  .target-tabs::-webkit-scrollbar { display: none; }
+  .target-tabs { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 6px 0 2px; }
   .target-tab { flex: none; min-height: 23px; padding: 2px 7px; font-size: 11px; border-radius: 999px;
     background: var(--surface-subtle); border: 1px solid transparent; color: var(--muted); gap: 4px; }
   .target-tab:hover { color: var(--text); border-color: var(--border-strong); background: var(--surface); }
@@ -117,10 +124,10 @@
   .outside-approvals { justify-content: flex-start; width: 100%; margin-top: 7px; color: var(--attention);
     background: var(--attention-soft); border-color: rgba(245, 158, 11, 0.45); }
   .outside-approvals:hover { background: var(--attention-soft); border-color: var(--attention); }
-  .scope-hint { font-size: 11px; padding: 6px 8px; margin-top: 6px; border: 1px dashed var(--border-strong); border-radius: var(--radius-sm); background: var(--surface-subtle); }
   .group { margin-top: 11px; }
   .group-head { gap: 6px; padding: 0 1px 4px; color: var(--faint); }
   .group-head h2 { font-size: 11px; font-weight: 650; text-transform: uppercase; letter-spacing: .04em; }
+  .catalog-scope { font-size: 11px; margin: 0 0 5px; }
   .count { font: 11px Consolas, "Cascadia Code", monospace; }
   .card { min-width: 0; padding: 8px; margin-top: 5px; border: 1px solid var(--border); border-radius: var(--radius);
     background: var(--surface); box-shadow: var(--shadow); }
@@ -154,17 +161,8 @@
   .actions-end { flex: none; gap: 3px; }
   .actions-end button { font-size: 14px; color: var(--muted); }
   .actions-end .star-button[aria-pressed="true"] { color: #f59e0b; }
-  .auto-read-controls { display: inline-flex; align-items: center; gap: 3px; }
-  .auto-read-limit, .pair-label input { padding: 3px 4px; font: inherit; font-size: 11px; color: var(--text);
-    border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-subtle); }
-  .auto-read-limit { width: 38px; }
   .auto-read-error { margin-top: 6px; color: var(--failure); font-size: 11px; }
   .more-panel { display: grid; gap: 5px; margin-top: 7px; padding-top: 6px; border-top: 1px dashed var(--border); }
-  .pair-label, .pair-actions { display: flex; gap: 4px; }
-  .pair-label input { flex: 1; min-width: 0; }
-  .cage-read-controls select { max-width: min(100%, 215px); padding: 3px 4px; font: inherit;
-    color: var(--text); background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 5px; }
-  .pair-actions { flex-wrap: wrap; }
   .summary { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; padding: 7px 0 0;
     border-top: 1px solid var(--border); margin-top: 7px; }
   .summary-role { font-size: 11px; color: var(--muted); font-weight: 650; }
@@ -274,27 +272,23 @@
   </section>
   <button id="outside-approvals" class="outside-approvals" type="button" hidden></button>
   <p id="feedback" class="muted" aria-live="polite"></p>
-  <div id="targets"></div>
+  <div id="targets" role="region" aria-label="会话列表" tabindex="0"></div>
 </main>
 <script>
-  const targets = ['win-codex', '101-codex', 'win-dsh', '101-dsh', 'cage-claude'];
+  const targets = ['win-codex', '101-codex', 'win-dsh', '101-dsh', 'cage-claude', 'win-antigravity'];
+  const targetNames = { 'win-antigravity': '吉米尼 · Antigravity' };
   const labels = {
     waiting_approval: '等待原窗口审批', active: '运行中', completed: '已完成', failed: '失败',
     idle: '空闲', unloaded: '未加载', offline: '离线', paused: '暂停', unknown: '待确认', interrupted: '已中断'
   };
   const byId = id => document.getElementById(id);
   const dashboardToken = '';
-  const token = dashboardToken || new URLSearchParams(location.search).get('token') || window.sidecar?.token || '';
+  let token = dashboardToken || new URLSearchParams(location.search).get('token') || window.sidecar?.token || '';
+  let dashboardReconnect;
   const summaries = new Map();
   const drawers = new Set();
   const expandedCompact = new Set();
   const scopeOverrides = new Map();
-  const draftStorageKey = 'agent-native-bridge.draft-pairs';
-  const draftScopeKey = '__draft__';
-  const draftTtlMs = 30 * 60_000;
-  const draftPairs = new Map();
-  let draftTimer;
-  let flushingDrafts = false;
   const systemTheme = window.matchMedia?.('(prefers-color-scheme: dark)');
   const themeCacheKey = 'agent-native-bridge.theme';
   let state;
@@ -311,7 +305,7 @@
   let pendingTheme;
   const dashboardMode = () => Boolean(dashboardToken) || state?.mode === 'standalone';
 
-  function currentConversation() {
+  function hostConversation() {
     if (dashboardMode()) return '';
     const fromHost = window.sidecar?.conversationId;
     if (validHostId(fromHost)) return fromHost;
@@ -319,6 +313,13 @@
     return validHostId(fromUrl) ? fromUrl : '';
   }
   const validHostId = value => typeof value === 'string' && /^(?!-)[0-9a-zA-Z_-]{1,128}$/.test(value);
+
+  function currentConversation() {
+    const host = hostConversation();
+    if (host) return 'antigravity:' + host;
+    const source = dashboardMode() ? state?.currentInitiator : null;
+    return source ? source.target + ':' + source.sessionId : '';
+  }
 
   function normalizeTheme(value) {
     return value === 'dark' || value === 'light' ? value : 'auto';
@@ -494,8 +495,7 @@
 
   async function request(path, body, extraHeaders) {
     const headers = { ...extraHeaders };
-    if (token) headers['X-Sidecar-Token'] = token;
-    const conversationId = currentConversation();
+    const conversationId = hostConversation();
     if (validHostId(conversationId)) {
       headers['X-Agy-Conversation-Id'] = conversationId;
     }
@@ -507,7 +507,26 @@
       options.method = 'POST';
       options.body = JSON.stringify(body);
     }
-    const response = await (window.sidecar?.fetch || fetch)(path, options);
+    const send = window.sidecar?.fetch || fetch;
+    const sentToken = token;
+    if (sentToken) headers['X-Sidecar-Token'] = sentToken;
+    let response = await send(path, options);
+    if (dashboardToken && response.status === 401
+        && (await response.clone().json().catch(() => ({}))).error === 'invalid_token') {
+      // Authentication failed before the handler, so retrying cannot replay an accepted action.
+      if (token === sentToken) {
+        dashboardReconnect ??= send('/api/dashboard-session?dashboard=1', { redirect: 'error', cache: 'no-store' })
+          .then(async reply => {
+            if (!reply.ok) throw new Error('Dashboard unavailable');
+            const { token: replacement } = await reply.json();
+            if (!/^[a-f0-9]{64}$/.test(replacement ?? '') || replacement === sentToken) throw new Error('Dashboard unavailable');
+            token = replacement;
+          })
+          .finally(() => { dashboardReconnect = undefined; });
+        await dashboardReconnect;
+      }
+      response = await send(path, { ...options, headers: { ...headers, 'X-Sidecar-Token': token } });
+    }
     if (!response.ok) {
       const error = await response.json().catch(() => ({}));
       throw Object.assign(new Error(error.message || 'HTTP ' + response.status), { status: response.status, code: error.error });
@@ -521,132 +540,13 @@
     lastFeedback = setTimeout(() => { byId('feedback').textContent = ''; }, 4500);
   }
 
-  function storeDraftPairs() {
-    try {
-      if (draftPairs.size) window.sessionStorage.setItem(draftStorageKey, JSON.stringify([...draftPairs]));
-      else window.sessionStorage.removeItem(draftStorageKey);
-    } catch { /* prebindings still work in memory */ }
-  }
-
-  function restoreDraftPairs() {
-    try {
-      const saved = JSON.parse(window.sessionStorage.getItem(draftStorageKey) ?? '[]');
-      if (Array.isArray(saved)) {
-        for (const entry of saved) {
-          if (!Array.isArray(entry)) continue;
-          const [key, at] = entry;
-          const split = typeof key === 'string' ? key.indexOf(':') : -1;
-          if (split > 0 && targets.includes(key.slice(0, split)) && key.length > split + 1
-              && Number.isSafeInteger(at) && at > 0) draftPairs.set(key, at);
-        }
-      }
-    } catch { /* unavailable or malformed storage */ }
-    storeDraftPairs();
-  }
-
-  function stopDraftTimer() {
-    if (draftTimer !== undefined) clearInterval(draftTimer);
-    draftTimer = undefined;
-  }
-
-  function clearDraftPairs() {
-    draftPairs.clear();
-    storeDraftPairs();
-    scopeOverrides.delete(draftScopeKey);
-    stopDraftTimer();
-  }
-
-  function checkDraftConversation() {
-    if (flushingDrafts) return;
-    const now = Date.now();
-    let expired = false;
-    for (const [key, at] of draftPairs) {
-      if (now - at <= draftTtlMs) continue;
-      draftPairs.delete(key);
-      expired = true;
-    }
-    if (expired) {
-      if (!draftPairs.size) scopeOverrides.delete(draftScopeKey);
-      storeDraftPairs();
-      render();
-    }
-    if (!draftPairs.size) return stopDraftTimer();
-    const realId = currentConversation();
-    if (realId) {
-      stopDraftTimer();
-      void flushDraftPairs(realId);
-    } else if (draftTimer === undefined) draftTimer = setInterval(checkDraftConversation, 800);
-  }
-
-  function addDraftPair(key) {
-    draftPairs.set(key, Date.now());
-    storeDraftPairs();
-    if (scopeOverrides.get(draftScopeKey) === false) scopeOverrides.delete(draftScopeKey);
-    render();
-    feedback('已预绑定，在左侧发送首条消息后自动生效');
-    checkDraftConversation();
-  }
-
-  function removeDraftPair(key) {
-    draftPairs.delete(key);
-    if (!draftPairs.size) clearDraftPairs();
-    else storeDraftPairs();
-    render();
-  }
-
-  async function flushDraftPairs(realId) {
-    if (flushingDrafts || !validHostId(realId)) return;
-    flushingDrafts = true;
-    let saved = false;
-    let skipped = false;
-    try {
-      // A batch header lets later writes distinguish this flush's bindings from older ones.
-      const headers = draftPairs.size > 1
-        ? { 'X-Agy-Draft-Batch': Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-') } : undefined;
-      for (const [key, draftAt] of draftPairs) {
-        if (currentConversation() !== realId) break;
-        const split = key.indexOf(':');
-        const target = key.slice(0, split);
-        const sessionId = key.slice(split + 1);
-        try {
-          const next = await request('/api/prefs', { target, sessionId, pairCurrent: true, conversationId: realId, draftAt }, headers);
-          draftPairs.delete(key);
-          storeDraftPairs();
-          saved = true;
-          update(next);
-        } catch (error) {
-          if (error.status === 409 && error.code === 'draft_session_already_paired') {
-            draftPairs.delete(key);
-            skipped = true;
-            continue;
-          }
-          clearDraftPairs();
-          render();
-          if (error.status === 409 && error.code === 'draft_target_not_new') feedback('');
-          else feedback('预绑定未能确认，请核对后重新绑定');
-          return;
-        }
-      }
-      if (saved && scopeOverrides.has(draftScopeKey)) scopeOverrides.set(realId, scopeOverrides.get(draftScopeKey));
-      clearDraftPairs();
-      render();
-      if (currentConversation() === realId) {
-        if (skipped) feedback(saved ? '已自动绑定，已跳过被其他对话绑定的会话' : '该会话已被其他对话绑定');
-        else if (saved) feedback('已自动绑定到当前新对话');
-      }
-    } finally {
-      flushingDrafts = false;
-    }
-  }
-
   function update(next) {
     state = next;
-    checkDraftConversation();
     const now = Date.now();
     const freshReplies = Object.values(next.targets).reduce((count, info) =>
       count + info.sessions.filter(row => freshReply(row.unread, now)).length, 0);
-    const fingerprint = JSON.stringify([currentConversation(), next.sampledAt, next.maxAutoReads, next.prefs,
-      next.targets, next.dshUsage, next.cageDestinations, next.mode, freshReplies]);
+    const fingerprint = JSON.stringify([currentConversation(), next.sampledAt, next.prefs,
+      next.targets, next.dshUsage, next.cageDestinations, next.currentInitiator, next.mode, freshReplies]);
     if (fingerprint === renderedSnapshot) {
       if (quotaMinute !== Math.floor(now / 60_000)) renderUsage(shownTarget);
       return;
@@ -733,32 +633,6 @@
     return node;
   }
 
-  function autoReadControls(preference, change) {
-    const enabled = preference.autoRead === true;
-    const limit = preference.autoReadLimit ?? state.maxAutoReads;
-    const rounds = (preference.autoReadCount ?? 0) + '/' + limit;
-    const controls = el('span', 'auto-read-controls');
-    const toggle = button(enabled ? '自动 ' + rounds : '全自动', () => {
-      const conversationId = currentConversation();
-      if (!enabled && !conversationId) return feedback('新对话发送首条消息后即可开启自动读取');
-      const projectId = window.sidecar?.projectId ?? '';
-      void change({ autoRead: !enabled, ...(!enabled && { conversationId, projectId }) });
-    }, enabled);
-    toggle.setAttribute('aria-label', enabled ? '自动读取 ' + rounds : '全自动');
-    if (preference.autoReadConversationId) toggle.title = '绑定对话 ' + preference.autoReadConversationId.slice(0, 8);
-    controls.append(toggle);
-    if (enabled) {
-      const input = el('input', 'auto-read-limit');
-      Object.assign(input, { type: 'number', min: '1', max: '20', step: '1', value: String(limit), title: '跟进轮数上限（1–20）' });
-      input.setAttribute('aria-label', '跟进轮数上限');
-      input.addEventListener('change', async () => {
-        if (!await change({ autoReadLimit: Number(input.value) })) input.value = String(limit);
-      });
-      controls.append(input);
-    }
-    return controls;
-  }
-
   function copyButton(row, label) {
     const copy = button(label, () => copyReference(row));
     copy.title = '左键复制引用 JSON；右键复制可续写提示词';
@@ -769,42 +643,12 @@
     return copy;
   }
 
-  function cageReadControls(row, preference, change) {
-    const controls = el('div', 'auto-read-controls cage-read-controls');
-    if (row.target === 'cage-claude') return controls;
-    const destinations = state.cageDestinations ?? [];
-    const selected = preference.autoRead && preference.autoReadTarget === 'cage-claude' ? preference.autoReadSessionId : '';
-    const choice = el('select');
-    choice.setAttribute('aria-label', '回推目标');
-    choice.append(createOption('', '不自动回推'));
-    for (const destination of destinations) {
-      choice.append(createOption(destination.sessionId, '回推给克小姐 · ' + (destination.title || destination.sessionId)));
-    }
-    if (selected && !destinations.some(row => row.sessionId === selected)) {
-      choice.append(Object.assign(createOption(selected, '当前回推会话不可用'), { disabled: true }));
-    }
-    if (!destinations.length && !selected) {
-      choice.append(Object.assign(createOption('unavailable', '暂无可用的 Cage 桥接会话'), { disabled: true }));
-    }
-    choice.value = selected;
-    choice.addEventListener('change', async () => {
-      const target = destinations.find(destination => destination.sessionId === choice.value);
-      const values = target ? { autoRead: true, autoReadTarget: 'cage-claude',
-        autoReadSessionId: target.sessionId, autoReadWorkspacePath: target.workspacePath } : { autoRead: false };
-      if (!await change(values)) choice.value = selected;
-    });
-    controls.append(choice);
-    if (selected) {
-      const limit = preference.autoReadLimit ?? state.maxAutoReads;
-      const input = Object.assign(el('input', 'auto-read-limit'), { type: 'number', min: '1', max: '20',
-        step: '1', value: String(limit), title: '跟进轮数上限（1–20）' });
-      input.setAttribute('aria-label', '跟进轮数上限');
-      input.addEventListener('change', async () => {
-        if (!await change({ autoReadLimit: Number(input.value) })) input.value = String(limit);
-      });
-      controls.append(el('span', 'muted', (preference.autoReadCount ?? 0) + '/' + limit), input);
-    }
-    return controls;
+  function mainSessionLabel(source) {
+    if (!source) return '';
+    const host = source.target === 'cage-claude' ? '克小姐' : '吉米尼';
+    const title = source.title || (source.target === 'cage-claude'
+      ? state.cageDestinations?.find(row => row.sessionId === source.sessionId)?.title : undefined);
+    return host + ' · ' + (title || source.sessionId);
   }
 
   function card(row, reachable, preferences, isMonitored = true, collapse) {
@@ -812,8 +656,7 @@
     const pref = preferences[key] || {};
     const code = cardState(row, reachable, isMonitored);
     const conversationId = currentConversation();
-    const current = !dashboardMode() && isCurrentSession(pref, key, conversationId);
-    const draftBound = !conversationId && current;
+    const current = isCurrentSession(pref, conversationId);
     const node = el('article', 'card' + (code === 'waiting_approval' ? ' attention' : '') + (current ? ' current-pair' : ''));
     const head = el('div', 'card-head');
     const heading = el('div', 'card-heading');
@@ -834,14 +677,11 @@
     head.append(heading, badge);
     node.append(head);
     const meta = el('div', 'card-meta');
-    if (!dashboardMode() && pref.pairedConversationId) {
-      const label = pref.pairLabel || pref.pairedConversationTitle || pref.pairedConversationId.slice(0, 8);
-      const pairedHere = current && !draftBound;
-      const chip = el('span', 'pair-badge' + (pairedHere ? ' current' : ''), (pairedHere ? '当前对话' : '其他对话') + ' · ' + label);
-      chip.title = pref.pairedConversationTitle || label;
+    const owner = mainSessionLabel(pref.mainSession);
+    if (owner) {
+      const chip = el('span', 'pair-badge' + (current ? ' current' : ''), '主会话：' + owner);
+      chip.title = chip.textContent;
       meta.append(chip);
-    } else if (draftBound) {
-      meta.append(el('span', 'pair-badge draft', '预绑定 · 发首条消息后生效'));
     }
     if (row.workspacePath) {
       const workspace = el('p', 'workspace', row.workspacePath);
@@ -854,12 +694,13 @@
     const secondary = el('div', 'actions-end');
     const change = values => setPrefs({ target: row.target, sessionId: row.sessionId, ...values });
     primary.append(button(summaries.has(key) ? '收起内容' : '读会话', () => toggleSummary(row, key), summaries.has(key)),
-      copyButton(row, '引用'), dashboardMode() ? cageReadControls(row, pref, change) : autoReadControls(pref, change));
+      copyButton(row, '引用'));
     const star = button(pref.starred ? '★' : '☆', () => change({ starred: !pref.starred }), !!pref.starred);
     star.className = 'icon-button star-button';
     star.title = pref.starred ? '取消星标' : '星标';
     star.setAttribute('aria-label', star.title);
-    const panel = pairControls(pref, current, change, key, draftBound);
+    const panel = el('div', 'more-panel');
+    panel.append(button(pref.hidden ? '恢复显示' : '隐藏', () => change({ hidden: !pref.hidden })));
     panel.id = 'card-more-' + encodeURIComponent(key);
     const drawerKey = 'more:' + key;
     panel.hidden = !drawers.has(drawerKey);
@@ -879,7 +720,8 @@
     secondary.append(star, more);
     options.append(primary, secondary);
     node.append(options, panel);
-    if (pref.autoReadError) node.append(el('p', 'auto-read-error', pref.autoReadError));
+    if (row.returnExpiredAt) node.append(el('p', 'auto-read-error', '回推已过期，请在原会话查看'));
+    if (pref.returnError) node.append(el('p', 'auto-read-error', pref.returnError));
     if (summaries.has(key)) {
       const result = summaries.get(key);
       const detail = el('div', 'summary');
@@ -896,50 +738,18 @@
     return node;
   }
 
-  function pairControls(pref, current, change, key, draftBound) {
-    const panel = el('div', 'more-panel');
-    const visibility = button(pref.hidden ? '恢复显示' : '隐藏', () => change({ hidden: !pref.hidden }));
-    if (dashboardMode()) {
-      panel.append(visibility);
-      return panel;
-    }
-    const form = el('form', 'pair-label');
-    const input = el('input');
-    Object.assign(input, { value: pref.pairLabel || '', maxLength: 32, placeholder: '自定义短标签' });
-    input.setAttribute('aria-label', '配对短标签');
-    const saveLabel = el('button', '', '保存标签');
-    saveLabel.type = 'submit';
-    form.append(input, saveLabel);
-    form.addEventListener('submit', event => { event.preventDefault(); void change({ pairLabel: input.value }); });
-    const actions = el('div', 'pair-actions');
-    const bind = button(current ? '取消绑定' : '绑定当前对话', () => {
-      const conversationId = currentConversation();
-      if (!conversationId || draftBound) return current ? removeDraftPair(key) : addDraftPair(key);
-      void change({ pairCurrent: !current, ...(!current && { conversationId }) });
-    });
-    actions.append(bind);
-    if (currentConversation() && pref.pairedConversationId && !current) {
-      actions.append(button('取消绑定', () => change({ pairCurrent: false })));
-    }
-    actions.append(visibility);
-    panel.append(form, actions);
-    return panel;
-  }
-
-  function groupSessions(info, pref, query = '', currentId = '', onlyCurrent = false, draftKeys = draftPairs) {
+  function groupSessions(info, pref, query = '', currentId = '', onlyCurrent = false) {
     const monitored = new Map(info.sessions.map(row => [row.sessionId, row]));
     const rows = mergedSessions(info, monitored);
-    const isCurrent = row => isCurrentSession(pref(row), row.target + ':' + row.sessionId, currentId, draftKeys);
-    const isOtherPaired = row => Boolean(pref(row).pairedConversationId && !isCurrent(row));
+    const isCurrent = row => isCurrentSession(pref(row), currentId);
     const now = Date.now();
     const rank = row => (isCurrent(row) ? 16 : 0) + (row.state === 'waiting_approval' ? 8 : 0) + (row.state === 'active' ? 4 : 0)
       + (hasNewReply(row, cardState(row, info.reachable !== false, monitored.has(row.sessionId)), now) ? 2 : 0)
-      + (pref(row).starred || pref(row).autoRead ? 1 : 0);
+      + (pref(row).starred ? 1 : 0);
     const sorted = [...rows.values()].sort((a, b) => rank(b) - rank(a)
       || (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
     const filtering = Boolean(String(query || '').trim());
-    const eligible = onlyCurrent ? sorted.filter(row => isCurrent(row) && !pref(row).hidden)
-      : filtering ? sorted : sorted.filter(row => !isOtherPaired(row) || row.state === 'waiting_approval');
+    const eligible = onlyCurrent ? sorted.filter(row => isCurrent(row) && !pref(row).hidden) : sorted;
     const filtered = filtering ? eligible.filter(row => matchesQuery(row, query)) : eligible;
     const visible = [];
     const recent = [];
@@ -952,8 +762,9 @@
     return { total: eligible.length, matched: filtered.length, monitored, visible, recent, hidden };
   }
 
-  function isCurrentSession(pref, key, currentId, draftKeys = draftPairs) {
-    return currentId ? pref?.pairedConversationId === currentId : draftKeys.has(key);
+  function isCurrentSession(pref, currentId) {
+    const source = pref?.mainSession;
+    return Boolean(source && source.target + ':' + source.sessionId === currentId);
   }
 
   function mergedSessions(info, monitored = new Map(info.sessions.map(row => [row.sessionId, row]))) {
@@ -964,7 +775,7 @@
     return rows;
   }
 
-  function conversationScope(snapshot, currentId, overrides, draftKeys = draftPairs) {
+  function conversationScope(snapshot, currentId, overrides) {
     let pairedVisibleCount = 0;
     let outsideApprovalCount = 0;
     let otherPairedApprovalCount = 0;
@@ -975,15 +786,14 @@
         const key = target + ':' + row.sessionId;
         const pref = snapshot.prefs.sessions[key];
         if (pref?.hidden) continue;
-        if (isCurrentSession(pref, key, currentId, draftKeys)) pairedVisibleCount++;
+        if (isCurrentSession(pref, currentId)) pairedVisibleCount++;
         else if (row.state === 'waiting_approval') {
           outsideApprovalCount++;
-          if (pref?.pairedConversationId) otherPairedApprovalCount++;
+          if (pref?.mainSession) otherPairedApprovalCount++;
         }
       }
     }
-    const scopeKey = currentId || draftScopeKey;
-    const effectiveOnlyCurrent = overrides.get(scopeKey) ?? pairedVisibleCount > 0;
+    const effectiveOnlyCurrent = Boolean(currentId && overrides.get(currentId));
     return { pairedVisibleCount, outsideApprovalCount, otherPairedApprovalCount, effectiveOnlyCurrent };
   }
 
@@ -1019,16 +829,20 @@
   function sessionDrawer(key, label, rows, renderRow) {
     const drawer = el('details', 'session-drawer');
     drawer.open = drawers.has(key);
-    drawer.addEventListener('toggle', () => { if (drawer.open) drawers.add(key); else drawers.delete(key); });
     drawer.append(el('summary', '', label));
-    rows.forEach(row => drawer.append(renderRow(row)));
+    const load = () => { if (drawer.children.length === 1) rows.forEach(row => drawer.append(renderRow(row))); };
+    if (drawer.open) load();
+    drawer.addEventListener('toggle', () => {
+      if (drawer.open) { drawers.add(key); load(); }
+      else drawers.delete(key);
+    });
     return drawer;
   }
 
-  function compactSession(row, reachable, preferences, isMonitored, currentId) {
+  function compactSession(row, reachable, preferences, isMonitored, readOnly = false) {
     const { target, sessionId, workspacePath = '' } = row;
     const key = target + ':' + sessionId;
-    if (expandedCompact.has(key) || summaries.has(key)) {
+    if (!readOnly && (expandedCompact.has(key) || summaries.has(key))) {
       return card(row, reachable, preferences, isMonitored, () => {
         expandedCompact.delete(key);
         summaries.delete(key);
@@ -1044,24 +858,29 @@
     title.title = title.textContent;
     main.append(title);
     const directory = workspacePath ? workspacePath.split(/[\\/]+/).filter(Boolean).at(-1) || workspacePath : '';
-    const status = code === 'active' ? labels.active : hasNewReply(row, code) ? '新回复' : '';
+    const status = readOnly && row.updatedAt ? new Date(row.updatedAt).toLocaleString([], {
+      month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit'
+    }) : code === 'active' ? labels.active : hasNewReply(row, code) ? '新回复' : '';
     if (directory || status) {
       const subtitle = el('span', 'compact-sub', [directory, status].filter(Boolean).join(' · '));
       if (workspacePath) subtitle.title = workspacePath;
       main.append(subtitle);
     }
-    const actions = el('div', 'compact-actions');
-    if (!dashboardMode() && !isCurrentSession(preferences[key], key, currentId)) {
-      actions.append(button('绑定', () => {
-        const conversationId = currentConversation();
-        return conversationId ? setPrefs({ target, sessionId, pairCurrent: true, conversationId }) : addDraftPair(key);
-      }));
+    node.append(dot, main);
+    if (readOnly) return node;
+    const owner = mainSessionLabel(preferences[key]?.mainSession);
+    if (owner) {
+      const badge = el('span', 'compact-sub', '主会话：' + owner);
+      badge.title = badge.textContent;
+      main.append(badge);
     }
+    if (row.returnExpiredAt) main.append(el('span', 'compact-sub', '回推已过期，请在原会话查看'));
+    const actions = el('div', 'compact-actions');
     actions.append(copyButton(row, '引用'), button('展开', () => {
       expandedCompact.add(key);
       render();
     }));
-    node.append(dot, main, actions);
+    node.append(actions);
     return node;
   }
 
@@ -1080,7 +899,7 @@
         if (pref?.hidden) continue;
         if (row.state === 'waiting_approval') approval = true;
         if (row.state === 'waiting_approval' || (row.state === 'active'
-            && (dashboardMode() || filtering || !pref?.pairedConversationId || pref.pairedConversationId === currentId))) count++;
+            && (filtering || !pref?.mainSession || isCurrentSession(pref, currentId)))) count++;
       }
       const status = approval ? ' attention' : count ? '' : !info.reachable && info.sampledAt ? ' offline' : null;
       return { target, status, count, reachable: info.reachable };
@@ -1097,7 +916,8 @@
         dot.setAttribute('aria-hidden', 'true');
         tab.append(dot);
       }
-      tab.append(el('span', '', target === 'all' ? '全部' : target));
+      tab.append(el('span', '', target === 'all' ? '全部' : targetNames[target] ?? target));
+      if (targetNames[target]) tab.title = target;
       if (count) tab.append(el('span', 'tab-count', String(count)));
       nav.append(tab);
     }
@@ -1118,6 +938,8 @@
   function renderUsage(target) {
     const quota = byId('usage');
     quota.replaceChildren();
+    quota.hidden = state.targets[target]?.readOnly === true;
+    if (quota.hidden) return;
     const now = Date.now();
     quotaMinute = Math.floor(now / 60_000);
     if (target.endsWith('-dsh')) {
@@ -1180,14 +1002,15 @@
     synced.textContent = state.sampledAt ? new Date(state.sampledAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '待同步';
     syncStatus.title = (prefs.paused ? '心跳已暂停 · ' : '') + (state.sampledAt ? '同步于 ' + synced.textContent : '等待首次同步');
     const root = byId('targets');
+    const scrollTop = root.scrollTop;
+    const previousTarget = shownTarget;
     root.replaceChildren();
     const currentId = currentConversation();
-    const { pairedVisibleCount, outsideApprovalCount, otherPairedApprovalCount, effectiveOnlyCurrent } = dashboardMode()
-      ? { pairedVisibleCount: 0, outsideApprovalCount: 0, otherPairedApprovalCount: 0, effectiveOnlyCurrent: false }
-      : conversationScope(state, currentId, scopeOverrides);
+    const { pairedVisibleCount, outsideApprovalCount, otherPairedApprovalCount, effectiveOnlyCurrent } =
+      conversationScope(state, currentId, scopeOverrides);
     const scopeButton = byId('current-only');
-    scopeButton.hidden = dashboardMode();
-    if (!creating) byId('create-submit').textContent = dashboardMode() ? '创建会话' : '创建并绑定';
+    scopeButton.disabled = !currentId;
+    scopeButton.title = currentId ? (hostConversation() ? '仅看本对话派出的会话' : '仅看 ' + mainSessionLabel(state.currentInitiator) + ' 派出的会话') : '尚未识别发起对话';
     scopeButton.textContent = effectiveOnlyCurrent ? '仅当前 (' + pairedVisibleCount + ')' : '仅看当前对话';
     scopeButton.setAttribute('aria-pressed', String(effectiveOnlyCurrent));
     const reminder = byId('outside-approvals');
@@ -1202,13 +1025,10 @@
     const groups = configured.flatMap(target => {
       if (shownTarget !== 'all' && shownTarget !== target) return [];
       const info = state.targets[target];
-      const pref = row => {
-        const preference = prefs.sessions[target + ':' + row.sessionId] || {};
-        return dashboardMode() ? { ...preference, pairedConversationId: null } : preference;
-      };
-      const grouped = groupSessions(info, pref, searchQuery, currentId, effectiveOnlyCurrent, dashboardMode() ? new Set() : draftPairs);
+      const pref = row => prefs.sessions[target + ':' + row.sessionId] || {};
+      const grouped = groupSessions(info, pref, searchQuery, currentId, effectiveOnlyCurrent);
       if (effectiveOnlyCurrent && !grouped.total) return [];
-      const current = grouped.visible.some(row => isCurrentSession(pref(row), target + ':' + row.sessionId, currentId));
+      const current = grouped.visible.some(row => isCurrentSession(pref(row), currentId));
       return [{ target, info, grouped, current }];
     }).sort((a, b) => Number(b.current) - Number(a.current));
     if (narrowed && !groups.some(group => group.grouped.matched > 0)) {
@@ -1218,33 +1038,34 @@
       root.append(empty);
       return;
     }
-    if (!dashboardMode() && !narrowed && pairedVisibleCount === 0 && groups.every(({ grouped }) => !grouped.visible.length)) {
-      root.append(el('p', 'scope-hint muted', !currentId
-        ? '新对话未绑定会话 · 可先点下方「绑定」聚焦，发首条消息后自动生效'
-        : '当前对话未绑定会话 · 可从下方快速绑定或右键复制引用'));
-    }
     for (const { target, info, grouped } of groups) {
       const { total, matched, monitored, visible, recent, hidden } = grouped;
       const group = el('section', 'group');
       const heading = el('div', 'group-head');
       const countText = !info.reachable ? (info.error?.code === 'CAGE_LOCKED' ? '待解锁' : info.sampledAt ? '离线' : '待同步')
         : narrowed ? '匹配 ' + matched + ' / ' + total : total + ' 个会话';
-      heading.append(el('h2', '', target), el('span', 'count', countText));
+      heading.append(el('h2', '', targetNames[target] ?? target), el('span', 'count', countText));
       group.append(heading);
+      if (target === 'cage-claude') {
+        group.append(el('p', 'catalog-scope muted', '此处显示桥接托管或已授权绑定的会话。个人会话可在 Cage 工作台查看。'));
+      } else if (info.readOnly) {
+        group.append(el('p', 'catalog-scope muted', 'Antigravity 本机主会话 · 只读索引'));
+      }
       const full = row => card(row, info.reachable, prefs.sessions, monitored.has(row.sessionId));
-      const compact = row => compactSession(row, info.reachable, prefs.sessions, monitored.has(row.sessionId), currentId);
-      visible.forEach(row => group.append(full(row)));
+      const compact = row => compactSession(row, info.reachable, prefs.sessions, monitored.has(row.sessionId), info.readOnly);
+      visible.forEach(row => group.append((info.readOnly ? compact : full)(row)));
       if (!total) group.append(el('p', 'empty', info.error?.message || '暂无会话'));
       else if (narrowed && !matched) group.append(el('p', 'empty', '未找到匹配会话'));
       recent.slice(0, 8).forEach(row => group.append(compact(row)));
       if (recent.length > 8) {
-        group.append(sessionDrawer(target + ':more-recent', '更多近期会话 · ' + (recent.length - 8), recent.slice(8, 28), compact));
+        group.append(sessionDrawer(target + ':more-recent', '更多近期会话 · ' + (recent.length - 8), recent.slice(8), compact));
       }
       if (hidden.length) {
         group.append(sessionDrawer(target + ':hidden', '已隐藏 · ' + hidden.length, hidden, full));
       }
       root.append(group);
     }
+    root.scrollTop = shownTarget === previousTarget ? scrollTop : 0;
   }
 
   async function readState({ background = false } = {}) {
@@ -1347,7 +1168,7 @@
   byId('new-session').onclick = () => {
     if (creating) return;
     if (!createPanel.hidden) return closeCreatePanel();
-    const configured = targets.filter(target => state?.targets[target]);
+    const configured = targets.filter(target => state?.targets[target] && !state.targets[target].readOnly);
     if (!configured.length) return feedback('等待同步目标端后再新建会话');
     createTarget.replaceChildren(...configured.map(target => Object.assign(el('option', '', target), { value: target })));
     createTarget.value = configured.includes(shownTarget) ? shownTarget : configured[0];
@@ -1366,7 +1187,6 @@
     const prompt = createPrompt.value;
     const thinking = createThinking.disabled ? '' : createThinking.value;
     const model = createCatalog.supportsModel ? selectedCreateModel() : '';
-    const conversationId = currentConversation();
     if (!workspacePath) return feedback('请选择或填写目标端的工作区绝对路径');
     if (requiresPrompt && !prompt.trim()) return feedback('该端新建会话需要填写首条消息');
     const inputs = [createTarget, createWorkspace, createPath, createTitle, createPrompt, createThinking,
@@ -1378,31 +1198,24 @@
     try {
       const next = await request('/api/create', {
         target, workspacePath, ...(title && { title }), ...(prompt.trim() && { prompt }),
-        ...(thinking && { thinking }), ...(model && { model }), ...(validHostId(conversationId) && { conversationId })
+        ...(thinking && { thinking }), ...(model && { model })
       });
       closeCreatePanel();
       createTitle.value = createPrompt.value = createPath.value = createThinking.value = createModel.value = createModelInput.value = '';
       createModelInput.hidden = true;
       update(next.state);
-      const created = next.created;
-      const key = (created.target ?? target) + ':' + created.sessionId;
-      const bound = created.bound || next.state.prefs.sessions[key]?.pairedConversationId;
-      if (!dashboardMode() && !conversationId && created.target && created.sessionId && !bound) {
-        addDraftPair(key);
-        feedback('已创建并预绑定，发送首条消息后自动生效');
-      } else feedback(bound ? '已创建并绑定会话' : '已创建会话');
+      feedback('已创建会话');
     } catch (error) {
       feedback(!error.message || /^HTTP /.test(error.message) ? '未能确认是否已创建，请先在原窗口核对' : error.message);
     } finally {
       inputs.forEach((input, index) => { input.disabled = disabled[index]; });
       creating = false;
-      createSubmit.textContent = dashboardMode() ? '创建会话' : '创建并绑定';
+      createSubmit.textContent = '创建会话';
     }
   };
 
   const onFocus = () => {
     if (state) update(state);
-    else checkDraftConversation();
     if (document.visibilityState !== 'visible' || focusInFlight) return;
     focusInFlight = refresh('focus').finally(() => { focusInFlight = undefined; });
   };
@@ -1429,9 +1242,9 @@
   };
   byId('current-only').onclick = () => {
     const currentId = currentConversation();
-    if (!state) return;
+    if (!state || !currentId) return;
     const { effectiveOnlyCurrent } = conversationScope(state, currentId, scopeOverrides);
-    scopeOverrides.set(currentId || draftScopeKey, !effectiveOnlyCurrent);
+    scopeOverrides.set(currentId, !effectiveOnlyCurrent);
     render();
   };
   byId('outside-approvals').onclick = showAllSessions;
@@ -1443,7 +1256,7 @@
     render();
   };
   function showAllSessions() {
-    scopeOverrides.set(currentConversation() || draftScopeKey, false);
+    scopeOverrides.set(currentConversation(), false);
     selectedTarget = 'all';
     searchInput.value = '';
     applySearch('');
@@ -1456,8 +1269,6 @@
   });
   document.addEventListener('visibilitychange', onFocus);
   window.addEventListener('focus', onFocus);
-  restoreDraftPairs();
-  checkDraftConversation();
   setInterval(() => { if (document.visibilityState === 'visible') void readState({ background: true }); }, 5000);
   void readState();
 </script>
