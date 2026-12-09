@@ -793,7 +793,7 @@ function testNode(tag) {
 
 async function panelFixture(snapshot, conversationId, { systemDark = false, cachedTheme, saveTheme = async () => true,
   summary, clipboard, focused = true, now = Date.now, createRoute, prefsRoute, savedDrafts, locationSearch = '',
-  projectId, dashboardToken = '', requestOverride } = {}) {
+  projectId, dashboardToken = '', requestOverride, webView = false } = {}) {
   const html = readFileSync(new URL('../src/sidecar/ui.html', import.meta.url), 'utf8');
   const ids = ['sync-status', 'synced', 'usage', 'refresh', 'pause', 'notifications', 'theme-toggle', 'current-only',
     'target-tabs', 'controller', 'outside-approvals', 'feedback', 'targets', 'search', 'clear-search', 'new-session', 'create-panel',
@@ -808,8 +808,10 @@ async function panelFixture(snapshot, conversationId, { systemDark = false, cach
   const sessionStorage = new Map(savedDrafts === undefined ? [] : [[draftStorageKey, JSON.stringify(savedDrafts)]]);
   const media = { matches: systemDark, addEventListener(name, fn) { this[name] = fn; } };
   const events = {};
+  const hostEvents = {};
   const window = {
     addEventListener(name, fn) { events[name] = fn; },
+    ...(webView && { chrome: { webview: { addEventListener(name, fn) { hostEvents[name] = fn; } } } }),
     localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
     sessionStorage: { getItem: key => sessionStorage.get(key), setItem: (key, value) => sessionStorage.set(key, value),
       removeItem: key => sessionStorage.delete(key) },
@@ -856,6 +858,7 @@ async function panelFixture(snapshot, conversationId, { systemDark = false, cach
   await flush();
   return {
     get, requests, request, storage, startupTheme, intervals, timer: intervals.get(5000), events,
+    hostMessage(data) { hostEvents.message?.({ data }); },
     theme: () => document.documentElement.dataset.theme,
     savedDrafts: () => JSON.parse(sessionStorage.get(draftStorageKey) ?? '[]'),
     setConversation(id) { window.sidecar.conversationId = id; },
@@ -948,6 +951,61 @@ test('独立看板根据最后一次派单显示主会话，并只在主动筛�
   assert.match(list.textContent, /原生会话/);
   scope.onclick();
   assert.doesNotMatch(list.textContent, /原生会话/);
+});
+
+test('Cage 桌面切换会话时即时更新高亮和筛选，并清除非 Claude 页的上下文', async () => {
+  const cage = (sessionId, title) => ({ target: 'cage-claude', sessionId, title });
+  const first = cage('fe161328-67e8-4e3d-9500-cfe7cfe8a477', '克小姐第一条');
+  const second = cage('55e7860a-47e4-4162-b900-83b752671cca', '克小姐第二条');
+  const unpaired = 'd90bdf2f-4cce-46f7-8bd1-58b12197a213';
+  const worker = 'win-codex';
+  const firstTask = panelRow(worker, '第一条派单');
+  const secondTask = panelRow(worker, '第二条派单');
+  const snapshot = {
+    mode: 'standalone', currentInitiator: second,
+    targets: { [worker]: panelTarget([firstTask, secondTask]) },
+    prefs: { sessions: {
+      [worker + ':' + firstTask.sessionId]: { mainSession: first },
+      [worker + ':' + secondTask.sessionId]: { mainSession: second }
+    } }
+  };
+  const f = await panelFixture(snapshot, '', { dashboardToken: 'fixture_token', webView: true });
+  const list = f.get('targets');
+  const scope = f.get('current-only');
+  const select = sessionId => f.hostMessage({ kind: 'cage-wsl-conversation', sessionId });
+  const highlighted = () => list.children.flatMap(group => group.children)
+    .filter(card => card.className?.split(' ').includes('current-pair')).map(card => card.children[0].textContent);
+  const requests = f.requests.length;
+  assert.match(highlighted().join(), /第二条派单/);
+
+  select(first.sessionId.toUpperCase());
+  assert.equal(highlighted().length, 1);
+  assert.match(highlighted().join(), /第一条派单/);
+  assert.equal(scope.title, '仅看本对话派出的会话');
+  scope.onclick();
+  assert.doesNotMatch(list.textContent, /第二条派单/);
+
+  select(second.sessionId);
+  assert.equal(scope.attributes['aria-pressed'], 'true');
+  assert.equal(highlighted().length, 1);
+  assert.match(highlighted().join(), /第二条派单/);
+  assert.doesNotMatch(list.textContent, /第一条派单/);
+  select('231e52f40454ccdb');
+  assert.match(highlighted().join(), /第二条派单/);
+
+  select(unpaired);
+  assert.match(list.textContent, /当前对话暂无匹配会话/);
+  assert.equal(scope.textContent, '仅当前 (0)');
+
+  select(null);
+  assert.equal(scope.disabled, true);
+  assert.equal(highlighted().length, 0);
+  assert.match(list.textContent, /第一条派单/);
+  assert.match(list.textContent, /第二条派单/);
+  select(first.sessionId);
+  assert.equal(scope.attributes['aria-pressed'], 'true');
+  assert.match(highlighted().join(), /第一条派单/);
+  assert.equal(f.requests.length, requests);
 });
 
 test('全量浏览和搜索都能找到绑定在其他主会话下的会话', async () => {

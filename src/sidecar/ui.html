@@ -289,6 +289,7 @@
   const drawers = new Set();
   const expandedCompact = new Set();
   const scopeOverrides = new Map();
+  const cageScope = Symbol('Cage dashboard scope');
   const systemTheme = window.matchMedia?.('(prefers-color-scheme: dark)');
   const themeCacheKey = 'agent-native-bridge.theme';
   let state;
@@ -303,6 +304,8 @@
   let creating = false;
   let theme = 'auto';
   let pendingTheme;
+  // Undefined identifies a browser without a Cage host. Null is an explicit clear.
+  let cageConversation;
   const dashboardMode = () => Boolean(dashboardToken) || state?.mode === 'standalone';
 
   function hostConversation() {
@@ -313,13 +316,26 @@
     return validHostId(fromUrl) ? fromUrl : '';
   }
   const validHostId = value => typeof value === 'string' && /^(?!-)[0-9a-zA-Z_-]{1,128}$/.test(value);
+  const validCageId = value => typeof value === 'string' && value.length === 36
+    && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value);
 
   function currentConversation() {
     const host = hostConversation();
     if (host) return 'antigravity:' + host;
+    if (cageConversation !== undefined) return cageConversation ? 'cage-claude:' + cageConversation : '';
     const source = dashboardMode() ? state?.currentInitiator : null;
     return source ? source.target + ':' + source.sessionId : '';
   }
+
+  const scopeKey = currentId => cageConversation === undefined ? currentId : cageScope;
+  window.chrome?.webview?.addEventListener('message', ({ data }) => {
+    if (!dashboardMode() || data?.kind !== 'cage-wsl-conversation'
+        || (data.sessionId !== null && !validCageId(data.sessionId))) return;
+    const sessionId = data.sessionId?.toLowerCase() ?? null;
+    if (sessionId === cageConversation) return;
+    cageConversation = sessionId;
+    if (state) update(state);
+  });
 
   function normalizeTheme(value) {
     return value === 'dark' || value === 'light' ? value : 'auto';
@@ -545,7 +561,7 @@
     const now = Date.now();
     const freshReplies = Object.values(next.targets).reduce((count, info) =>
       count + info.sessions.filter(row => freshReply(row.unread, now)).length, 0);
-    const fingerprint = JSON.stringify([currentConversation(), next.sampledAt, next.prefs,
+    const fingerprint = JSON.stringify([currentConversation(), cageConversation !== undefined, next.sampledAt, next.prefs,
       next.targets, next.dshUsage, next.cageDestinations, next.currentInitiator, next.mode, freshReplies]);
     if (fingerprint === renderedSnapshot) {
       if (quotaMinute !== Math.floor(now / 60_000)) renderUsage(shownTarget);
@@ -775,7 +791,7 @@
     return rows;
   }
 
-  function conversationScope(snapshot, currentId, overrides) {
+  function conversationScope(snapshot, currentId) {
     let pairedVisibleCount = 0;
     let outsideApprovalCount = 0;
     let otherPairedApprovalCount = 0;
@@ -793,7 +809,7 @@
         }
       }
     }
-    const effectiveOnlyCurrent = Boolean(currentId && overrides.get(currentId));
+    const effectiveOnlyCurrent = Boolean(currentId && scopeOverrides.get(scopeKey(currentId)));
     return { pairedVisibleCount, outsideApprovalCount, otherPairedApprovalCount, effectiveOnlyCurrent };
   }
 
@@ -904,7 +920,7 @@
       const status = approval ? ' attention' : count ? '' : !info.reachable && info.sampledAt ? ' offline' : null;
       return { target, status, count, reachable: info.reachable };
     });
-    const defaultTarget = filtering || configured.length < 3 ? 'all'
+    const defaultTarget = filtering || configured.length < 3 || cageConversation ? 'all'
       : tabs.find(tab => tab.count)?.target
         ?? (configured.includes('win-codex') ? 'win-codex' : tabs.find(tab => tab.reachable)?.target ?? configured[0]);
     const selection = selectedTarget === 'all' || configured.includes(selectedTarget) ? selectedTarget : defaultTarget;
@@ -1007,10 +1023,12 @@
     root.replaceChildren();
     const currentId = currentConversation();
     const { pairedVisibleCount, outsideApprovalCount, otherPairedApprovalCount, effectiveOnlyCurrent } =
-      conversationScope(state, currentId, scopeOverrides);
+      conversationScope(state, currentId);
     const scopeButton = byId('current-only');
     scopeButton.disabled = !currentId;
-    scopeButton.title = currentId ? (hostConversation() ? '仅看本对话派出的会话' : '仅看 ' + mainSessionLabel(state.currentInitiator) + ' 派出的会话') : '尚未识别发起对话';
+    scopeButton.title = !currentId ? '尚未识别发起对话'
+      : hostConversation() || cageConversation ? '仅看本对话派出的会话'
+        : '仅看 ' + mainSessionLabel(state.currentInitiator) + ' 派出的会话';
     scopeButton.textContent = effectiveOnlyCurrent ? '仅当前 (' + pairedVisibleCount + ')' : '仅看当前对话';
     scopeButton.setAttribute('aria-pressed', String(effectiveOnlyCurrent));
     const reminder = byId('outside-approvals');
@@ -1243,8 +1261,8 @@
   byId('current-only').onclick = () => {
     const currentId = currentConversation();
     if (!state || !currentId) return;
-    const { effectiveOnlyCurrent } = conversationScope(state, currentId, scopeOverrides);
-    scopeOverrides.set(currentId, !effectiveOnlyCurrent);
+    const { effectiveOnlyCurrent } = conversationScope(state, currentId);
+    scopeOverrides.set(scopeKey(currentId), !effectiveOnlyCurrent);
     render();
   };
   byId('outside-approvals').onclick = showAllSessions;
@@ -1256,7 +1274,7 @@
     render();
   };
   function showAllSessions() {
-    scopeOverrides.set(currentConversation(), false);
+    scopeOverrides.set(scopeKey(currentConversation()), false);
     selectedTarget = 'all';
     searchInput.value = '';
     applySearch('');
