@@ -38,6 +38,8 @@ export async function postSidecar(route, value, { directory, fetch = globalThis.
     const runtime = await read('sidecar-runtime.json', { directory });
     if (!Number.isInteger(runtime?.port) || runtime.port < 1 || runtime.port > 65_535
         || typeof runtime.nudgeToken !== 'string' || !/^[a-f0-9]{64}$/.test(runtime.nudgeToken)) return false;
+    if (route === '/api/nudge' && value.trackingOnly === true
+        && runtime.mode !== 'standalone' && runtime.trackingOnlyNudge !== true) return false;
     const reply = await fetch('http://127.0.0.1:' + runtime.port + route, {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(1000),
       headers: { 'Content-Type': 'application/json', 'X-Bridge-Token': runtime.nudgeToken },

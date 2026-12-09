@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import { createToolInvoker } from '../src/mcp/server.mjs';
 
 const request = (id, method, params) => ({ jsonrpc: '2.0', id, method, params });
 const initialize = version => request(1, 'initialize', { protocolVersion: version, capabilities: {}, clientInfo: { name: 'mock', version: '1' } });
@@ -26,12 +27,15 @@ const fixture = [
   "await serve({ '101-codex': remote, 'win-codex': windows }, { env: {} });"
 ].join('\n');
 
-function stdio(messages, args = ['--input-type=module', '-e', fixture]) {
+function stdio(messages, args = ['--input-type=module', '-e', fixture], env = {}) {
   const childEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^ANTIGRAVITY_/i.test(key)));
   const child = spawnSync(process.execPath, args, {
     encoding: 'utf8', timeout: 10_000,
     input: messages.map(message => typeof message === 'string' ? message : JSON.stringify(message)).join('\n') + '\n',
-    env: { ...childEnv, AGY_NATIVE_BRIDGE_HOME: path.resolve('test', 'missing-home'), CODEX_HOME: path.resolve('test', 'missing-home') }
+    env: {
+      ...childEnv, AGENT_BRIDGE_EXCLUDE_TARGETS: '', AGENT_NATIVE_BRIDGE_HOME: path.resolve('test', 'missing-home'),
+      CODEX_HOME: path.resolve('test', 'missing-home'), ...env
+    }
   });
   assert.equal(child.error, undefined);
   assert.equal(child.status, 0);
@@ -69,6 +73,68 @@ test('MCP 2025-03-26 接收入站 JSON-RPC 批次且不回复通知', () => {
   assert.equal(replies.length, 2);
   assert.deepEqual(replies[1].map(reply => reply.id), [2, 3]);
   assert.deepEqual(replies[1][0].result, {});
+});
+
+test('生产 MCP 入口支持 CLI 排除和环境变量兜底，六个工具都拒绝自调', () => {
+  const entry = path.resolve('src', 'mcp', 'server.mjs');
+  const targets = ['win-codex', '101-codex', 'win-dsh', '101-dsh'];
+  const cage = { target: 'cage-claude', sessionId: 'local' };
+  const writes = { ...cage, expectedWorkspace: '/mock' };
+  const messages = [
+    initialize('2025-11-25'), ready, request(2, 'tools/list'),
+    tool(3, 'bridge_list', { target: cage.target }), tool(4, 'bridge_status', cage), tool(5, 'bridge_read', cage),
+    tool(6, 'bridge_send', { ...writes, prompt: 'fixture' }),
+    tool(7, 'bridge_interrupt', { ...writes, expectedTurnId: 'fixture' }),
+    tool(8, 'bridge_create', { target: cage.target, workspacePath: '/mock', title: 'fixture' })
+  ];
+  for (const [flags, env] of [
+    [['--exclude-targets', 'cage-claude', '--no-auto-wake'], { AGENT_BRIDGE_EXCLUDE_TARGETS: 'win-codex' }],
+    [['--no-auto-wake'], { AGENT_BRIDGE_EXCLUDE_TARGETS: ' cage-claude ' }]
+  ]) {
+    const replies = new Map(stdio(messages, [entry, ...flags], env).map(reply => [reply.id, reply.result]));
+    const tools = replies.get(2).tools;
+    assert.equal(tools.length, 6);
+    for (const { name, inputSchema: { properties } } of tools) {
+      assert.deepEqual(properties.target.enum, name === 'bridge_list' ? ['all', ...targets] : targets);
+      assert.equal(Object.hasOwn(properties, 'autoReadOnFinish'), false);
+      assert.equal(Object.hasOwn(properties, 'notifyOnFinish'), false);
+    }
+    for (let id = 3; id <= 8; id++) {
+      assert.equal(replies.get(id).isError, true);
+      assert.equal(replies.get(id).structuredContent.error.code, 'TARGET_EXCLUDED');
+    }
+  }
+});
+
+test('排除目标不访问适配器或缓存，关闭自动唤醒后只发跟踪通知', async () => {
+  const calls = [];
+  const now = Date.parse('2026-12-09T00:00:00Z');
+  const remote = { list: async () => [], create: async () => ({ result: 'created', sessionId: 'new' }),
+    send: async () => ({ result: 'accepted' }) };
+  const invoke = createToolInvoker({
+    '101-codex': remote, 'win-codex': remote, 'win-dsh': remote, '101-dsh': remote,
+    'cage-claude': { list: async () => { calls.push('cage'); return []; } }
+  }, {
+    clock: () => now,
+    loadState: () => ({ sampledAt: new Date(now).toISOString(),
+      targets: { 'cage-claude': { reachable: true, sessions: [{ sessionId: 'excluded' }] } } }),
+    post: async (route, notice) => calls.push([route, notice]),
+    launchWatcher: async () => calls.push('watcher'),
+    excludedTargets: new Set(['cage-claude']), autoWake: false, env: { ANTIGRAVITY_CONVERSATION_ID: 'old_chat' }
+  });
+  for (const fresh of [false, true]) {
+    const listing = await invoke('bridge_list', { target: 'all', fresh });
+    assert.deepEqual(Object.keys(listing.targets), ['win-codex', '101-codex', 'win-dsh', '101-dsh']);
+  }
+  await assert.rejects(invoke('bridge_list', { target: 'cage-claude' }), { code: 'TARGET_EXCLUDED' });
+  assert.equal((await invoke('bridge_create', { target: session.target, workspacePath: '/mock' })).result, 'created');
+  assert.equal((await invoke('bridge_send', { ...writeSession, prompt: 'test', notifyOnFinish: true })).result, 'accepted');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], '/api/nudge');
+  assert.equal(calls[0][1].trackingOnly, true);
+  assert.equal(calls[0][1].action, 'send');
+  assert.equal(Object.hasOwn(calls[0][1], 'conversationId'), false);
+  assert.equal(Object.hasOwn(calls[0][1], 'autoReadOnFinish'), false);
 });
 
 test('MCP 工具校验、公开结果与派发参数边界', () => {

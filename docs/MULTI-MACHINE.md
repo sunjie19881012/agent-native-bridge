@@ -20,6 +20,13 @@ wsl --distribution Ubuntu-26.04 --exec mkdir -p -m 700 /home/jay/.claude-cage-ws
 
 两台电脑分别配置本机 Codex、Antigravity 和 SSH。只要连接的是同一个 101 用户，两台电脑看到的是同一组 101 原生会话。Windows 会话、星标、隐藏和 Sidecar 缓存保存在各自电脑。
 
+## 并排打开 Cage 和独立看板
+
+1. 在运行 Cage 和 Windows Codex 的机器上，用 PowerShell 打开插件目录，运行 `pwsh -File .\scripts\start-dashboard.ps1 -Open`。固定入口为 [127.0.0.1:17788](http://127.0.0.1:17788/?dashboard=1)，可用 `-Status` 查询 PID 和地址，用 `-Stop` 停止独立实例。两种启动顺序都使用这个固定入口和同一套状态。需要更换书签端口时，在启动独立看板和 Antigravity 的环境中设置同一个 `AGENT_NATIVE_BRIDGE_PORT`。
+2. 保持 Cage 工作台打开。在 Edge 的「设置及其他 → 更多工具 → 应用」安装当前站点，或在 Chrome 的「更多 → 投放、保存和分享」安装当前网页。把两个窗口并排放置。浏览器应用窗口只负责显示，关掉窗口后看板后台仍会继续监控。 [Edge 安装说明](https://support.microsoft.com/en-us/edge/install-manage-or-uninstall-apps-in-microsoft-edge) · [Chrome 安装说明](https://support.google.com/chrome/answer/9658361)
+3. 展开约翰、马克、大肥鱼或小肥鱼的来源会话，从「回推目标」选一条在线的克小姐桥接托管会话。选「不自动回推」可关闭。待审批提醒提醒老板在来源会话的原生窗口操作。若回执未知，用卡片显示的 `operationId` 在克小姐会话公开历史中核对。
+4. 已连接独立看板时，克小姐用 Cage MCP 派单会触发即时跟踪。它向看板发送跟踪通知，完成结果按已选目标回推。原 Antigravity 绑定留在同一偏好文件中，启动内嵌侧栏后可继续使用。
+
 ## 配置与安装
 
 1. 在两台电脑各自的 `%USERPROFILE%\.ssh\config` 中配置相同别名。办公室可使用内网地址，家里使用已可达的远程内网（如 Tailscale / WireGuard）地址。首次连接请核对远端主机的 SSH 公钥指纹，并为各台电脑配置免密公钥认证。

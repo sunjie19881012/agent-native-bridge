@@ -162,6 +162,8 @@
   .more-panel { display: grid; gap: 5px; margin-top: 7px; padding-top: 6px; border-top: 1px dashed var(--border); }
   .pair-label, .pair-actions { display: flex; gap: 4px; }
   .pair-label input { flex: 1; min-width: 0; }
+  .cage-read-controls select { max-width: min(100%, 215px); padding: 3px 4px; font: inherit;
+    color: var(--text); background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 5px; }
   .pair-actions { flex-wrap: wrap; }
   .summary { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; padding: 7px 0 0;
     border-top: 1px solid var(--border); margin-top: 7px; }
@@ -281,7 +283,8 @@
     idle: '空闲', unloaded: '未加载', offline: '离线', paused: '暂停', unknown: '待确认', interrupted: '已中断'
   };
   const byId = id => document.getElementById(id);
-  const token = new URLSearchParams(location.search).get('token') || window.sidecar?.token || '';
+  const dashboardToken = '';
+  const token = dashboardToken || new URLSearchParams(location.search).get('token') || window.sidecar?.token || '';
   const summaries = new Map();
   const drawers = new Set();
   const expandedCompact = new Set();
@@ -306,8 +309,10 @@
   let creating = false;
   let theme = 'auto';
   let pendingTheme;
+  const dashboardMode = () => Boolean(dashboardToken) || state?.mode === 'standalone';
 
   function currentConversation() {
+    if (dashboardMode()) return '';
     const fromHost = window.sidecar?.conversationId;
     if (validHostId(fromHost)) return fromHost;
     const fromUrl = new URLSearchParams(location.search).get('conversationId');
@@ -494,7 +499,7 @@
     if (validHostId(conversationId)) {
       headers['X-Agy-Conversation-Id'] = conversationId;
     }
-    const projectId = window.sidecar?.projectId;
+    const projectId = dashboardMode() ? '' : window.sidecar?.projectId;
     if (validHostId(projectId)) headers['X-Agy-Project-Id'] = projectId;
     const options = { headers, redirect: 'error', cache: 'no-store' };
     if (body !== undefined) {
@@ -641,7 +646,7 @@
     const freshReplies = Object.values(next.targets).reduce((count, info) =>
       count + info.sessions.filter(row => freshReply(row.unread, now)).length, 0);
     const fingerprint = JSON.stringify([currentConversation(), next.sampledAt, next.maxAutoReads, next.prefs,
-      next.targets, next.dshUsage, freshReplies]);
+      next.targets, next.dshUsage, next.cageDestinations, next.mode, freshReplies]);
     if (fingerprint === renderedSnapshot) {
       if (quotaMinute !== Math.floor(now / 60_000)) renderUsage(shownTarget);
       return;
@@ -764,12 +769,50 @@
     return copy;
   }
 
+  function cageReadControls(row, preference, change) {
+    const controls = el('div', 'auto-read-controls cage-read-controls');
+    if (row.target === 'cage-claude') return controls;
+    const destinations = state.cageDestinations ?? [];
+    const selected = preference.autoRead && preference.autoReadTarget === 'cage-claude' ? preference.autoReadSessionId : '';
+    const choice = el('select');
+    choice.setAttribute('aria-label', '回推目标');
+    choice.append(createOption('', '不自动回推'));
+    for (const destination of destinations) {
+      choice.append(createOption(destination.sessionId, '回推给克小姐 · ' + (destination.title || destination.sessionId)));
+    }
+    if (selected && !destinations.some(row => row.sessionId === selected)) {
+      choice.append(Object.assign(createOption(selected, '当前回推会话不可用'), { disabled: true }));
+    }
+    if (!destinations.length && !selected) {
+      choice.append(Object.assign(createOption('unavailable', '暂无可用的 Cage 桥接会话'), { disabled: true }));
+    }
+    choice.value = selected;
+    choice.addEventListener('change', async () => {
+      const target = destinations.find(destination => destination.sessionId === choice.value);
+      const values = target ? { autoRead: true, autoReadTarget: 'cage-claude',
+        autoReadSessionId: target.sessionId, autoReadWorkspacePath: target.workspacePath } : { autoRead: false };
+      if (!await change(values)) choice.value = selected;
+    });
+    controls.append(choice);
+    if (selected) {
+      const limit = preference.autoReadLimit ?? state.maxAutoReads;
+      const input = Object.assign(el('input', 'auto-read-limit'), { type: 'number', min: '1', max: '20',
+        step: '1', value: String(limit), title: '跟进轮数上限（1–20）' });
+      input.setAttribute('aria-label', '跟进轮数上限');
+      input.addEventListener('change', async () => {
+        if (!await change({ autoReadLimit: Number(input.value) })) input.value = String(limit);
+      });
+      controls.append(el('span', 'muted', (preference.autoReadCount ?? 0) + '/' + limit), input);
+    }
+    return controls;
+  }
+
   function card(row, reachable, preferences, isMonitored = true, collapse) {
     const key = row.target + ':' + row.sessionId;
     const pref = preferences[key] || {};
     const code = cardState(row, reachable, isMonitored);
     const conversationId = currentConversation();
-    const current = isCurrentSession(pref, key, conversationId);
+    const current = !dashboardMode() && isCurrentSession(pref, key, conversationId);
     const draftBound = !conversationId && current;
     const node = el('article', 'card' + (code === 'waiting_approval' ? ' attention' : '') + (current ? ' current-pair' : ''));
     const head = el('div', 'card-head');
@@ -791,7 +834,7 @@
     head.append(heading, badge);
     node.append(head);
     const meta = el('div', 'card-meta');
-    if (pref.pairedConversationId) {
+    if (!dashboardMode() && pref.pairedConversationId) {
       const label = pref.pairLabel || pref.pairedConversationTitle || pref.pairedConversationId.slice(0, 8);
       const pairedHere = current && !draftBound;
       const chip = el('span', 'pair-badge' + (pairedHere ? ' current' : ''), (pairedHere ? '当前对话' : '其他对话') + ' · ' + label);
@@ -805,13 +848,13 @@
       workspace.title = row.workspacePath;
       meta.append(workspace);
     }
-    if (pref.pairedConversationId || draftBound || row.workspacePath) node.append(meta);
+    if (meta.children.length) node.append(meta);
     const options = el('div', 'actions');
     const primary = el('div', 'actions-main');
     const secondary = el('div', 'actions-end');
     const change = values => setPrefs({ target: row.target, sessionId: row.sessionId, ...values });
     primary.append(button(summaries.has(key) ? '收起内容' : '读会话', () => toggleSummary(row, key), summaries.has(key)),
-      copyButton(row, '引用'), autoReadControls(pref, change));
+      copyButton(row, '引用'), dashboardMode() ? cageReadControls(row, pref, change) : autoReadControls(pref, change));
     const star = button(pref.starred ? '★' : '☆', () => change({ starred: !pref.starred }), !!pref.starred);
     star.className = 'icon-button star-button';
     star.title = pref.starred ? '取消星标' : '星标';
@@ -855,6 +898,11 @@
 
   function pairControls(pref, current, change, key, draftBound) {
     const panel = el('div', 'more-panel');
+    const visibility = button(pref.hidden ? '恢复显示' : '隐藏', () => change({ hidden: !pref.hidden }));
+    if (dashboardMode()) {
+      panel.append(visibility);
+      return panel;
+    }
     const form = el('form', 'pair-label');
     const input = el('input');
     Object.assign(input, { value: pref.pairLabel || '', maxLength: 32, placeholder: '自定义短标签' });
@@ -873,7 +921,7 @@
     if (currentConversation() && pref.pairedConversationId && !current) {
       actions.append(button('取消绑定', () => change({ pairCurrent: false })));
     }
-    actions.append(button(pref.hidden ? '恢复显示' : '隐藏', () => change({ hidden: !pref.hidden })));
+    actions.append(visibility);
     panel.append(form, actions);
     return panel;
   }
@@ -1003,7 +1051,7 @@
       main.append(subtitle);
     }
     const actions = el('div', 'compact-actions');
-    if (!isCurrentSession(preferences[key], key, currentId)) {
+    if (!dashboardMode() && !isCurrentSession(preferences[key], key, currentId)) {
       actions.append(button('绑定', () => {
         const conversationId = currentConversation();
         return conversationId ? setPrefs({ target, sessionId, pairCurrent: true, conversationId }) : addDraftPair(key);
@@ -1032,7 +1080,7 @@
         if (pref?.hidden) continue;
         if (row.state === 'waiting_approval') approval = true;
         if (row.state === 'waiting_approval' || (row.state === 'active'
-            && (filtering || !pref?.pairedConversationId || pref.pairedConversationId === currentId))) count++;
+            && (dashboardMode() || filtering || !pref?.pairedConversationId || pref.pairedConversationId === currentId))) count++;
       }
       const status = approval ? ' attention' : count ? '' : !info.reachable && info.sampledAt ? ' offline' : null;
       return { target, status, count, reachable: info.reachable };
@@ -1134,9 +1182,12 @@
     const root = byId('targets');
     root.replaceChildren();
     const currentId = currentConversation();
-    const { pairedVisibleCount, outsideApprovalCount, otherPairedApprovalCount, effectiveOnlyCurrent } =
-      conversationScope(state, currentId, scopeOverrides);
+    const { pairedVisibleCount, outsideApprovalCount, otherPairedApprovalCount, effectiveOnlyCurrent } = dashboardMode()
+      ? { pairedVisibleCount: 0, outsideApprovalCount: 0, otherPairedApprovalCount: 0, effectiveOnlyCurrent: false }
+      : conversationScope(state, currentId, scopeOverrides);
     const scopeButton = byId('current-only');
+    scopeButton.hidden = dashboardMode();
+    if (!creating) byId('create-submit').textContent = dashboardMode() ? '创建会话' : '创建并绑定';
     scopeButton.textContent = effectiveOnlyCurrent ? '仅当前 (' + pairedVisibleCount + ')' : '仅看当前对话';
     scopeButton.setAttribute('aria-pressed', String(effectiveOnlyCurrent));
     const reminder = byId('outside-approvals');
@@ -1151,8 +1202,11 @@
     const groups = configured.flatMap(target => {
       if (shownTarget !== 'all' && shownTarget !== target) return [];
       const info = state.targets[target];
-      const pref = row => prefs.sessions[target + ':' + row.sessionId] || {};
-      const grouped = groupSessions(info, pref, searchQuery, currentId, effectiveOnlyCurrent);
+      const pref = row => {
+        const preference = prefs.sessions[target + ':' + row.sessionId] || {};
+        return dashboardMode() ? { ...preference, pairedConversationId: null } : preference;
+      };
+      const grouped = groupSessions(info, pref, searchQuery, currentId, effectiveOnlyCurrent, dashboardMode() ? new Set() : draftPairs);
       if (effectiveOnlyCurrent && !grouped.total) return [];
       const current = grouped.visible.some(row => isCurrentSession(pref(row), target + ':' + row.sessionId, currentId));
       return [{ target, info, grouped, current }];
@@ -1164,7 +1218,7 @@
       root.append(empty);
       return;
     }
-    if (!narrowed && pairedVisibleCount === 0 && groups.every(({ grouped }) => !grouped.visible.length)) {
+    if (!dashboardMode() && !narrowed && pairedVisibleCount === 0 && groups.every(({ grouped }) => !grouped.visible.length)) {
       root.append(el('p', 'scope-hint muted', !currentId
         ? '新对话未绑定会话 · 可先点下方「绑定」聚焦，发首条消息后自动生效'
         : '当前对话未绑定会话 · 可从下方快速绑定或右键复制引用'));
@@ -1197,7 +1251,7 @@
     const unfocused = background && typeof document.hasFocus === 'function' && !document.hasFocus();
     const headers = unfocused ? { 'X-Agy-Background-Poll': '1' } : undefined;
     try { update(await request('/api/state', undefined, headers)); }
-    catch { if (!state) feedback('等待插件侧栏服务连接'); }
+    catch { if (!state) feedback(dashboardMode() ? '等待 Agent指挥中心连接' : '等待插件侧栏服务连接'); }
   }
 
   const createPanel = byId('create-panel');
@@ -1333,7 +1387,7 @@
       const created = next.created;
       const key = (created.target ?? target) + ':' + created.sessionId;
       const bound = created.bound || next.state.prefs.sessions[key]?.pairedConversationId;
-      if (!conversationId && created.target && created.sessionId && !bound) {
+      if (!dashboardMode() && !conversationId && created.target && created.sessionId && !bound) {
         addDraftPair(key);
         feedback('已创建并预绑定，发送首条消息后自动生效');
       } else feedback(bound ? '已创建并绑定会话' : '已创建会话');
@@ -1342,7 +1396,7 @@
     } finally {
       inputs.forEach((input, index) => { input.disabled = disabled[index]; });
       creating = false;
-      createSubmit.textContent = '创建并绑定';
+      createSubmit.textContent = dashboardMode() ? '创建会话' : '创建并绑定';
     }
   };
 

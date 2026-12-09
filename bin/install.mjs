@@ -12,7 +12,8 @@ const legacyName = 'agy-native-bridge';
 const displayName = 'Agent指挥中心';
 const source = fileURLToPath(new URL('../', import.meta.url));
 const files = ['plugin.json', 'README.md', 'package.json', 'package-lock.json', 'logo.svg', 'mcp_config.json', 'hooks.json',
-  'scripts/doctor.ps1', 'scripts/install-codex-hook.ps1', 'scripts/101-turn-watcher.mjs', 'scripts/101-local-relay.mjs', 'bin/install.mjs'];
+  'scripts/doctor.ps1', 'scripts/install-codex-hook.ps1', 'scripts/101-turn-watcher.mjs', 'scripts/101-local-relay.mjs',
+  'scripts/start-dashboard.ps1', 'bin/install.mjs', 'bin/dashboard.mjs'];
 const trees = ['src', 'skills', 'sidecars', 'configs', 'docs'];
 const installArgs = ['install', '--ignore-scripts', '--omit=dev', '--omit=optional', '--no-audit', '--no-fund', '--update-notifier=false'];
 const usage = '用法: agent-native-bridge [--dir <path>] [--dry-run] [--skip-npm] [--uninstall] [--help|-h]';

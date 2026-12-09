@@ -225,4 +225,21 @@ test('本地 nudge 只读取运行时端口并访问 127.0.0.1，失败返回 fa
   }), true);
   assert.equal(await postSidecar('/api/nudge', {}, { read, fetch: async () => { throw new Error('offline'); } }), false);
   assert.equal(await postSidecar('/api/nudge', {}, { read: async () => null, fetch: () => assert.fail('missing runtime') }), false);
+  const tracking = { action: 'send', trackingOnly: true };
+  for (const mode of [undefined, 'antigravity', 'standalone']) {
+    const reached = await postSidecar('/api/nudge', tracking, {
+      read: async () => ({ port: 40960, nudgeToken: token, mode }),
+      fetch: async (url, options) => {
+        assert.equal(mode, 'standalone');
+        assert.equal(url, 'http://127.0.0.1:40960/api/nudge');
+        assert.deepEqual(JSON.parse(options.body), tracking);
+        return { ok: true };
+      }
+    });
+    assert.equal(reached, mode === 'standalone');
+  }
+  assert.equal(await postSidecar('/api/nudge', tracking, {
+    read: async () => ({ port: 40960, nudgeToken: token, mode: 'antigravity', trackingOnlyNudge: true }),
+    fetch: async () => ({ ok: true })
+  }), true);
 });

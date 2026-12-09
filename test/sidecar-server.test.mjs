@@ -41,7 +41,7 @@ function endpointRequest(app, method, route, value, headers = {}) {
 
 async function fixture(t, saved = {}, configuredDsh, {
   env = {}, sendMessage, readPage, sidecar, lookupTitle, lookupConversation, lookupRunning,
-  readDshUsage = async () => null, adapterMethods = {}
+  readDshUsage = async () => null, adapterMethods = {}, mode
 } = {}) {
   const initialAt = 1_761_000_000_000;
   let now = initialAt;
@@ -70,7 +70,7 @@ async function fixture(t, saved = {}, configuredDsh, {
     };
   };
   const app = await startSidecar({
-    port: process.platform === 'win32' ? 41112 : 0, uiToken, clock: () => now, env,
+    port: process.platform === 'win32' ? 41112 : 0, dashboardPort: null, uiToken, clock: () => now, env, mode,
     config: { workspaces: { [target]: { fixed: '/fixture' } }, sidecar },
     lookupTitle, lookupConversation, lookupRunning, readDshUsage,
     async sendMessage(...args) { wakes.push(args); await sendMessage?.(...args); },
@@ -94,19 +94,24 @@ async function fixture(t, saved = {}, configuredDsh, {
       : server.listen({ host: '127.0.0.1', port: 0 })
   });
   t.after(() => app.close());
+  const token = mode === 'standalone'
+    ? (await endpointRequest(app, 'GET', '/')).body.match(/const dashboardToken = "([a-f0-9]{64})"/)?.[1]
+    : uiToken;
+  assert.ok(token);
   return {
     app, probes, notices, reads, wakes, files, tasks, offline, extraSessions,
     tick: delta => { now += delta; },
     observe(value, turnId, status = 'inProgress') { state = value; latest = { id: turnId, status }; },
     conclude: () => { state = 'idle'; latest = { id: lastTurn, status: 'completed' }; },
-    request: (...args) => endpointRequest(app, ...args)
+    request: (method, route, value, headers) => endpointRequest(app, method, route, value,
+      { 'X-Sidecar-Token': token, ...headers })
   };
 }
 
 test('生产默认绑定 127.0.0.1 的系统分配端口，关闭后清理运行时记录', { timeout: 10_000 }, async t => {
   const files = new Map();
   const app = await startSidecar({
-    config: {}, adapters: {}, env: {},
+    config: {}, adapters: {}, env: {}, dashboardPort: null,
     read: async key => key === 'prefs.json' ? { paused: true } : files.get(key),
     write: async (file, data) => { files.set(path.basename(file), data); },
     remove: async file => { files.delete(path.basename(file)); }
@@ -1050,8 +1055,8 @@ function cardFixture() {
   });
   let current = 'chat_a';
   const { card, groupSessions } = new Function('el', 'currentConversation', 'button', 'autoReadControls', 'summaries',
-    'drawers', 'draftPairs', labelsCode + code + '\nreturn { card, groupSessions };')(
-    el, () => current, () => el('button'), () => el('span'), new Map(), new Set(), new Map()
+    'drawers', 'draftPairs', 'dashboardMode', labelsCode + code + '\nreturn { card, groupSessions };')(
+    el, () => current, () => el('button'), () => el('span'), new Map(), new Set(), new Map(), () => false
   );
   return { html, card, groupSessions, current: () => current, switchConversation: id => { current = id; } };
 }
@@ -1122,7 +1127,8 @@ function testNode(tag) {
 }
 
 async function panelFixture(snapshot, conversationId, { systemDark = false, cachedTheme, saveTheme = async () => true,
-  summary, clipboard, focused = true, now = Date.now, createRoute, prefsRoute, savedDrafts, locationSearch = '', projectId } = {}) {
+  summary, clipboard, focused = true, now = Date.now, createRoute, prefsRoute, savedDrafts, locationSearch = '',
+  projectId, dashboardToken = '' } = {}) {
   const html = readFileSync(new URL('../src/sidecar/ui.html', import.meta.url), 'utf8');
   const ids = ['sync-status', 'synced', 'usage', 'refresh', 'pause', 'notifications', 'theme-toggle', 'current-only',
     'target-tabs', 'outside-approvals', 'feedback', 'targets', 'search', 'clear-search', 'new-session', 'create-panel',
@@ -1170,7 +1176,8 @@ async function panelFixture(snapshot, conversationId, { systemDark = false, cach
   const startup = html.match(/<script id="theme-startup">([\s\S]*?)<\/script>/)[1];
   new Function('window', 'document', startup)(window, document);
   const startupTheme = document.documentElement.dataset.theme;
-  const script = html.split('<script>')[1].split('</script>')[0];
+  const script = html.split('<script>')[1].split('</script>')[0]
+    .replace("const dashboardToken = '';", 'const dashboardToken = ' + JSON.stringify(dashboardToken) + ';');
   class FixtureDate extends Date { static now() { return now(); } }
   const intervals = new Map();
   const setInterval = (poll, delay) => { intervals.set(delay, { poll, delay }); return delay; };
@@ -1197,6 +1204,34 @@ const panelRow = (target, sessionId, state = 'idle') => ({
   target, sessionId, state, title: sessionId, workspacePath: '/mock/workspace'
 });
 const panelTarget = (sessions, catalog = []) => ({ reachable: true, sessions, catalog: { sessions: catalog } });
+
+test('独立浏览器可选择或取消回推，Cage 卡片不提供自环选项', async () => {
+  const source = panelRow('101-codex', 'source', 'waiting_approval');
+  const destination = { ...cageRecipient, state: 'waiting_approval' };
+  const snapshot = { mode: 'standalone', maxAutoReads: 5, prefs: { sessions: {} }, cageDestinations: [destination],
+    targets: { '101-codex': panelTarget([source]), 'cage-claude': panelTarget([destination]) } };
+  const edits = [];
+  const f = await panelFixture(snapshot, 'ignored_host_chat', { dashboardToken: 'fixture_token', prefsRoute(body) {
+    edits.push(body);
+    return Response.json({ ...snapshot, prefs: { sessions: { '101-codex:source': body } } });
+  } });
+  const flatten = node => [node, ...node.children.flatMap(flatten)];
+  const choices = () => flatten(f.get('targets')).filter(node => node.attributes['aria-label'] === '回推目标');
+  const allTab = flatten(f.get('target-tabs')).find(node => node.tag === 'button' && node.textContent.includes('全部'));
+  assert.ok(allTab);
+  await allTab.events.click();
+  assert.equal(f.get('current-only').hidden, true);
+  assert.equal(choices().length, 1);
+  assert.deepEqual(choices()[0].children.map(node => node.value), ['', destination.sessionId]);
+  choices()[0].value = destination.sessionId;
+  await choices()[0].events.change();
+  assert.deepEqual(edits[0], { target: '101-codex', sessionId: 'source', ...toCage });
+  assert.equal(choices()[0].value, destination.sessionId);
+  choices()[0].value = '';
+  await choices()[0].events.change();
+  assert.deepEqual(edits[1], { target: '101-codex', sessionId: 'source', autoRead: false });
+  assert.equal(f.requests.some(([, options]) => options.headers['X-Agy-Conversation-Id']), false);
+});
 
 test('空白对话能预绑定和取消，聚焦本地草稿，正式 ID 出现后保存并迁移视图选择', async () => {
   const target = 'win-codex';
@@ -2141,6 +2176,120 @@ test('等待审批每轮只提醒一次，既不读正文也不计数，中断�
   assert.equal(f.wakes.length, 2);
   assert.match(f.wakes[1][1], /已中断 · 第 1\/5 轮/);
   assert.equal(f.files.get('state.json').targets[target].sessions[0].unread, null);
+});
+
+const cageRecipient = { target: 'cage-claude', sessionId: 'cage-discussion',
+  title: '克小姐调度会话', workspacePath: '/cage/myWork', state: 'idle' };
+const toCage = { autoRead: true, autoReadTarget: 'cage-claude', autoReadSessionId: cageRecipient.sessionId,
+  autoReadWorkspacePath: cageRecipient.workspacePath };
+
+test('独立看板只向显式绑定的 Cage 托管会话回推，通知审批并熔断，不唤醒 Antigravity', async t => {
+  const sends = [];
+  const f = await fixture(t, {}, 'cage-claude', {
+    mode: 'standalone', env: { ANTIGRAVITY_CONVERSATION_ID: 'legacy_chat' },
+    lookupRunning: () => assert.fail('Standalone must not look up Antigravity chats'),
+    adapterMethods: { 'cage-claude': { send: async args => { sends.push(args); return { result: 'accepted' }; } } }
+  });
+  f.extraSessions.push(cageRecipient);
+  await probe(f);
+  const wrongSource = await f.request('POST', '/api/prefs', { ...toCage, ...cageRecipient });
+  assert.equal(wrongSource.body.error, 'invalid_auto_read_source');
+  const wrongDestination = await autoReadSetting(f, { ...toCage, autoReadWorkspacePath: '/other' });
+  assert.equal(wrongDestination.body.error, 'invalid_auto_read_destination');
+  assert.equal((await autoReadSetting(f, { ...toCage, autoReadLimit: 1 })).status, 200);
+  const tracking = await f.request('POST', '/api/nudge', { target, sessionId: id, workspacePath: '/mock',
+    action: 'send', turnId: lastTurn, trackingOnly: true, autoReadOnFinish: true, conversationId: 'wrong_chat' },
+    { 'X-Bridge-Token': f.files.get(runtimeName).nudgeToken });
+  assert.equal(tracking.status, 202);
+  assert.equal(f.files.get('state.json').targets[target].sessions[0].tracking.turnId, lastTurn);
+  assert.equal(autoReadPref(f).pairedConversationId, undefined);
+  f.observe('waiting_approval', lastTurn);
+  await probe(f);
+  assert.equal(sends.length, 1);
+  assert.match(sends[0].prompt, /等待审批.*到原窗口确认/s);
+  assert.equal(f.reads.length, 0);
+  assert.equal(autoReadPref(f).autoReadCount, 0);
+  f.observe('idle', lastTurn, 'interrupted');
+  await probe(f);
+  assert.equal(sends.length, 1);
+  f.tick(30_000);
+  const cooldown = [...f.tasks].find(([, job]) => job.delay === 30_000);
+  assert.ok(cooldown);
+  f.tasks.delete(cooldown[0]);
+  cooldown[1].fn();
+  await flush();
+  assert.equal(sends.length, 2);
+  assert.equal(sends[1].sessionId, cageRecipient.sessionId);
+  assert.equal(sends[1].expectedWorkspace, cageRecipient.workspacePath);
+  assert.equal(sends[1].mode, 'queue');
+  assert.notEqual(sends[0].operationId, sends[1].operationId);
+  assert.match(sends[1].prompt, /已中断.*native-bridge.*safe answer/s);
+  assert.doesNotMatch(sends[1].prompt, /Antigravity/);
+  assert.equal(autoReadPref(f).autoReadCount, 1);
+  assert.equal(autoReadPref(f).autoRead, false);
+  assert.equal(autoReadPref(f).autoReadLimitReached, true);
+  assert.deepEqual(f.wakes, []);
+});
+
+test('目标 Cage 忙碌或未就绪时保留轮次，冷却后复用同一请求编号且只计成功一次', async t => {
+  const sends = [];
+  const results = ['queue_waiting_for_idle', 'bridge_not_ready', null];
+  const f = await fixture(t, {}, 'cage-claude', { mode: 'standalone',
+    adapterMethods: { 'cage-claude': { send: async args => {
+      sends.push(args);
+      const reason = results.shift();
+      return reason ? { result: 'not_sent', reason } : { result: 'accepted' };
+    } } } });
+  f.extraSessions.push(cageRecipient);
+  await probe(f);
+  await autoReadSetting(f, toCage);
+  f.conclude();
+  await probe(f);
+  for (const expected of [/正在处理/, /尚未就绪/]) {
+    assert.equal(autoReadPref(f).autoReadCount, 0);
+    assert.match(autoReadPref(f).autoReadError, expected);
+    assert.equal(f.files.get('state.json').targets[target].sessions[0].unread.turnId, lastTurn);
+    f.tick(30_000);
+    const retry = [...f.tasks].find(([, job]) => job.delay === 30_000);
+    assert.ok(retry);
+    f.tasks.delete(retry[0]);
+    retry[1].fn();
+    await flush();
+  }
+  assert.equal(sends.length, 3);
+  assert.equal(new Set(sends.map(args => args.operationId)).size, 1);
+  assert.equal(autoReadPref(f).autoReadCount, 1);
+  assert.equal(autoReadPref(f).autoReadError, null);
+  assert.equal(f.files.get('state.json').targets[target].sessions[0].unread, null);
+});
+
+test('Cage 回推保留限频、停用开关与未知回执，不计数或自动重发', async t => {
+  for (const [result, message] of [
+    [{ result: 'not_sent', reason: 'cage_rate_limit_exceeded' }, /5 小时/],
+    [new BridgeError('CAGE_KILL_SWITCH_ACTIVE', 'paused'), /停用开关/],
+    [{ result: 'unknown' }, /autoread:101-codex:.*停止重试/]
+  ]) {
+    let attempts = 0;
+    const f = await fixture(t, {}, 'cage-claude', { mode: 'standalone',
+      adapterMethods: { 'cage-claude': { send: async () => {
+        attempts++;
+        if (result instanceof Error) throw result;
+        return result;
+      } } } });
+    f.extraSessions.push(cageRecipient);
+    await probe(f);
+    await autoReadSetting(f, toCage);
+    f.conclude();
+    await probe(f);
+    assert.equal(autoReadPref(f).autoReadCount, 0);
+    assert.match(autoReadPref(f).autoReadError, message);
+    f.tick(30_000);
+    for (const job of [...f.tasks.values()]) job.fn();
+    await flush();
+    assert.equal(attempts, 1);
+    assert.equal(f.files.get('state.json').targets[target].sessions[0].unread.turnId, lastTurn);
+    await f.app.close();
+  }
 });
 
 test('旧轮次自动转发返回后保留更新轮次的未读回复', async t => {

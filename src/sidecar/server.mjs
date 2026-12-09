@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { readFile, unlink } from 'node:fs/promises';
 import http from 'node:http';
@@ -15,13 +15,15 @@ import { errorDetails } from '../shared/errors.mjs';
 import { workspaceKey } from '../shared/state.mjs';
 import { cageTargets, dshTargets, optionalTargets } from '../shared/targets.mjs';
 import { cleanPairText, pairConversation, validHostId } from '../shared/pairing.mjs';
-import { createAutoRead, enableAutoRead, findBinding, missingBinding, sendHostMessage } from './auto-read.mjs';
+import { cageAutoReadSources, createAutoRead, enableAutoRead, findBinding, missingBinding, sendHostMessage } from './auto-read.mjs';
 import { listRunningConversations, readConversationInfo } from './conversation-title.mjs';
 import { createHeartbeat } from './heartbeat.mjs';
+import { startHostProxy } from './host-proxy.mjs';
+import { bodyJson, isLoopbackHost, isLoopbackOrigin, listenLoopback, sendJson, tokenMatches } from './http.mjs';
+import { dashboardUrlFor, defaultDashboardPort, runtimeName, runtimeUrl, startOwnedSidecar, validPort } from './runtime.mjs';
 import { applySamples, initialSnapshot, latestQuota, recordDispatch, watchIds } from './snapshot.mjs';
 
 const uiPath = new URL('./ui.html', import.meta.url);
-const runtimeName = 'sidecar-runtime.json';
 const activeConversationMs = 10 * 60_000;
 const draftBatchMs = 60_000;
 const themeModes = new Set(['auto', 'dark', 'light']);
@@ -35,20 +37,6 @@ const isSession = value => typeof value === 'string' && value.trim() && value.le
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
 const invalidHostIds = body => ['conversationId', 'projectId'].some(key =>
   body[key] !== undefined && body[key] !== '' && !validHostId(body[key]));
-const isLoopbackHostname = name => name === '127.0.0.1' || name === 'localhost' || name === '[::1]' || name.endsWith('.localhost');
-function isLoopbackHost(host) {
-  if (typeof host !== 'string' || !host || /[\s/@\\?#]/.test(host)) return false;
-  try { return isLoopbackHostname(new URL('http://' + host).hostname); } catch { return false; }
-}
-function isLoopbackOrigin(origin) {
-  if (typeof origin !== 'string' || !origin) return false;
-  try {
-    const parsed = new URL(origin);
-    return ['http:', 'https:'].includes(parsed.protocol) && isLoopbackHostname(parsed.hostname);
-  } catch { return false; }
-}
-const tokenMatches = (given, expected) => typeof given === 'string' && given.length === expected.length
-  && Buffer.byteLength(given) === Buffer.byteLength(expected) && timingSafeEqual(Buffer.from(given), Buffer.from(expected));
 
 function notifyWindows(events) {
   if (process.platform !== 'win32') return;
@@ -76,23 +64,6 @@ function notifyWindows(events) {
   child.unref();
 }
 
-function sendJson(response, status, value) {
-  response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-  response.end(JSON.stringify(value));
-}
-
-async function bodyJson(request) {
-  if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] ?? '')) return null;
-  let size = 0;
-  const chunks = [];
-  for await (const chunk of request) {
-    size += chunk.length;
-    if (size > 256 * 1024) return null;
-    chunks.push(chunk);
-  }
-  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { return null; }
-}
-
 function asPrefs(value, now) {
   const migrated = [];
   const sessions = Object.fromEntries(Object.entries(object(value?.sessions) ? value.sessions : {}).map(([key, pref]) => {
@@ -118,7 +89,8 @@ function sessionPreference(body) {
 }
 
 export async function startSidecar({
-  config, adapters, directory = stateDirectory(), port = 0, uiToken = '', clock = Date.now,
+  config, adapters, directory = stateDirectory(), port = 0, uiToken = '', mode = 'antigravity', clock = Date.now,
+  dashboardPort = defaultDashboardPort, primary, warn = message => process.stderr.write(message + '\n'),
   timers = globalThis, notify = notifyWindows, read = readLocalJson, write = writeJsonAtomic,
   env = process.env, sendMessage = (id, message, options) => sendHostMessage(id, message, { ...options, env }),
   lookupTitle,
@@ -144,11 +116,37 @@ export async function startSidecar({
   const titleLookups = new Map();
   const draftBatches = new Map();
   const nudgeToken = randomBytes(32).toString('hex');
+  const dashboardToken = randomBytes(32).toString('hex');
+  const independent = mode === 'standalone';
+  let companion;
+  const hasHost = () => !independent || (companion?.expiresAt ?? 0) > clock();
   const maxAutoReads = config.sidecar?.maxAutoReads ?? defaultMaxAutoReads;
   let usageInFlight;
   let usageCheckedAt = -Infinity;
   let dshUsage = { balance: null, todayUsage: null, todayCalls: null, currency: 'CNY', source: 'local' };
 
+  async function callHost(action, local, args, required = false) {
+    if (!independent) return local(...args);
+    const current = companion;
+    if (!hasHost()) {
+      if (required) throw new Error('Antigravity relay is unavailable');
+      return null;
+    }
+    try {
+      const result = await fetch(runtimeUrl(current.port) + '/api/host-callback', {
+        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(required ? 32_000 : 4000),
+        headers: { 'Content-Type': 'application/json', 'X-Bridge-Callback-Token': current.token },
+        body: JSON.stringify({ action, args })
+      });
+      if (!result.ok) throw new Error('Antigravity callback failed');
+      return (await result.json()).value;
+    } catch (error) {
+      if (required) throw error;
+      return null;
+    }
+  }
+
+  const hostConversation = id => callHost('conversation', lookupConversation, [id]);
   function refreshDshUsage(force = false) {
     const nowMs = clock();
     if (!hasDsh || closing || usageInFlight || (!force && nowMs - usageCheckedAt < quotaPeriodMs)) return;
@@ -213,7 +211,7 @@ export async function startSidecar({
 
   async function resolveNudgeConversation(body) {
     if (validHostId(body.conversationId) || !['create', 'send'].includes(body.action)) return nudgeConversation(body);
-    const running = await Promise.resolve().then(() => lookupRunning()).catch(() => null);
+    const running = await Promise.resolve().then(() => callHost('running', lookupRunning, [])).catch(() => null);
     const active = recentActiveConversation();
     const selected = Array.isArray(running) && (running.length === 1 ? running[0]
       : running.find(row => row?.conversationId === active?.id));
@@ -228,8 +226,9 @@ export async function startSidecar({
     if (!conversationId || closing) return;
     let lookup = titleLookups.get(conversationId);
     if (!lookup) {
-      lookup = Promise.resolve().then(async () => lookupTitle ? lookupTitle(conversationId)
-        : (await lookupConversation(conversationId))?.title).finally(() => titleLookups.delete(conversationId));
+      lookup = Promise.resolve().then(async () => !independent && lookupTitle ? lookupTitle(conversationId)
+        : (await hostConversation(conversationId))?.title)
+        .finally(() => titleLookups.delete(conversationId));
       titleLookups.set(conversationId, lookup);
     }
     void lookup.then(title => {
@@ -271,7 +270,12 @@ export async function startSidecar({
   }
   const autoRead = createAutoRead({
     getPreference: preference, updatePreference,
-    read: (target, id, options) => adapters[target].read(id, options), sendMessage, markRead,
+    read: (target, id, options) => adapters[target].read(id, options), markRead,
+    sendMessage: (id, message, options) => callHost('send', sendMessage, [id, message, options], true),
+    sendCage: adapters['cage-claude'] && (args => adapters['cage-claude'].send(args)),
+    approvalPending: event => state.targets[event.target]?.sessions.some(row => row.sessionId === event.sessionId
+      && row.state === 'waiting_approval' && (row.activeTurnId ?? row.latestTurn?.id) === event.turnId),
+    allowHost: hasHost,
     max: maxAutoReads, clock, timers, paused: () => prefs.paused
   });
 
@@ -304,11 +308,20 @@ export async function startSidecar({
     }
   });
 
-  const view = () => {
+  function cageDestinations() {
+    const row = state.targets['cage-claude'];
+    if (!row?.reachable) return [];
+    return [...new Map([...row.catalog?.sessions ?? [], ...row.sessions].map(session => [session.sessionId, session])).values()]
+      .filter(session => isSession(session.sessionId) && typeof session.workspacePath === 'string'
+        && path.posix.isAbsolute(session.workspacePath) && !['offline', 'locked', 'unknown'].includes(session.state))
+      .map(({ sessionId, title, workspacePath }) => ({ sessionId, title, workspacePath }));
+  }
+
+  const view = (hostView = false) => {
     refreshDshUsage();
     const now = clock();
     return {
-      ...state, prefs, maxAutoReads,
+      ...state, prefs, maxAutoReads, mode: hostView ? 'antigravity' : mode, cageDestinations: cageDestinations(),
       ...(hasDsh && { dshUsage: { ...dshUsage, pricingTier: getDeepSeekPricingTier(now) } }),
       targets: Object.fromEntries(targets.map(target => [
         target, { ...state.targets[target], rateLimits: latestQuota(state, target, now) }
@@ -334,7 +347,7 @@ export async function startSidecar({
     return combineCodexCatalog(catalog, catalog?.models);
   }
 
-  async function createSession(body, uiConversationId, answer) {
+  async function createSession(body, uiConversationId, answer, hostView) {
     const { target, workspacePath, thinking } = body;
     if (!isTarget(target) || !adapters[target]?.create) return answer(400, { error: 'invalid_target', message: '请选择已配置的目标端' });
     if (typeof workspacePath !== 'string' || workspacePath.length > 4096 || !workspaceKey(target, workspacePath)) {
@@ -380,7 +393,7 @@ export async function startSidecar({
       }, clock()));
     }
     heartbeat.nudge(target);
-    return answer(200, { created: result, state: view() });
+    return answer(200, { created: result, state: view(hostView) });
   }
 
   function mergeCatalog(body) {
@@ -400,36 +413,69 @@ export async function startSidecar({
   }
 
   let selectedPort;
-  const server = http.createServer(async (request, response) => {
+  let fixedPort = null;
+  let dashboardUrl;
+  let closePromise;
+  async function handle(request, response, dashboardListener = false) {
     const answer = (status, data) => sendJson(response, status, data);
     try {
       const host = request.headers.host;
       if (!isLoopbackHost(host)) return answer(403, { error: 'invalid_host' });
       const url = new URL(request.url, 'http://127.0.0.1');
+      const relayed = !dashboardListener && tokenMatches(request.headers['x-bridge-relay-token'], nudgeToken);
+      const fromDashboard = tokenMatches(request.headers['x-sidecar-token'], dashboardToken);
+      const dashboard = dashboardListener || fromDashboard || (independent && !relayed);
+      const dashboardPage = dashboard || url.searchParams.get('dashboard') === '1';
+      if (request.headers.origin && (dashboardPage || (!uiToken && !relayed)) && !isLoopbackOrigin(request.headers.origin)) {
+        return answer(403, { error: 'invalid_origin' });
+      }
       if (request.method === 'GET' && ['/', '/ui.html'].includes(url.pathname)) {
         response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
-          'X-Content-Type-Options': 'nosniff' });
-        return response.end(ui);
+          'X-Content-Type-Options': 'nosniff', ...(dashboardPage && { 'X-Frame-Options': 'DENY' }) });
+        return response.end(dashboardPage ? ui.replace("const dashboardToken = '';", 'const dashboardToken = ' + JSON.stringify(dashboardToken) + ';') : ui);
       }
       if (!url.pathname.startsWith('/api/')) return answer(404, { error: 'not_found' });
+      if (request.method === 'GET' && url.pathname === '/api/health') {
+        if (request.headers['x-bridge-token'] !== undefined
+            && !tokenMatches(request.headers['x-bridge-token'], nudgeToken)) return answer(401, { error: 'invalid_token' });
+        return answer(closing ? 503 : 200, { ok: !closing, mode, port: selectedPort, pid: process.pid,
+          dashboardPort: fixedPort, dashboardUrl });
+      }
+      if (request.method === 'POST' && url.pathname === '/api/shutdown') {
+        if (!independent) return answer(404, { error: 'not_found' });
+        if (!tokenMatches(request.headers['x-bridge-token'], nudgeToken)) return answer(401, { error: 'invalid_token' });
+        response.once('finish', () => { void close(); });
+        return answer(202, { ok: true });
+      }
+      if (request.method === 'POST' && url.pathname === '/api/host-attach') {
+        if (!independent || !relayed) return answer(404, { error: 'not_found' });
+        const peer = await bodyJson(request);
+        if (!validPort(peer?.port) || peer.port === selectedPort || !/^[a-f0-9]{64}$/.test(peer?.token ?? '')) {
+          return answer(400, { error: 'invalid_host_relay' });
+        }
+        if (peer.detach === true) {
+          if (peer.port === companion?.port && tokenMatches(peer.token, companion.token)) companion = undefined;
+        } else companion = { port: peer.port, token: peer.token, expiresAt: clock() + 15_000 };
+        return answer(200, { ok: true });
+      }
       const internal = ['/api/nudge', '/api/catalog'].includes(url.pathname);
       if (internal && !tokenMatches(request.headers['x-bridge-token'], nudgeToken)) return answer(401, { error: 'invalid_token' });
-      if (!internal && uiToken && !tokenMatches(request.headers['x-sidecar-token'], uiToken)) return answer(401, { error: 'invalid_token' });
-      if (!internal && !uiToken && request.headers.origin && !isLoopbackOrigin(request.headers.origin)) {
-        return answer(403, { error: 'invalid_origin' });
+      if (!internal && !fromDashboard && !relayed && (dashboardListener || independent
+          || (uiToken && !tokenMatches(request.headers['x-sidecar-token'], uiToken)))) {
+        return answer(401, { error: 'invalid_token' });
       }
       const fromUi = (request.method === 'GET' && ['/api/state', '/api/summary', '/api/projects'].includes(url.pathname))
         || (request.method === 'POST' && ['/api/refresh', '/api/prefs', '/api/create'].includes(url.pathname));
       const backgroundPoll = request.method === 'GET' && url.pathname === '/api/state'
         && request.headers['x-agy-background-poll'] === '1';
-      const uiConversationId = request.headers['x-agy-conversation-id'];
-      const uiProjectId = request.headers['x-agy-project-id'];
+      const uiConversationId = dashboard ? undefined : request.headers['x-agy-conversation-id'];
+      const uiProjectId = dashboard ? undefined : request.headers['x-agy-project-id'];
       const sameConversation = activeConversation?.id === uiConversationId;
       if (fromUi && validHostId(uiConversationId) && (!backgroundPoll || sameConversation)) {
         const projectId = validHostId(uiProjectId) ? uiProjectId : sameConversation ? activeConversation.projectId : undefined;
         activeConversation = { id: uiConversationId, projectId, at: clock() };
       }
-      if (request.method === 'GET' && url.pathname === '/api/state') return answer(200, view());
+      if (request.method === 'GET' && url.pathname === '/api/state') return answer(200, view(relayed));
       if (request.method === 'GET' && url.pathname === '/api/projects') {
         const target = url.searchParams.get('target');
         if (!isTarget(target) || !adapters[target]) return answer(400, { error: 'invalid_target', message: '请选择已配置的目标端' });
@@ -457,12 +503,15 @@ export async function startSidecar({
       if (request.method !== 'POST') return answer(404, { error: 'not_found' });
       const body = await bodyJson(request);
       if (!object(body)) return answer(400, { error: 'invalid_json' });
-      if (url.pathname === '/api/create') return await createSession(body, uiConversationId, answer);
+      if (url.pathname === '/api/create') {
+        return await createSession(dashboard ? { ...body, conversationId: undefined, projectId: undefined } : body,
+          uiConversationId, answer, relayed);
+      }
       if (url.pathname === '/api/refresh') {
         const reason = url.searchParams.get('reason') === 'focus' ? 'focus' : 'manual';
         refreshDshUsage(reason === 'manual');
         const result = await heartbeat.refresh(reason);
-        return answer(200, { ...view(), ...result });
+        return answer(200, { ...view(relayed), ...result });
       }
       if (url.pathname === '/api/prefs') {
         const hasTheme = Object.hasOwn(body, 'theme');
@@ -484,7 +533,8 @@ export async function startSidecar({
             return answer(400, { error: 'invalid_auto_read_limit', message: '跟进轮数上限必须是 1 到 20 的整数' });
           }
           const uiBinding = validHostId(body.conversationId) ? body
-            : { conversationId: validHostId(uiConversationId) ? uiConversationId : undefined };
+            : { conversationId: validHostId(uiConversationId) ? uiConversationId : undefined,
+              projectId: validHostId(uiProjectId) ? uiProjectId : undefined };
           let pairId = body.pairedConversationId;
           if (body.pairCurrent === true) {
             if (!uiBinding.conversationId) {
@@ -498,7 +548,7 @@ export async function startSidecar({
           if (isDraft) {
             const conflict = draftConflict(pairId, key, batchId);
             if (conflict) return answer(409, conflict);
-            const info = await Promise.resolve().then(() => lookupConversation(pairId)).catch(() => null);
+            const info = await Promise.resolve().then(() => hostConversation(pairId)).catch(() => null);
             const latestConflict = draftConflict(pairId, key, batchId);
             if (latestConflict) return answer(409, latestConflict);
             if (Number.isFinite(info?.createTime) && info.createTime < body.draftAt - 2000) {
@@ -509,10 +559,31 @@ export async function startSidecar({
           const current = preference(key);
           let automatic = {};
           if (body.autoRead === true) {
-            const destination = findBinding(uiBinding, current, env);
-            if (!destination && current.autoRead !== true) return answer(400, { error: 'missing_conversation_id', message: missingBinding });
-            if (current.autoRead !== true) automatic = enableAutoRead(current, destination);
-            if (pairId === undefined) pairId = destination?.conversationId;
+            if (body.autoReadTarget === 'cage-claude') {
+              if (!cageAutoReadSources.includes(body.target)) {
+                return answer(400, { error: 'invalid_auto_read_source', message: 'Cage 会话不能自动回推给 Cage。' });
+              }
+              const destination = cageDestinations().find(row => row.sessionId === body.autoReadSessionId);
+              if (!destination || (body.autoReadWorkspacePath !== undefined && body.autoReadWorkspacePath !== destination.workspacePath)) {
+                return answer(400, { error: 'invalid_auto_read_destination', message: '请选择可访问的 Cage 桥接会话。' });
+              }
+              if (!current.autoRead || current.autoReadTarget !== 'cage-claude'
+                  || current.autoReadSessionId !== destination.sessionId || current.autoReadWorkspacePath !== destination.workspacePath) {
+                automatic = enableAutoRead(current, { ...destination, target: 'cage-claude' });
+              }
+            } else {
+              if (dashboard || (body.autoReadTarget !== undefined && body.autoReadTarget !== 'antigravity')) {
+                return answer(400, { error: 'invalid_auto_read_destination', message: '请选择回推目标。' });
+              }
+              const destination = findBinding(uiBinding, current, env);
+              if (!destination && (current.autoRead !== true || current.autoReadTarget === 'cage-claude')) {
+                return answer(400, { error: 'missing_conversation_id', message: missingBinding });
+              }
+              if (current.autoRead !== true || current.autoReadTarget === 'cage-claude') {
+                automatic = enableAutoRead(current, destination);
+              }
+              if (pairId === undefined) pairId = destination?.conversationId;
+            }
           } else if (body.autoRead === false) {
             automatic = { autoRead: false, autoReadRunId: null, autoReadError: null };
           }
@@ -544,7 +615,7 @@ export async function startSidecar({
           applyGlobalPreferences(body);
           await save('prefs.json', prefs);
         }
-        return answer(200, view());
+        return answer(200, view(relayed));
       }
       if (url.pathname === '/api/nudge') {
         if (!isTarget(body.target) || !isSession(body.sessionId) || !['send', 'interrupt', 'create', 'read'].includes(body.action)) {
@@ -553,6 +624,12 @@ export async function startSidecar({
         if (invalidHostIds(body)) return answer(400, { error: 'invalid_host_id' });
         if (body.action === 'read') {
           await markRead(body);
+          return answer(202, { ok: true });
+        }
+        if (!hasHost() || body.trackingOnly === true) {
+          const dispatched = recordDispatch(state, body, clock());
+          if (dispatched !== state) await commit(dispatched);
+          heartbeat.nudge(body.target);
           return answer(202, { ok: true });
         }
         const destination = await resolveNudgeConversation(body);
@@ -605,51 +682,97 @@ export async function startSidecar({
     } catch (error) {
       if (!response.headersSent && !response.destroyed) answer(503, { error: errorDetails(error) });
     }
-  });
+  }
 
-  const listening = once(server, 'listening');
-  listen(server);
-  await listening;
+  const server = primary?.server ?? http.createServer(handle);
+  if (!primary) {
+    const listening = once(server, 'listening');
+    listen(server);
+    await listening;
+  }
   const address = server.address();
   selectedPort = typeof address === 'object' ? address.port : port;
+  let browserServer;
+  if (independent || (validPort(dashboardPort) && selectedPort === dashboardPort)) {
+    fixedPort = selectedPort;
+  } else if (validPort(dashboardPort)) {
+    const browser = http.createServer((request, response) => handle(request, response, true));
+    try {
+      fixedPort = await listenLoopback(browser, dashboardPort);
+      browserServer = browser;
+    } catch (error) {
+      warn('Agent指挥中心无法绑定固定端口 ' + dashboardPort + '（' + (error.code ?? 'listen_failed') + '），内嵌侧栏继续运行。');
+    }
+  }
+  dashboardUrl = dashboardUrlFor(fixedPort ?? selectedPort);
   try {
     if (migrated.length) await save('prefs.json', prefs);
-    await save(runtimeName, { port: selectedPort, pid: process.pid, updatedAt: new Date(clock()).toISOString(), nudgeToken });
+    await save(runtimeName, { port: selectedPort, pid: process.pid, mode,
+      dashboardPort: fixedPort, dashboardUrl, trackingOnlyNudge: true, updatedAt: new Date(clock()).toISOString(), nudgeToken });
   } catch (error) {
-    server.close();
+    browserServer?.close();
+    if (!primary) server.close();
     throw error;
   }
+  primary?.setHandler(handle);
   for (const [key, conversationId] of migrated) fillPairTitle(key, conversationId);
   refreshDshUsage();
   heartbeat.start();
-  let closePromise;
-  return {
-    port: selectedPort, server,
-    close() {
-      return closePromise ??= (async () => {
-        closing = true;
-        autoRead.stop();
-        const stopped = heartbeat.stop();
-        const httpClosed = new Promise(resolve => server.close(resolve));
-        const runtime = await load(runtimeName);
-        if (runtime?.nudgeToken === nudgeToken) await remove(path.join(directory, runtimeName)).catch(() => {});
-        await Promise.allSettled([stopped, httpClosed, writes]);
-      })();
-    }
-  };
+  function close() {
+    return closePromise ??= (async () => {
+      closing = true;
+      const deliveries = autoRead.stop();
+      const stopped = heartbeat.stop();
+      const httpClosed = [server, browserServer].filter(Boolean).map(listener =>
+        new Promise(resolve => listener.close(resolve)));
+      await Promise.allSettled([stopped, ...httpClosed, deliveries]);
+      await writes.catch(() => {});
+      const runtime = await load(runtimeName);
+      if (runtime?.nudgeToken === nudgeToken) await remove(path.join(directory, runtimeName)).catch(() => {});
+    })();
+  }
+  return { port: selectedPort, dashboardPort: fixedPort, dashboardUrl, server, mode, close };
 }
 
-export async function runSidecar(env = process.env) {
-  const config = await readConfig(env);
+export async function runSidecar(env = process.env, options = {}) {
   const port = Number(env.ANTIGRAVITY_SIDECAR_WEB_PORT ?? 0);
   if (!Number.isInteger(port) || port < 0 || port > 65_535) throw new Error('Antigravity Sidecar 端口无效。');
-  const app = await startSidecar({
-    config, env, adapters: createAdapters(config, env),
-    directory: stateDirectory(env), port, uiToken: env.ANTIGRAVITY_SIDECAR_UI_TOKEN ?? ''
+  const directory = stateDirectory(env);
+  const uiToken = env.ANTIGRAVITY_SIDECAR_UI_TOKEN ?? '';
+  const warn = options.warn ?? (message => process.stderr.write(message + '\n'));
+  let dashboardPort = Number(env.AGENT_NATIVE_BRIDGE_PORT?.trim() || defaultDashboardPort);
+  if (!validPort(dashboardPort)) {
+    warn('AGENT_NATIVE_BRIDGE_PORT 无效，使用默认端口 ' + defaultDashboardPort + '。');
+    dashboardPort = defaultDashboardPort;
+  }
+  const start = primary => startOwnedSidecar(directory, async () => {
+    const config = options.config ?? await readConfig(env);
+    return startSidecar({
+      ...options, config, env, adapters: options.adapters ?? createAdapters(config, env),
+      directory, port, uiToken, dashboardPort, primary
+    });
   });
+  let app = await start();
+  if (app.reused) {
+    if (app.port === port) return app;
+    app = await startHostProxy({
+      port, directory, uiToken, uiPath, start, warn,
+      callbacks: {
+        running: options.lookupRunning ?? (() => listRunningConversations({ env })),
+        conversation: options.lookupConversation ?? (options.lookupTitle
+          ? async id => ({ title: await options.lookupTitle(id), createTime: null })
+          : id => readConversationInfo(id, { env })),
+        send: options.sendMessage ?? ((id, message, settings) => sendHostMessage(id, message, { ...settings, env }))
+      }
+    });
+  }
   const shutdown = () => { void app.close(); };
   process.once('SIGINT', shutdown);
   process.once('SIGTERM', shutdown);
+  app.server.once('close', () => {
+    process.removeListener('SIGINT', shutdown);
+    process.removeListener('SIGTERM', shutdown);
+  });
   return app;
 }
 

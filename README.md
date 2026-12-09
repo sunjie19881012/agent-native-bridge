@@ -1,6 +1,24 @@
 # Agent指挥中心
 
-Agent指挥中心（插件 ID 和命令 `agent-native-bridge`）可在 Antigravity 中查看 Windows 和 101 的 Codex、DSH 以及 Super-Cage Claude 原生会话，读取公开问答、派发任务或新建会话。101 默认通过 SSH 连接 Codex 桌面管道。Cage 的工具审批在 Cage 网页处理。
+Agent指挥中心（插件 ID 和命令 `agent-native-bridge`）可作为独立浏览器看板或 Antigravity 侧栏运行。它支持监控 Windows 和 101 的 Codex、DSH 以及 Super-Cage Claude 原生会话，读取公开问答、派发任务或新建会话。101 默认通过 SSH 连接 Codex 桌面管道。Cage 的工具审批在 Cage 网页处理。
+
+## 独立看板
+
+在源码目录或已安装的插件目录中运行以下任一命令。PowerShell 脚本在后台启动看板，可关闭启动终端。
+
+~~~powershell
+pwsh -File .\scripts\start-dashboard.ps1 -Open
+# 也可在当前终端前台运行
+node bin/dashboard.mjs --open
+node bin/dashboard.mjs --status
+node bin/dashboard.mjs --stop
+~~~
+
+浏览器固定入口为 [127.0.0.1:17788](http://127.0.0.1:17788/?dashboard=1)。如需更换固定端口，在两个启动环境中设同一个 `AGENT_NATIVE_BRIDGE_PORT`。独立启动时也可传 `--port` 或 PowerShell 的 `-Port`。Antigravity 先启动时会同时提供固定入口。独立看板先启动时，随后打开的 Antigravity 辅栏通过本机代理共享现有状态。若此时停止独立实例，仍在运行的辅栏会接管固定端口。Antigravity 重启时，浏览器原地址可在服务就绪后刷新恢复。若固定端口被其他程序占用，辅栏会记录警告并使用宿主端口。
+
+在工作台准备一条桥接托管的克小姐会话。在独立看板展开执行端的会话卡片，将「回推目标」设为该会话。终态结果和待审批提醒通过同一个 Cage 桥接凭据进入克小姐会话。受理后才计入终态跟进轮数，默认上限 5 轮，可调为 1–20 轮。临时忙碌或审批通道未就绪时每隔 30 秒最多重试两次。限频、停用或未知回执在原会话卡片显示原因。审批仍由老板在相应原生窗口处理。
+
+如需把看板放到 Cage 窗口旁边，在 Edge 的「更多工具 → 应用」选「将此站点安装为应用」，或在 Chrome 的「投放、保存和分享」选「将网页安装为应用」。详细配置见 [多端使用指南](docs/MULTI-MACHINE.md)。
 
 ## 离线验收
 
@@ -15,7 +33,7 @@ npm test
 
 ## 验收后安装
 
-1. 在 Windows、macOS 或 Linux 执行 `npx -y github:sunjie19881012/agy-native-bridge`。本地检出也可用 `node bin/install.mjs` 或 PowerShell 7 的 `pwsh -File .\scripts\install.ps1`。默认写入 `~/.gemini/config/plugins/agent-native-bridge`，Antigravity 从 `mcp_config.json` 启动 stdio Server，Sidecar 提供「Agent指挥中心」侧栏。
+1. 在 Windows、macOS 或 Linux 执行 `npx -y github:sunjie19881012/agent-native-bridge`。本地检出也可用 `node bin/install.mjs` 或 PowerShell 7 的 `pwsh -File .\scripts\install.ps1`。默认写入 `~/.gemini/config/plugins/agent-native-bridge`，Antigravity 从 `mcp_config.json` 启动 stdio Server，Sidecar 提供「Agent指挥中心」侧栏。
 2. Windows 本机与 101 均支持免 Hook 自动发现：Windows 直接扫描活动 `\\.\pipe\codex-app-tools-*` 管道与最新 rollout 会话，重载 Antigravity 后即可开箱即用。
 3. **可选（多窗口固定提示）**：若同时开启多个 Codex 桌面窗口并希望按窗口写提示文件，可执行 `pwsh -File .\scripts\install-codex-hook.ps1`（合并用户级 `hooks.json` 并自动备份，用 `-Action Uninstall` 卸载），然后在 Codex 桌面端启用并信任该 Hook 即可写入 `win-codex-pipe.json`（若指向旧管道会自动回退到活动管道）。
 4. 重载 Antigravity 后，可在右侧边栏「Agent指挥中心」或通过 `bridge_list`、`bridge_status`、`bridge_read` 查看会话。真机派发与中断只使用用户指定的专用测试会话。

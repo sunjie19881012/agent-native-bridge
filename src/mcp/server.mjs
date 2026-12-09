@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
 import { createAdapters } from '../adapters/targets.mjs';
 import { startRemoteWatcher } from '../adapters/remote-watcher.mjs';
 import { readConfig } from '../shared/config.mjs';
@@ -13,48 +14,52 @@ import { cageNotConfigured } from '../adapters/cage-claude.mjs';
 import { validHostId } from '../shared/pairing.mjs';
 
 const versions = ['2025-11-25', '2025-03-26', '2024-11-05'];
-const targetNames = toolTargets;
 const unconfigured = id => cageTargets.includes(id) ? cageNotConfigured() : new BridgeError('DSH_NOT_CONFIGURED', '该 DSH 目标未配置。');
 const text = maxLength => ({ type: 'string', minLength: 1, maxLength });
 const number = (maximum, defaultValue) => ({ type: 'integer', minimum: 1, maximum, default: defaultValue });
-const target = { type: 'string', enum: targetNames };
 const sessionId = text(200);
-const session = { target, sessionId };
 const sessionKeys = ['target', 'sessionId'];
 const overrides = { thinking: { type: 'string', enum: thinkingLevels }, model: text(128) };
-const writeSession = { ...session, expectedWorkspace: { ...text(4096), description: '目标会话预期的绝对工作区路径。' } };
 const writeSessionKeys = [...sessionKeys, 'expectedWorkspace'];
 const toolDefinition = (name, description, properties, required, readOnlyHint) => ({
   name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false },
   annotations: { readOnlyHint }
 });
 
-const toolDefinitions = [
-  toolDefinition('bridge_list', '列出已配置目标的原生会话，fresh=true 时实时探测。', {
-    target: { type: 'string', enum: ['all', ...targetNames], default: 'all' },
-    fresh: { type: 'boolean' }, limit: number(100, 30)
-  }, [], true),
-  toolDefinition('bridge_status', '实时查看指定会话状态、当前轮次和待审批标记。', session, sessionKeys, true),
-  toolDefinition('bridge_read', '分页读取原会话的公开问答。派发回执未知时，用 operationId 核对历史。', {
-    ...session, cursor: text(16_384), limit: number(20, 3), maxChars: number(24_000, 12_000)
-  }, sessionKeys, true),
-  toolDefinition('bridge_send', '向现有原生会话提交一次消息。收到 unknown 时先核对原会话。', {
-    ...writeSession, prompt: text(128_000), ...overrides,
-    mode: { type: 'string', enum: ['queue', 'steer'], default: 'queue' },
-    operationId: { ...text(128), pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$' },
-    notifyOnFinish: { type: 'boolean' },
-    autoReadOnFinish: { type: 'boolean', description: '用户明确授权时，为本会话开启完成后自动读取。' }
-  }, [...writeSessionKeys, 'prompt'], false),
-  toolDefinition('bridge_interrupt', '在显式 101 daemon 或已配置的 DSH、Cage 中中断与 expectedTurnId 匹配的当前轮次。', {
-    ...writeSession, expectedTurnId: text(200)
-  }, [...writeSessionKeys, 'expectedTurnId'], false),
-  toolDefinition('bridge_create', '在指定工作区新建原生会话，可提供首条消息。', {
-    target, workspacePath: text(4096), title: text(512), prompt: text(128_000), ...overrides,
-    autoReadOnFinish: { type: 'boolean', default: true,
-      description: '默认开启新会话的自动读取，默认最多 5 轮并回读到当前对话。传 false 关闭。' }
-  }, ['target', 'workspacePath', 'title'], false)
-];
-const toolsByName = new Map(toolDefinitions.map(tool => [tool.name, tool]));
+function defineTools(targetNames, autoWake) {
+  const target = { type: 'string', enum: targetNames };
+  const session = { target, sessionId };
+  const writeSession = { ...session, expectedWorkspace: { ...text(4096), description: '目标会话预期的绝对工作区路径。' } };
+  return [
+    toolDefinition('bridge_list', '列出已配置目标的原生会话，fresh=true 时实时探测。', {
+      target: { type: 'string', enum: ['all', ...targetNames], default: 'all' },
+      fresh: { type: 'boolean' }, limit: number(100, 30)
+    }, [], true),
+    toolDefinition('bridge_status', '实时查看指定会话状态、当前轮次和待审批标记。', session, sessionKeys, true),
+    toolDefinition('bridge_read', '分页读取原会话的公开问答。派发回执未知时，用 operationId 核对历史。', {
+      ...session, cursor: text(16_384), limit: number(20, 3), maxChars: number(24_000, 12_000)
+    }, sessionKeys, true),
+    toolDefinition('bridge_send', '向现有原生会话提交一次消息。收到 unknown 时先核对原会话。', {
+      ...writeSession, prompt: text(128_000), ...overrides,
+      mode: { type: 'string', enum: ['queue', 'steer'], default: 'queue' },
+      operationId: { ...text(128), pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$' },
+      ...(autoWake && {
+        notifyOnFinish: { type: 'boolean' },
+        autoReadOnFinish: { type: 'boolean', description: '用户明确授权时，为本会话开启完成后自动读取。' }
+      })
+    }, [...writeSessionKeys, 'prompt'], false),
+    toolDefinition('bridge_interrupt', '在显式 101 daemon 或已配置的 DSH、Cage 中中断与 expectedTurnId 匹配的当前轮次。', {
+      ...writeSession, expectedTurnId: text(200)
+    }, [...writeSessionKeys, 'expectedTurnId'], false),
+    toolDefinition('bridge_create', '在指定工作区新建原生会话，可提供首条消息。', {
+      target, workspacePath: text(4096), title: text(512), prompt: text(128_000), ...overrides,
+      ...(autoWake && {
+        autoReadOnFinish: { type: 'boolean', default: true,
+          description: '默认开启新会话的自动读取，默认最多 5 轮并回读到当前对话。传 false 关闭。' }
+      })
+    }, ['target', 'workspacePath', 'title'], false)
+  ];
+}
 const isObject = value => Boolean(value && typeof value === 'object' && !Array.isArray(value));
 
 function validValue(value, schema) {
@@ -77,11 +82,19 @@ function validateArgs(tool, args) {
 }
 
 export function createToolInvoker(adapters, {
-  clock = Date.now, loadState = () => readLocalJson('state.json'), post = postSidecar, launchWatcher, env = process.env
+  clock = Date.now, loadState = () => readLocalJson('state.json'), post = postSidecar, launchWatcher, env = process.env,
+  excludedTargets = new Set(), autoWake = true
 } = {}) {
   const recentSends = new Map();
   const load = () => Promise.resolve().then(loadState).catch(() => null);
-  const notify = (route, body) => { void Promise.resolve().then(() => post(route, body)).catch(() => {}); };
+  const notify = body => {
+    if (autoWake) {
+      void Promise.resolve().then(() => post('/api/nudge', body)).catch(() => {});
+    } else if (body.action === 'send' || (body.action === 'create' && body.tracking === true)) {
+      const { autoReadOnFinish, conversationId, projectId, ...dispatch } = body;
+      void Promise.resolve().then(() => post('/api/nudge', { ...dispatch, trackingOnly: true })).catch(() => {});
+    }
+  };
   const host = {
     ...(validHostId(env.ANTIGRAVITY_CONVERSATION_ID) && { conversationId: env.ANTIGRAVITY_CONVERSATION_ID }),
     ...(validHostId(env.ANTIGRAVITY_PROJECT_ID) && { projectId: env.ANTIGRAVITY_PROJECT_ID })
@@ -89,7 +102,7 @@ export function createToolInvoker(adapters, {
 
   async function list(args) {
     const selected = !args.target || args.target === 'all'
-      ? targetNames.filter(id => !optionalTargets.includes(id) || adapters[id]) : [args.target];
+      ? toolTargets.filter(id => !excludedTargets.has(id) && (!optionalTargets.includes(id) || adapters[id])) : [args.target];
     const snapshot = await load();
     const now = clock();
     const live = {};
@@ -112,11 +125,11 @@ export function createToolInvoker(adapters, {
         return [id, failure, 0, false];
       }
     }));
-    if (Object.keys(live).length) {
+    if (autoWake && Object.keys(live).length) {
       const update = { sampledAt: new Date(clock()).toISOString(), targets: live };
       await Promise.resolve().then(() => post('/api/catalog', update)).catch(() => {});
     }
-    const cacheAgeMs = Math.max(...entries.map(entry => entry[2]));
+    const cacheAgeMs = Math.max(0, ...entries.map(entry => entry[2]));
     return {
       sampledAt: new Date(now - cacheAgeMs).toISOString(), cacheAgeMs, stale: entries.some(entry => entry[3]),
       targets: Object.fromEntries(entries.map(([id, value]) => [id, value]))
@@ -140,14 +153,14 @@ export function createToolInvoker(adapters, {
         ...(args.model !== undefined && { model: args.model })
       });
       if (result.result === 'not_sent') recentSends.delete(key);
-      if (result.result === 'accepted') notify('/api/nudge', {
+      if (result.result === 'accepted') notify({
         action: 'send', target: args.target, sessionId: args.sessionId, workspacePath: args.expectedWorkspace,
         mode, turnId: result.turnId, beforeTurnId: result.beforeTurnId,
         ...(result.receipt !== undefined && { receipt: result.receipt }),
         ...host,
         ...(args.autoReadOnFinish !== undefined && { autoReadOnFinish: args.autoReadOnFinish })
       });
-      if (result.result === 'accepted' && args.target === '101-codex' && args.notifyOnFinish === true) {
+      if (autoWake && result.result === 'accepted' && args.target === '101-codex' && args.notifyOnFinish === true) {
         let watcher = { started: false, reason: 'watcher_launch_failed' };
         try {
           if (launchWatcher) watcher = await launchWatcher({
@@ -164,6 +177,9 @@ export function createToolInvoker(adapters, {
   }
 
   return async function invokeTool(name, args) {
+    if (excludedTargets.has(args.target)) {
+      throw new BridgeError('TARGET_EXCLUDED', '当前 MCP 实例禁止访问该目标。');
+    }
     if (name === 'bridge_list') return list(args);
     const adapter = adapters[args.target];
     if (!adapter && optionalTargets.includes(args.target)) throw unconfigured(args.target);
@@ -175,7 +191,7 @@ export function createToolInvoker(adapters, {
       });
       if (result.result === 'created') {
         const started = args.prompt !== undefined && (result.promptDelivery === undefined || result.promptDelivery.result === 'accepted');
-        notify('/api/nudge', {
+        notify({
           action: 'create', target: args.target, sessionId: result.sessionId, workspacePath: result.workspacePath,
           autoReadOnFinish: args.autoReadOnFinish !== false,
           ...host,
@@ -204,13 +220,13 @@ export function createToolInvoker(adapters, {
       const result = await adapter.read(args.sessionId, args);
       if (Array.isArray(result?.messages) && result.messages.length) {
         const turnId = result.messages.findLast(message => typeof message?.turnId === 'string' && message.turnId)?.turnId;
-        notify('/api/nudge', { action: 'read', target: args.target, sessionId: args.sessionId, ...(turnId && { turnId }) });
+        notify({ action: 'read', target: args.target, sessionId: args.sessionId, ...(turnId && { turnId }) });
       }
       return result;
     }
     if (name === 'bridge_interrupt') {
       const result = await adapter.interrupt(args);
-      if (result.result === 'accepted') notify('/api/nudge', {
+      if (result.result === 'accepted') notify({
         action: 'interrupt', target: args.target, sessionId: args.sessionId, turnId: result.turnId
       });
       return result;
@@ -219,8 +235,12 @@ export function createToolInvoker(adapters, {
   };
 }
 
-export async function serve(adapters, { input = process.stdin, output = process.stdout, ...options } = {}) {
-  const invokeTool = createToolInvoker(adapters, options);
+export async function serve(adapters, {
+  input = process.stdin, output = process.stdout, excludedTargets = new Set(), autoWake = true, ...options
+} = {}) {
+  const toolDefinitions = defineTools(toolTargets.filter(id => !excludedTargets.has(id)), autoWake);
+  const toolsByName = new Map(toolDefinitions.map(tool => [tool.name, tool]));
+  const invokeTool = createToolInvoker(adapters, { ...options, excludedTargets, autoWake });
   const lines = createInterface({ input, crlfDelay: Infinity });
   const tasks = new Set();
   let version;
@@ -256,6 +276,9 @@ export async function serve(adapters, { input = process.stdin, output = process.
     let isError = false;
     try {
       const args = params.arguments === undefined ? {} : params.arguments;
+      if (excludedTargets.has(args?.target)) {
+        throw new BridgeError('TARGET_EXCLUDED', '当前 MCP 实例禁止访问该目标。');
+      }
       validateArgs(tool, args);
       value = await invokeTool(tool.name, args);
     } catch (cause) {
@@ -297,8 +320,19 @@ export async function serve(adapters, { input = process.stdin, output = process.
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   try {
+    const { values } = parseArgs({
+      options: { 'exclude-targets': { type: 'string' }, 'no-auto-wake': { type: 'boolean' } }
+    });
+    const exclusions = values['exclude-targets'] ?? process.env.AGENT_BRIDGE_EXCLUDE_TARGETS ?? '';
+    const excludedTargets = new Set(exclusions.split(',').map(value => value.trim()).filter(Boolean));
+    if ((values['exclude-targets'] !== undefined && excludedTargets.size === 0)
+        || [...excludedTargets].some(id => !toolTargets.includes(id))) {
+      throw new BridgeError('INVALID_ARGUMENTS', '请为 --exclude-targets 或 AGENT_BRIDGE_EXCLUDE_TARGETS 提供有效目标。');
+    }
     const config = await readConfig();
-    await serve(createAdapters(config), { launchWatcher: input => startRemoteWatcher(config.remote, input) });
+    await serve(createAdapters(config), {
+      excludedTargets, autoWake: !values['no-auto-wake'], launchWatcher: input => startRemoteWatcher(config.remote, input)
+    });
   } catch (error) {
     process.stderr.write(errorDetails(error).message + '\n');
     process.exitCode = 1;

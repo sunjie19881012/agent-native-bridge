@@ -65,7 +65,8 @@ function mergeSession(prior, current, now, transitions) {
     const turnId = latest?.id ?? (event === 'waiting_approval' ? current.activeTurnId : null);
     unread = { kind: event, at: now, turnId };
     transitions.push({ target: current.target, sessionId: current.sessionId, kind: event,
-      turnId, workspacePath: current.workspacePath, title: current.title });
+      turnId, workspacePath: current.workspacePath, title: current.title,
+      ...(tracking?.dashboardOnly && (matchedTracking || tracking.turnId === turnId) && { dashboardOnly: true }) });
   } else if (isBusy ? current.state !== 'waiting_approval' : prior?.approvalTimedOut || !isUnreadFresh(unread, now)) {
     unread = null;
   }
@@ -133,7 +134,8 @@ export function recordDispatch(state, notice, now) {
     ...previous,
     unread: null,
     ...(notice.target === 'cage-claude' && { receipt: notice.receipt ?? 'accepted', approvalSince: null, approvalTimedOut: false }),
-    tracking: { turnId: notice.turnId ?? null, beforeTurnId: notice.beforeTurnId ?? null, mode: notice.mode, acceptedAt: now }
+    tracking: { turnId: notice.turnId ?? null, beforeTurnId: notice.beforeTurnId ?? null, mode: notice.mode, acceptedAt: now,
+      ...(notice.trackingOnly === true && { dashboardOnly: true }) }
   };
   return {
     ...state, targets: { ...state.targets, [notice.target]: {
