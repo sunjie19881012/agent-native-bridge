@@ -86,7 +86,12 @@ function validateArgs(tool, args) {
 export function createToolInvoker(adapters, {
   clock = Date.now, loadState = () => readLocalJson('state.json'), post = postSidecar, launchWatcher, env = process.env,
   excludedTargets = new Set(), autoWake = true, cageOrigin,
-  dispatchClock = () => performance.timeOrigin + performance.now()
+  dispatchClock = () => performance.timeOrigin + performance.now(),
+  queueDispatch = post === postSidecar ? async body => {
+    if (!(await readLocalJson('sidecar-runtime.json'))?.dispatchQueue) return undefined;
+    return await post('/api/dispatch-queue', body, { timeoutMs: 30_000, json: true }) ||
+      { result: 'unknown', reason: 'queue_receipt_unknown', operationId: body.operationId };
+  } : undefined
 } = {}) {
   const recentSends = new Map();
   const load = () => Promise.resolve().then(loadState).catch(() => null);
@@ -152,13 +157,18 @@ export function createToolInvoker(adapters, {
 
   async function send(adapter, args) {
     const dispatchStartedAt = dispatchClock();
+    const operationId = args.operationId ?? randomUUID();
+    const mode = args.mode ?? 'queue';
+    if (mode === 'queue' && queueDispatch) {
+      const queued = await queueDispatch({ ...args, ...host, operationId, dispatchStartedAt,
+        ...(hasCageOrigin && { proof: cageOrigin }) });
+      if (queued !== undefined) return queued;
+    }
     const now = clock();
     for (const [key, value] of recentSends) if (value.expiresAt <= now) recentSends.delete(key);
     const key = createHash('sha256').update(JSON.stringify([args.target, args.sessionId, args.prompt])).digest('hex');
     const prior = recentSends.get(key);
     if (prior) return { result: 'not_sent', reason: 'duplicate_send', operationId: prior.operationId };
-    const operationId = args.operationId ?? randomUUID();
-    const mode = args.mode ?? 'queue';
     const guard = { operationId, expiresAt: Infinity };
     recentSends.set(key, guard);
     const route = { target: args.target, sessionId: args.sessionId, operationId };

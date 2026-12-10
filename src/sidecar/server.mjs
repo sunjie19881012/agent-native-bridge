@@ -20,6 +20,7 @@ import { cleanPairText, validHostId } from '../shared/pairing.mjs';
 import { antigravityCatalogTarget, createAntigravityCatalog } from './antigravity-catalog.mjs';
 import { cageAutoReadSources, createAutoRead, priorCageQuotaError, sendHostMessage } from './auto-read.mjs';
 import { listRunningConversations, readConversationInfo } from './conversation-title.mjs';
+import { createDispatchQueue } from './dispatch-queue.mjs';
 import { createHeartbeat } from './heartbeat.mjs';
 import { startHostProxy } from './host-proxy.mjs';
 import { bodyJson, isLoopbackHost, isLoopbackOrigin, listenLoopback, sendJson, tokenMatches } from './http.mjs';
@@ -105,8 +106,9 @@ export async function startSidecar({
   remove = unlink, listen = server => server.listen({ host: '127.0.0.1', port })
 } = {}) {
   const load = name => read(name, { directory });
-  const [previous, savedPrefs, ui] = await Promise.all([
-    load('state.json'), load('prefs.json').then(value => value ?? load('preferences.json')), readFile(uiPath, 'utf8')
+  const [previous, savedPrefs, ui, savedQueue] = await Promise.all([
+    load('state.json'), load('prefs.json').then(value => value ?? load('preferences.json')), readFile(uiPath, 'utf8'),
+    load('dispatch-queue.json')
   ]);
   const targets = [...bridgeTargets, ...optionalTargets.filter(target => adapters[target])];
   const cage = adapters['cage-claude'];
@@ -167,6 +169,14 @@ export async function startSidecar({
   }
 
   const commit = next => { state = next; return save('state.json', next); };
+  const dispatchQueue = createDispatchQueue({ previous: savedQueue,
+    save: value => save('dispatch-queue.json', value),
+    deliver: job => adapters[job.target].send(job.input),
+    accepted: ({ target, sessionId, result, source, notice }) => rememberDispatch({
+      ...notice, target, sessionId, action: 'send', turnId: result.turnId,
+      beforeTurnId: result.beforeTurnId, receipt: result.receipt
+    }, source)
+  });
 
   function markRead({ target, sessionId, turnId }, expectedUnread) {
     const row = state.targets[target];
@@ -436,6 +446,7 @@ export async function startSidecar({
       const next = applySamples(state, snapshots.filter(Boolean), clock());
       await commit(next.state);
       autoRead.offer(next.transitions);
+      if (!closing) void dispatchQueue.tick();
       if (prefs.notifications && next.transitions.length) {
         try { notify(next.transitions.filter(event => !event.source)); } catch { /* notifications are optional */ }
       }
@@ -469,7 +480,7 @@ export async function startSidecar({
       ...state, prefs: visiblePrefs, mode: hostView ? 'antigravity' : mode, cageDestinations: cageDestinations(),
       antigravityConnected: hasHost(), currentInitiator, cageQuotaResetAvailable: typeof cage?.resetDispatchWindow === 'function',
       ...(hasDsh && { dshUsage: { ...dshUsage, pricingTier: getDeepSeekPricingTier(now) } }),
-      targets: visibleTargets
+      targets: visibleTargets, dispatchQueue: dispatchQueue.view()
     };
   };
 
@@ -604,7 +615,7 @@ export async function startSidecar({
         } else companion = { port: peer.port, token: peer.token, expiresAt: clock() + 15_000 };
         return answer(200, { ok: true });
       }
-      const internal = ['/api/nudge', '/api/catalog', '/api/origin-dispatch'].includes(url.pathname);
+      const internal = ['/api/nudge', '/api/catalog', '/api/origin-dispatch', '/api/dispatch-queue'].includes(url.pathname);
       if (internal && !tokenMatches(request.headers['x-bridge-token'], nudgeToken)) return answer(401, { error: 'invalid_token' });
       if (!internal && !fromDashboard && !relayed && (dashboardListener || independent
           || (uiToken && !tokenMatches(request.headers['x-sidecar-token'], uiToken)))) {
@@ -647,8 +658,36 @@ export async function startSidecar({
         return answer(200, { messages, truncated: page.pageTruncated });
       }
       if (request.method !== 'POST') return answer(404, { error: 'not_found' });
-      const body = await bodyJson(request);
+      const body = await bodyJson(request, url.pathname === '/api/dispatch-queue' ? 800 * 1024 : undefined);
       if (!object(body)) return answer(400, { error: 'invalid_json' });
+      if (url.pathname === '/api/dispatch-queue') {
+        const { target, sessionId, expectedWorkspace, operationId, prompt, model, thinking, proof,
+          conversationId, projectId, dispatchStartedAt, autoReadOnFinish } = body;
+        if (!isTarget(target) || !adapters[target]?.send || !isSession(sessionId) || !validOperationId(operationId)
+            || !workspaceKey(target, expectedWorkspace) || typeof prompt !== 'string' || !prompt.trim() || prompt.length > 128_000
+            || invalidHostIds(body) || (model !== undefined && (typeof model !== 'string' || model.length > 128))
+            || (thinking !== undefined && !thinkingLevels.includes(thinking))) {
+          return answer(400, { error: 'invalid_queued_dispatch' });
+        }
+        const destination = proof === undefined ? undefined : await verifyOrigin(proof);
+        if (proof !== undefined && !destination) return answer(200, { result: 'not_sent', reason: 'cage_origin_unavailable' });
+        const source = destination ? { ...destination, target: 'cage-claude' }
+          : validHostId(conversationId) ? { target: 'antigravity', sessionId: conversationId, projectId } : null;
+        const result = await dispatchQueue.enqueue({ target, source,
+          input: { sessionId, expectedWorkspace, operationId, prompt, model, thinking, mode: 'queue' },
+          notice: { operationId, workspacePath: expectedWorkspace, dispatchStartedAt, autoReadOnFinish }
+        });
+        heartbeat.nudge(target);
+        return answer(200, destination && autoReadOnFinish !== false && result.result === 'accepted'
+          ? { ...result, returnToOrigin: 'registered' } : result);
+      }
+      if (url.pathname === '/api/dispatch-queue/edit') {
+        if (!validOperationId(body.operationId) || !['cancel', 'up', 'down'].includes(body.action)) {
+          return answer(400, { error: 'invalid_queue_edit' });
+        }
+        const changed = await dispatchQueue.edit(body.operationId, body.action);
+        return answer(changed ? 200 : 409, changed ? view(relayed) : { error: 'queue_already_changed' });
+      }
       if (url.pathname === '/api/cage-quota/reset') {
         if (!fromDashboard && !relayed && !(uiToken && tokenMatches(request.headers['x-sidecar-token'], uiToken))) {
           return answer(401, { error: 'invalid_token' });
@@ -765,7 +804,8 @@ export async function startSidecar({
   try {
     if (migrated) await save('prefs.json', prefs);
     await save(runtimeName, { port: selectedPort, pid: process.pid, mode,
-      dashboardPort: fixedPort, dashboardUrl, trackingOnlyNudge: true, updatedAt: new Date(clock()).toISOString(), nudgeToken });
+      dashboardPort: fixedPort, dashboardUrl, trackingOnlyNudge: true, dispatchQueue: true,
+      updatedAt: new Date(clock()).toISOString(), nudgeToken });
   } catch (error) {
     browserServer?.close();
     if (!primary) server.close();
@@ -781,7 +821,7 @@ export async function startSidecar({
       const stopped = heartbeat.stop();
       const httpClosed = [server, browserServer].filter(Boolean).map(listener =>
         new Promise(resolve => listener.close(resolve)));
-      await Promise.allSettled([stopped, ...httpClosed, deliveries]);
+      await Promise.allSettled([stopped, ...httpClosed, deliveries, dispatchQueue.close()]);
       await writes.catch(() => {});
       const runtime = await load(runtimeName);
       if (runtime?.nudgeToken === nudgeToken) await remove(path.join(directory, runtimeName)).catch(() => {});

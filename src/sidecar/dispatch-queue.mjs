@@ -1,0 +1,113 @@
+import { createHash } from 'node:crypto';
+
+const belongs = (left, right) => left.target === right.target && left.sessionId === right.sessionId;
+const fingerprint = (target, input, source) => createHash('sha256')
+  .update(JSON.stringify([target, input, source?.target, source?.sessionId])).digest('hex');
+const resultFor = job => job.result ?? { result: 'queued', operationId: job.operationId };
+
+export function createDispatchQueue({ previous, save, deliver, accepted }) {
+  const jobs = Array.isArray(previous?.jobs) ? previous.jobs.filter(job => job?.operationId) : [];
+  for (const job of jobs) {
+    if (job.status === 'sending') {
+      job.status = 'unknown';
+      job.result = { result: 'unknown', reason: 'dispatch_restarted', operationId: job.operationId };
+      delete job.input;
+    }
+  }
+  const active = new Map();
+  const persist = () => save({ jobs: structuredClone(jobs) });
+
+  async function flushAccepted(job) {
+    await accepted(job);
+    job.status = 'done';
+    delete job.input;
+    delete job.source;
+    await persist();
+  }
+
+  function run(job) {
+    const key = job.target + ':' + job.sessionId;
+    if (active.has(key)) return;
+    const pending = (async () => {
+      if (job.status === 'accepted') return flushAccepted(job);
+      job.status = 'sending';
+      await persist();
+      let result;
+      try {
+        result = await deliver(job);
+      } catch {
+        result = { result: 'unknown', reason: 'dispatch_receipt_unknown' };
+      }
+      if (result?.result === 'not_sent' && ['queue_waiting_for_idle', 'state_changed_before_send', 'waiting_approval'].includes(result.reason)) {
+        job.status = 'queued';
+        await persist();
+        return;
+      }
+      job.result = { ...(result ?? { result: 'unknown' }), operationId: job.operationId };
+      job.status = result?.result === 'accepted' ? 'accepted' : result?.result === 'not_sent' ? 'failed' : 'unknown';
+      if (job.status !== 'accepted') delete job.input;
+      await persist();
+      if (job.status === 'accepted') await flushAccepted(job);
+    })().finally(() => active.delete(key));
+    active.set(key, pending);
+    return pending;
+  }
+
+  return {
+    async enqueue({ target, input, source, notice }) {
+      const signature = fingerprint(target, input, source);
+      const prior = jobs.find(row => row.operationId === input.operationId);
+      if (prior) return prior.signature === signature ? resultFor(prior)
+        : { result: 'not_sent', reason: 'operation_id_conflict' };
+      if (jobs.filter(row => ['queued', 'sending', 'accepted'].includes(row.status)).length >= 250) {
+        return { result: 'not_sent', reason: 'dispatch_queue_full' };
+      }
+      const job = { target, sessionId: input.sessionId, operationId: input.operationId, signature, input, source, notice, status: 'queued' };
+      const wait = jobs.some(row => belongs(row, job) && ['queued', 'sending', 'accepted'].includes(row.status));
+      jobs.push(job);
+      await persist();
+      if (!wait) await run(job);
+      return resultFor(job);
+    },
+    async tick() {
+      const next = new Map();
+      for (const job of jobs) {
+        if (!['queued', 'accepted'].includes(job.status)) continue;
+        const key = job.target + ':' + job.sessionId;
+        if (!next.has(key)) next.set(key, job);
+      }
+      await Promise.allSettled([...next.values()].map(run));
+    },
+    async edit(operationId, action) {
+      const index = jobs.findIndex(job => job.operationId === operationId && job.status === 'queued');
+      if (index < 0) return false;
+      const job = jobs[index];
+      if (action === 'cancel') {
+        job.status = 'cancelled';
+        job.result = { result: 'not_sent', reason: 'queue_cancelled', operationId };
+        delete job.input;
+      } else {
+        const matching = jobs.filter(row => belongs(row, job) && row.status === 'queued');
+        const other = jobs.indexOf(matching[matching.indexOf(job) + (action === 'up' ? -1 : 1)]);
+        if (other < 0) return false;
+        [jobs[index], jobs[other]] = [jobs[other], jobs[index]];
+      }
+      await persist();
+      return true;
+    },
+    view() {
+      const positions = new Map();
+      return jobs.filter(row => ['queued', 'sending', 'unknown', 'failed'].includes(row.status)).map(job => {
+        const { target, sessionId, operationId, status } = job;
+        const key = target + ':' + sessionId;
+        let position;
+        if (status === 'queued') {
+          position = (positions.get(key) ?? 0) + 1;
+          positions.set(key, position);
+        }
+        return { target, sessionId, operationId, status, position, reason: job.result?.reason };
+      });
+    },
+    async close() { await Promise.allSettled(active.values()); }
+  };
+}

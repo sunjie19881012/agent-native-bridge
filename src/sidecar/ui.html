@@ -706,6 +706,27 @@
       meta.append(workspace);
     }
     if (meta.children.length) node.append(meta);
+    for (const job of state.dispatchQueue ?? []) {
+      if (job.target !== row.target || job.sessionId !== row.sessionId) continue;
+      const queueRow = el('div', 'actions');
+      queueRow.append(el('span', 'workspace', job.status === 'queued' ? '排队中 · 第 ' + job.position + ' 位'
+        : job.status === 'sending' ? '正在派单' : job.status === 'unknown' ? '派单结果待核对' : '派单失败'));
+      if (job.status === 'queued') {
+        for (const [action, label] of [['up', '上移'], ['down', '下移'], ['cancel', '取消']]) {
+          const button = el('button', '', label);
+          button.type = 'button';
+          button.onclick = async () => {
+            button.disabled = true;
+            const result = await request('/api/dispatch-queue/edit', { operationId: job.operationId, action });
+            if (result?.targets) state = result;
+            await refresh();
+            button.disabled = false;
+          };
+          queueRow.append(button);
+        }
+      }
+      node.append(queueRow);
+    }
     const options = el('div', 'actions');
     const primary = el('div', 'actions-main');
     const secondary = el('div', 'actions-end');

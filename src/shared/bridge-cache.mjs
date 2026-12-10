@@ -33,7 +33,7 @@ export function cachedCatalog(state, target, now) {
   };
 }
 
-export async function postSidecar(route, value, { directory, fetch = globalThis.fetch, read = readLocalJson, timeoutMs = 1000 } = {}) {
+export async function postSidecar(route, value, { directory, fetch = globalThis.fetch, read = readLocalJson, timeoutMs = 1000, json = false } = {}) {
   try {
     const runtime = await read('sidecar-runtime.json', { directory });
     if (!Number.isInteger(runtime?.port) || runtime.port < 1 || runtime.port > 65_535
@@ -45,6 +45,6 @@ export async function postSidecar(route, value, { directory, fetch = globalThis.
       headers: { 'Content-Type': 'application/json', 'X-Bridge-Token': runtime.nudgeToken },
       body: JSON.stringify(value)
     });
-    return reply.ok === true;
+    return reply.ok === true && (json ? await reply.json() : true);
   } catch { return false; }
 }

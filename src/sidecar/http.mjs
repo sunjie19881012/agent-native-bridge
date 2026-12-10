@@ -24,13 +24,13 @@ export function sendJson(response, status, value) {
   response.end(JSON.stringify(value));
 }
 
-export async function bodyJson(request) {
+export async function bodyJson(request, limit = 256 * 1024) {
   if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] ?? '')) return null;
   let size = 0;
   const chunks = [];
   for await (const chunk of request) {
     size += chunk.length;
-    if (size > 256 * 1024) return null;
+    if (size > limit) return null;
     chunks.push(chunk);
   }
   try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { return null; }
