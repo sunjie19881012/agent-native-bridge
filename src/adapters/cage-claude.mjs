@@ -122,6 +122,8 @@ export class CageClaude {
     clock = Date.now, sleep = delay, io = { lstat }, ledger = cageDispatchLedger(directory) } = {}) {
     if (!config) throw cageNotConfigured();
     Object.assign(this, { config, exec, clock, sleep, io, ledger });
+    this.workspaces = new Map(Object.entries(config.workspaces ?? { [config.workspacePath]: config.credentialPath }));
+    this.defaultWorkspace = this.workspaces.keys().next().value;
   }
 
   wsl(args) {
@@ -129,9 +131,11 @@ export class CageClaude {
       '--exec', ...args], this.config.requestTimeoutMs);
   }
 
-  async request(method, route, data) {
+  async request(method, route, data, workspace = this.defaultWorkspace) {
     if (!allowedRoute(method, route)) throw forbidden();
-    const { cageBin, credentialPath, wslDistro, requestTimeoutMs } = this.config;
+    this.workspace(workspace);
+    const credentialPath = this.workspaces.get(workspace);
+    const { cageBin, wslDistro, requestTimeoutMs } = this.config;
     const { error, stdout } = await execute(this.exec, [
       ...(wslDistro ? ['--distribution', wslDistro] : []), '--exec',
       cageBin, 'agent', 'request', method, route, '--scope', 'local', '--bridge-credential', credentialPath,
@@ -165,23 +169,39 @@ export class CageClaude {
     throw blocked();
   }
 
-  verify(row, id = row?.id) {
+  verify(row, id = row?.id, workspace = this.defaultWorkspace) {
     sessionPath(id);
-    if (row?.id !== id || row.workspace !== this.config.workspacePath
+    if (row?.id !== id || row.workspace !== workspace
         || (row.provider && row.provider !== 'claude') || row.archived || row.deleted || row.deleting
         || row.bridge_managed === false) throw forbidden();
     return row;
   }
 
-  async detail(id) {
-    return this.verify(await this.request('GET', sessionPath(id)), id);
+  async inWorkspace(read) {
+    let unavailable;
+    for (const workspace of this.workspaces.keys()) {
+      try { return await read(workspace); }
+      catch (error) {
+        if (error.code === 'CAGE_AUTH_FAILED') unavailable ??= error;
+        else if (error.code !== 'CAGE_FORBIDDEN') throw error;
+      }
+    }
+    throw unavailable ?? forbidden();
+  }
+
+  async detail(id, workspace) {
+    const route = sessionPath(id);
+    const read = async scope => this.verify(await this.request('GET', route, undefined, scope), id, scope);
+    return workspace === undefined ? this.inWorkspace(read) : read(workspace);
   }
 
   async verifyOrigin(proof) {
-    const value = await this.request('POST', origin, { proof });
-    sessionPath(value.session_id);
-    if (value.workspace !== this.config.workspacePath) throw forbidden();
-    return { sessionId: value.session_id, expectedWorkspace: value.workspace };
+    return this.inWorkspace(async workspace => {
+      const value = await this.request('POST', origin, { proof }, workspace);
+      sessionPath(value.session_id);
+      if (value.workspace !== workspace) throw forbidden();
+      return { sessionId: value.session_id, expectedWorkspace: workspace };
+    });
   }
 
   summary(row, detailed = false) {
@@ -209,13 +229,18 @@ export class CageClaude {
   }
 
   async sample({ limit = 100, previousSessions = [], includeQuota = false, overlappingReturns = [] } = {}) {
-    const value = await this.request('GET', sessions);
-    if (!Array.isArray(value.sessions)) throw invalid();
+    const catalogs = await Promise.allSettled([...this.workspaces.keys()].map(async workspace => {
+      const value = await this.request('GET', sessions, undefined, workspace);
+      if (!Array.isArray(value.sessions)) throw invalid();
+      return value.sessions.map(raw => this.verify(raw, raw?.id, workspace));
+    }));
+    if (catalogs.every(result => result.status === 'rejected')) throw catalogs[0].reason;
+    const rows = catalogs.flatMap(result => result.status === 'fulfilled' ? result.value : []);
+    if (catalogs.length > 1) rows.sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
     const priorById = new Map(previousSessions.map(item => [item.sessionId, item]));
     const overlapping = new Set(overlappingReturns);
     const now = this.clock();
-    const details = await Promise.all(value.sessions.slice(0, limit).map(async raw => {
-      const row = this.verify(raw);
+    const details = await Promise.all(rows.slice(0, limit).map(async row => {
       const prior = priorById.get(row.id);
       const inFlight = row.active === true;
       if (prior?.state === 'waiting_approval' && inFlight && (prior.approvalTimedOut === true
@@ -229,7 +254,7 @@ export class CageClaude {
           || (!prior.tracking && !prior.pendingReturns?.length && !['active', 'waiting_approval'].includes(prior.state)))) {
         return this.summary(row);
       }
-      const detail = await this.detail(row.id);
+      const detail = await this.detail(row.id, row.workspace);
       const current = this.summary(detail, true);
       if (overlapping.has(row.id)) current.recentTurns = normalizeTurns(detail.turns).slice(-24)
         .map(turn => ({ id: turn.id, status: turnStatus(turn.status) }));
@@ -249,9 +274,14 @@ export class CageClaude {
   heartbeat(options) { return this.sample(options); }
 
   async rateLimits() {
-    const value = await this.request('GET', quota);
-    if (!Array.isArray(value.accounts)) throw invalid();
-    const accounts = value.accounts.filter(account => account?.quota && Number.isFinite(account.quota.observed_at))
+    const catalogs = await Promise.allSettled([...this.workspaces.keys()].map(async workspace => {
+      const value = await this.request('GET', quota, undefined, workspace);
+      if (!Array.isArray(value.accounts)) throw invalid();
+      return value.accounts;
+    }));
+    if (catalogs.every(result => result.status === 'rejected')) throw catalogs[0].reason;
+    const accounts = catalogs.flatMap(result => result.status === 'fulfilled' ? result.value : [])
+      .filter(account => account?.quota && Number.isFinite(account.quota.observed_at))
       .sort((left, right) => right.quota.observed_at - left.quota.observed_at);
     const latest = accounts[0]?.quota;
     if (!latest) return null;
@@ -267,7 +297,7 @@ export class CageClaude {
     catch (error) {
       if (!['CAGE_LOCKED', 'CAGE_UNAVAILABLE', 'CAGE_AUTH_FAILED', 'UNKNOWN_OUTCOME'].includes(error.code)) throw error;
       return { target, sessionId: id, state: error.code === 'CAGE_LOCKED' ? 'locked' : 'offline',
-        title: null, updatedAt: null, workspacePath: this.config.workspacePath, latestTurn: null,
+        title: null, updatedAt: null, workspacePath: this.workspaces.size === 1 ? this.defaultWorkspace : null, latestTurn: null,
         activeTurnId: null, activeFlags: [], canSend: false, error: errorDetails(error) };
     }
   }
@@ -292,10 +322,10 @@ export class CageClaude {
         truncated: view.history_truncated === true, nextCursor: null }));
   }
 
-  projects() { return [{ path: this.config.workspacePath, label: workspaceLabel(this.config.workspacePath) }]; }
+  projects() { return [...this.workspaces.keys()].map(workspace => ({ path: workspace, label: workspaceLabel(workspace) })); }
 
   workspace(workspacePath) {
-    if (workspacePath !== this.config.workspacePath) throw forbidden();
+    if (!this.workspaces.has(workspacePath)) throw forbidden();
   }
 
   resetDispatchWindow() { return this.ledger.resetWindow(); }
@@ -308,7 +338,7 @@ export class CageClaude {
     if (Buffer.byteLength(text) > 32 << 10) return notSent('prompt_too_large');
     await this.checkSwitch();
     const id = requestId(sessionId, operationId);
-    const view = await this.detail(sessionId);
+    const view = await this.detail(sessionId, expectedWorkspace);
     const previous = view.turns?.find(turn => turn.id === id);
     if (previous) return { ...receipt('accepted', operationId, id), turnId: id, receipt: phase(previous) ?? 'accepted' };
     if (await this.ledger.attempted(sessionId, id)) return unknown(operationId, id);
@@ -325,7 +355,7 @@ export class CageClaude {
     catch (error) { await this.ledger.release(sessionId, id); throw error; }
     try {
       const result = this.verify(await this.request('POST', sessionPath(sessionId) + '/messages',
-        { request_id: id, text }), sessionId);
+        { request_id: id, text }, expectedWorkspace), sessionId, expectedWorkspace);
       const matched = result.turns?.find(turn => turn.id === id);
       if (!matched && result.acknowledged_request_id !== id) return unknown(operationId, id);
       return { ...receipt('accepted', operationId, id), turnId: id,
@@ -349,7 +379,8 @@ export class CageClaude {
     const id = requestId('create:' + workspacePath, operationId);
     let view;
     try {
-      view = this.verify(await this.request('POST', sessions, { id, workspace: workspacePath, provider: 'claude' }), id);
+      view = this.verify(await this.request('POST', sessions,
+        { id, workspace: workspacePath, provider: 'claude' }, workspacePath), id, workspacePath);
     } catch (error) {
       if (['CAGE_LOCKED', 'CAGE_FORBIDDEN', 'CAGE_AUTH_FAILED'].includes(error.code)) throw error;
       return { ...unknown(operationId, id), reason: 'creation_receipt_unavailable' };
@@ -359,13 +390,13 @@ export class CageClaude {
     try {
       if (!view.bridge_ready && view.terminal_available === false) {
         await this.checkSwitch();
-        await this.request('POST', sessionPath(id) + '/open', {});
+        await this.request('POST', sessionPath(id) + '/open', {}, workspacePath);
       }
       const deadline = this.clock() + this.config.requestTimeoutMs;
       const maximum = Math.ceil(this.config.requestTimeoutMs / 500);
       for (let attempt = 0; !view.bridge_ready && attempt < maximum && this.clock() < deadline; attempt++) {
         await this.sleep(500);
-        view = await this.detail(id);
+        view = await this.detail(id, workspacePath);
       }
       const delivery = await this.send({ sessionId: id, expectedWorkspace: workspacePath, prompt, operationId });
       return { ...result, promptDelivery: delivery };
@@ -377,13 +408,14 @@ export class CageClaude {
   async interrupt({ sessionId, expectedWorkspace, expectedTurnId }) {
     this.workspace(expectedWorkspace);
     await this.checkSwitch();
-    const view = await this.detail(sessionId);
+    const view = await this.detail(sessionId, expectedWorkspace);
     const turn = view.turns?.at(-1);
     if (!uuid4.test(expectedTurnId ?? '') || turn?.id !== expectedTurnId || turn.status !== 'running') {
       return notSent('turn_mismatch');
     }
     try {
-      this.verify(await this.request('POST', sessionPath(sessionId) + '/stop', { request_id: expectedTurnId }), sessionId);
+      this.verify(await this.request('POST', sessionPath(sessionId) + '/stop',
+        { request_id: expectedTurnId }, expectedWorkspace), sessionId, expectedWorkspace);
       return { result: 'accepted', turnId: expectedTurnId };
     } catch (error) {
       if (['CAGE_CONFLICT', 'CAGE_LOCKED', 'CAGE_FORBIDDEN', 'CAGE_AUTH_FAILED'].includes(error.code)) {

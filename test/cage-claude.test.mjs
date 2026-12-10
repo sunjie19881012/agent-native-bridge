@@ -119,6 +119,37 @@ test('精确 WSL argv、仅取在途详情、审批脱敏与缓存配额', async
   assert.equal(state.targets[target].rateLimits.windows['7d'].remainingPercent, 58);
 });
 
+test('Cage 多项目分别列出会话、认证发起方和派单，写操作始终使用目标项目凭据', async t => {
+  const secondWorkspace = '/home/jay/cage/projects/Second';
+  const secondCredential = '/home/jay/private/second.json';
+  const f = await fixture(t, ({ route, method, args, body }) => {
+    const scopedToSecond = args[args.indexOf('--bridge-credential') + 1] === secondCredential;
+    const item = scopedToSecond ? detail(other, { workspace: secondWorkspace }) : detail();
+    if (route === api) return { sessions: [item] };
+    if (route === '/api/bridge/origin') {
+      if (!scopedToSecond) return refusal('bridge_forbidden', 403);
+      return { session_id: other, workspace: secondWorkspace };
+    }
+    if (route === api + '/' + item.id) return item;
+    if (method === 'POST' && scopedToSecond && route === api + '/' + other + '/messages') {
+      return { ...item, acknowledged_request_id: body.request_id };
+    }
+    return refusal('bridge_forbidden', 403);
+  }, { workspaces: { [secondWorkspace]: secondCredential } });
+  const adapter = f.make();
+  assert.deepEqual(adapter.projects().map(item => item.path), [workspace, secondWorkspace]);
+  assert.deepEqual((await adapter.list()).map(item => item.sessionId), [session, other]);
+  assert.equal((await adapter.status(other)).workspacePath, secondWorkspace);
+  assert.deepEqual(await adapter.verifyOrigin('fixture-origin'), { sessionId: other, expectedWorkspace: secondWorkspace });
+  await assert.rejects(adapter.send({ sessionId: other, expectedWorkspace: workspace, prompt: 'fixture' }), { code: 'CAGE_FORBIDDEN' });
+  assert.equal((await adapter.send({ sessionId: other, expectedWorkspace: secondWorkspace, prompt: 'fixture' })).result, 'accepted');
+  const writes = f.calls.filter(call => call.method === 'POST' && call.route.endsWith('/messages'));
+  assert.equal(writes.length, 1);
+  assert.ok(writes[0].args.includes(secondCredential));
+  assert.throws(() => validateConfig({ cage: { [target]: { workspacePath: workspace, credentialPath,
+    workspaces: { [secondWorkspace]: credentialPath } } } }), { code: 'INVALID_CONFIG' });
+});
+
 test('锁定、离线、凭据失效和禁调路由，个人会话只收到只读检查', async t => {
   let result = refusal('account_locked', 423);
   const f = await fixture(t, () => result);

@@ -61,15 +61,17 @@ function dshEndpoints(raw) {
 
 function cageEndpoints(raw) {
   if (!object(raw)) throw new BridgeError('INVALID_CONFIG', 'cage 必须是目标与连接配置的映射。');
-  const keys = new Set(['wslDistro', 'cageBin', 'credentialPath', 'workspacePath', 'requestTimeoutMs',
+  const keys = new Set(['wslDistro', 'cageBin', 'credentialPath', 'workspacePath', 'workspaces', 'requestTimeoutMs',
     'maxSendsPer5h', 'killSwitchPath', 'approvalTimeoutMs']);
   return Object.fromEntries(Object.entries(raw).map(([target, entry]) => {
     const invalid = () => new BridgeError('INVALID_CONFIG', '请核对 Cage 目标、WSL 路径、限频和审批等待配置。');
     if (!cageTargets.includes(target) || !object(entry) || Object.keys(entry).some(key => !keys.has(key))) throw invalid();
     const config = { cageBin: '/home/jay/.claude-cage-wsl/bin/cage', requestTimeoutMs: 20_000,
       maxSendsPer5h: 10, approvalTimeoutMs: 900_000, ...entry };
-    if (!absoluteRemotePath(config.cageBin) || !absoluteRemotePath(config.credentialPath)
-        || !absoluteRemotePath(config.workspacePath) || !timeout(config.requestTimeoutMs)
+    const hasLegacy = config.workspacePath !== undefined || config.credentialPath !== undefined;
+    if (!absoluteRemotePath(config.cageBin) || !timeout(config.requestTimeoutMs)
+        || (hasLegacy && (!absoluteRemotePath(config.credentialPath) || !absoluteRemotePath(config.workspacePath)))
+        || (config.workspaces !== undefined && !object(config.workspaces))
         || (config.wslDistro !== undefined && (typeof config.wslDistro !== 'string'
           || !/^[A-Za-z0-9][A-Za-z0-9_. -]{0,79}$/.test(config.wslDistro)))
         || (config.killSwitchPath !== undefined && !absoluteRemotePath(config.killSwitchPath)
@@ -78,7 +80,14 @@ function cageEndpoints(raw) {
         || !Number.isInteger(config.maxSendsPer5h) || config.maxSendsPer5h < 1 || config.maxSendsPer5h > 200
         || !Number.isSafeInteger(config.approvalTimeoutMs) || config.approvalTimeoutMs < 1
         || config.approvalTimeoutMs > 24 * 60 * 60_000) throw invalid();
-    return [target, config];
+    const workspaces = new Map(hasLegacy ? [[config.workspacePath, config.credentialPath]] : []);
+    for (const [workspace, credential] of Object.entries(config.workspaces ?? {})) {
+      if (!absoluteRemotePath(workspace) || !absoluteRemotePath(credential)
+          || (workspaces.has(workspace) && workspaces.get(workspace) !== credential)) throw invalid();
+      workspaces.set(workspace, credential);
+    }
+    if (workspaces.size === 0 || new Set(workspaces.values()).size !== workspaces.size) throw invalid();
+    return [target, { ...config, workspaces: Object.fromEntries(workspaces) }];
   }));
 }
 

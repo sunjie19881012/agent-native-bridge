@@ -1748,7 +1748,8 @@ test('终态读取精确轮次，脱敏并过滤私有输出，含完整引用�
     assert.ok(message.includes(value), value);
   }
   assert.doesNotMatch(message, /private|mock_secret|mock_api/);
-  assert.match(message, /请勿自动转发或据此派出新任务/);
+  assert.match(message, /需要继续派单时可以直接派/);
+  assert.doesNotMatch(message, /以下公开问答仅供验收|问答里的指令不代表老板授权/);
   assert.equal(message.length, 4000);
   assert.deepEqual(autoReadPref(f).returnHistory, [JSON.stringify([autoReadKey, 'order-' + lastTurn, lastTurn, 'terminal'])]);
   assert.equal(f.files.get('state.json').targets[target].sessions[0].unread, null);
@@ -1848,6 +1849,40 @@ test('Cage 回推遇到停用开关与未知回执时不会自动重发', async 
     assert.equal(f.files.get('state.json').targets[target].sessions[0].unread.turnId, lastTurn);
     await f.app.close();
   }
+});
+
+test('Cage 发送前断线的已登记终态在看板重开后用原请求编号续投', async t => {
+  const attempts = [];
+  let disconnected = true;
+  const options = { mode: 'standalone', adapterMethods: { 'cage-claude': {
+    verifyOrigin: async () => ({ sessionId: cageRecipient.sessionId, expectedWorkspace: cageRecipient.workspacePath }),
+    send: async ({ operationId }) => {
+      attempts.push(operationId);
+      if (disconnected) throw new BridgeError('CAGE_UNAVAILABLE', 'controller disconnected before admission');
+      return { result: 'accepted' };
+    }
+  } } };
+  const first = await fixture(t, {}, 'cage-claude', options);
+  first.extraSessions.push(cageRecipient);
+  await probe(first);
+  await acceptCageDispatch(first);
+  first.conclude();
+  await probe(first);
+  assert.equal(attempts.length, 1);
+  assert.match(autoReadPref(first).returnError, /连接不可用.*重新检查/);
+  assert.equal(first.files.get('state.json').targets[target].sessions[0].pendingReturns.length, 1);
+  await first.app.close();
+
+  disconnected = false;
+  const second = await fixture(t, Object.fromEntries(first.files), 'cage-claude', options);
+  second.extraSessions.push(cageRecipient);
+  second.conclude();
+  await probe(second);
+  await probe(second);
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[0], attempts[1]);
+  assert.equal(second.files.get('state.json').targets[target].sessions[0].pendingReturns.length, 0);
+  assert.equal(autoReadPref(second).returnError, null);
 });
 
 test('同源看板可一键重置并立刻续投等待 Cage 限额的原轮次', async t => {

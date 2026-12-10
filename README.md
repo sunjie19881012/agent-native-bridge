@@ -80,7 +80,24 @@ Windows 的 `sessionsRoot` 默认取 `CODEX_HOME` 下的 `sessions`，省略 `CO
 
 ### Cage Claude
 
-Windows 需要能通过 WSL 访问已更新并解锁的 Super-Cage。`cage.cage-claude` 是可选配置，填写已获授权的 WSL 项目绝对路径和专用凭据 JSON 路径。凭据由 Cage 工作台所有者签发，只授予对应项目的桥接托管会话访问权。留空或省略 `cage` 时无需 WSL。
+Windows 需要能通过 WSL 访问已更新并解锁的 Super-Cage。`cage.cage-claude` 是可选配置。凭据由 Cage 工作台所有者按项目签发，只授予对应项目的桥接托管会话访问权。留空或省略 `cage` 时无需 WSL。
+
+多个项目可填在 `cage.cage-claude.workspaces` 中。键是 WSL 项目绝对路径，值是该项目的专用凭据 JSON 绝对路径。原有的 `workspacePath` 和 `credentialPath` 配置仍可使用，也可和 `workspaces` 一起写。
+
+```json
+{
+  "cage": {
+    "cage-claude": {
+      "workspaces": {
+        "/home/user/projects/alpha": "/home/user/.config/cage/alpha-bridge.json",
+        "/home/user/projects/beta": "/home/user/.config/cage/beta-bridge.json"
+      }
+    }
+  }
+}
+```
+
+在 Cage 控制端的配置目录中，`bridge-native-mcp-workspace` 每行登记一个项目绝对路径，沿用原有私有文件权限。已登记项目的新建和重开会话会加载项目 `.mcp.json`，支持默认 stdio、HTTP 和 SSE。`native-bridge` 由 Cage 注入，以便任务结果返回发起派单的原会话。
 
 - `wslDistro` 可指定发行版。省略时使用 WSL 默认发行版。
 - `cageBin` 默认 `/home/jay/.claude-cage-wsl/bin/cage`。单次请求超时默认 20 秒。
