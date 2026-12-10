@@ -244,6 +244,7 @@
           <button id="refresh" type="button" class="primary"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 10a7 7 0 0 0-12-4L4 9m0-5v5h5m-4 5a7 7 0 0 0 12 4l3-3m0 5v-5h-5"/></svg>刷新</button>
           <button id="new-session" type="button">+ 新建</button>
           <button id="pause" type="button" aria-pressed="false">暂停心跳</button>
+          <button id="reset-cage-quota" type="button" title="重置本机共用的 Cage 5 小时派单与回推额度" hidden>重置 Cage 限额</button>
           <button id="notifications" type="button" class="icon-button" title="桌面通知" aria-label="桌面通知" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 10a6 6 0 0 1 12 0v4l1.5 2H4.5L6 14zm4 9a2 2 0 0 0 4 0"/></svg></button>
           <button id="theme-toggle" type="button" class="icon-button" title="跟随系统主题" aria-label="跟随系统主题"></button>
         </div>
@@ -562,7 +563,7 @@
     const freshReplies = Object.values(next.targets).reduce((count, info) =>
       count + info.sessions.filter(row => freshReply(row.unread, now)).length, 0);
     const fingerprint = JSON.stringify([currentConversation(), cageConversation !== undefined, next.sampledAt, next.prefs,
-      next.targets, next.dshUsage, next.cageDestinations, next.currentInitiator, next.mode, freshReplies]);
+      next.targets, next.dshUsage, next.cageDestinations, next.currentInitiator, next.mode, next.cageQuotaResetAvailable, freshReplies]);
     if (fingerprint === renderedSnapshot) {
       if (quotaMinute !== Math.floor(now / 60_000)) renderUsage(shownTarget);
       return;
@@ -738,6 +739,7 @@
     node.append(options, panel);
     if (row.returnExpiredAt) node.append(el('p', 'auto-read-error', '回推已过期，请在原会话查看'));
     if (pref.returnError) node.append(el('p', 'auto-read-error', pref.returnError));
+    if (pref.returnNotice) node.append(el('p', 'muted', pref.returnNotice));
     if (summaries.has(key)) {
       const result = summaries.get(key);
       const detail = el('div', 'summary');
@@ -1009,6 +1011,7 @@
     if (!state) return;
     const { prefs } = state;
     byId('pause').textContent = prefs.paused ? '恢复心跳' : '暂停心跳';
+    byId('reset-cage-quota').hidden = state.cageQuotaResetAvailable !== true;
     byId('pause').setAttribute('aria-pressed', String(prefs.paused));
     byId('notifications').setAttribute('aria-pressed', String(prefs.notifications));
     const syncStatus = byId('sync-status');
@@ -1242,6 +1245,21 @@
     try { await refresh('manual'); } finally { byId('refresh').disabled = false; }
   };
   byId('pause').onclick = () => state && setPrefs({ paused: !state.prefs.paused });
+  byId('reset-cage-quota').onclick = async () => {
+    const button = byId('reset-cage-quota');
+    button.disabled = true;
+    try {
+      const result = await request('/api/cage-quota/reset', {});
+      update(result);
+      feedback(result.unverifiedReturns > 0
+        ? 'Cage 5 小时限额已重置，' + result.unverifiedReturns + ' 条旧回推需在执行会话查看'
+        : 'Cage 5 小时限额已重置');
+    } catch (error) {
+      feedback(/^HTTP /.test(error.message) ? 'Cage 限额未能重置，请重试' : error.message);
+    } finally {
+      button.disabled = false;
+    }
+  };
   byId('notifications').onclick = () => state && setPrefs({ notifications: !state.prefs.notifications });
   const themeToggle = byId('theme-toggle');
   applyTheme(document.documentElement.dataset.theme);

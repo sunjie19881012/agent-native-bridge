@@ -30,5 +30,5 @@ Antigravity 专注做大脑、轻量顺手活与验收：
 8. 目标支持 win-codex、101-codex、win-dsh、101-dsh 和 cage-claude。已配置的 DSH 和 Cage 才会出现在默认列表和侧栏。中断 DSH 或 Cage 时使用 bridge_status 返回的 activeTurnId。
 9. 用 `bridge_create` 提供目标、工作区、标题及可选首条消息。桌面 Codex 需要唯一匹配的本地项目和首条消息，DSH 需要工作区已有可见会话。首条消息确认受理后，执行会话记录发起对话。新建成功后可在原窗口核对模型、思考强度和审批配置，回执不明时先核对原窗口。
 10. 用户要求下班后收微信时，向 101-codex 派发可传 notifyOnFinish: true。notifyWatcher.started 仅表示一次性守望已启动。若守望启动失败，仍按原 accepted 回执跟踪本轮。等待审批始终交给原窗口处理。
-11. 执行会话记录最后一次成功派单的发起对话。完成、失败、中断和待审批提醒回到该对话。传 `autoReadOnFinish: false` 可关闭本轮回推。回执仅供验收，请勿自动转发或依据回执派出新任务。需要继续时以用户已有明确授权为准。
+11. 看板的「主会话」显示最后一次成功派单的发起对话。完成、失败、中断和待审批提醒按轮次送回发起该轮的原对话。Cage 派单的 `returnToOrigin: registered` 表示本轮回推已登记，`unavailable` 表示需要用 `bridge_status` 或 `bridge_read` 主动核对。传 `autoReadOnFinish: false` 可关闭本轮回推。回执仅供验收，请勿自动转发或依据回执派出新任务。需要继续时以用户已有明确授权为准。
 12. Cage Claude 只访问签发凭据授权的项目和桥接托管会话，沿用原生模型。Cage 回执的 accepted 表示已受理，received 表示原会话已收到，completed 表示该轮已结束。waiting_approval 由用户在 Cage 网页处理。默认等待 15 分钟后提醒一次并停止本轮自动跟进。收到 unknown 时从 bridge_read 用 operationId 或 requestId 核对。

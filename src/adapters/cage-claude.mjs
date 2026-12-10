@@ -298,6 +298,8 @@ export class CageClaude {
     if (workspacePath !== this.config.workspacePath) throw forbidden();
   }
 
+  resetDispatchWindow() { return this.ledger.resetWindow(); }
+
   async send({ sessionId, expectedWorkspace, prompt, mode = 'queue', operationId = randomUUID(), model, thinking }) {
     this.workspace(expectedWorkspace);
     if (mode !== 'queue' || model !== undefined || thinking !== undefined) return notSent('delivery_mode_unsupported');
@@ -316,7 +318,8 @@ export class CageClaude {
     if (!state.canSend) return notSent('bridge_not_ready');
     const reservation = await this.ledger.reserve({ session: sessionId, request: id, operation: operationId,
       limit: this.config.maxSendsPer5h, now: this.clock() });
-    if (reservation === 'limited') return notSent('cage_rate_limit_exceeded');
+    if (reservation === 'limited') return { ...notSent('cage_rate_limit_exceeded'),
+      retryAtMs: await this.ledger.nextAvailableAt(this.clock(), this.config.maxSendsPer5h) };
     if (reservation === 'duplicate') return unknown(operationId, id);
     try { await this.checkSwitch(); }
     catch (error) { await this.ledger.release(sessionId, id); throw error; }

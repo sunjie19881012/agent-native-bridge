@@ -108,7 +108,9 @@ export function createToolInvoker(adapters, {
   const hasCageOrigin = typeof cageOrigin === 'string';
   function reportRoute(result, available) {
     return { ...result, returnToOrigin: available ? 'registered' : 'unavailable', ...(!available && {
-      returnMessage: '原会话自动回推未登记，可用 bridge_read 核对任务结果，请勿重复派单。'
+      returnMessage: hasCageOrigin
+        ? '派单已受理，指挥中心未确认回推登记。请用 bridge_read 核对结果，避免重复派单。'
+        : '派单已受理，本 Cage 会话未启用回推。请用 bridge_read 核对结果。后续可在 Cage 启用指挥中心回推。'
     }) };
   }
 

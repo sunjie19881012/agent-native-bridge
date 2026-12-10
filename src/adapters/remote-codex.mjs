@@ -53,22 +53,37 @@ export class RemoteCodex {
     return thread;
   }
 
-  async turns(client, sessionId, limit = 20) {
+  async turns(client, sessionId, limit = 20, historyTurnId) {
     try {
-      return responseArray(await client.request('thread/turns/list', {
-        threadId: sessionId, limit, sortDirection: 'desc', itemsView: 'notLoaded'
-      }), 'data');
+      const turns = [];
+      const seen = new Set();
+      let cursor;
+      for (let scan = 0; scan < 6; scan++) {
+        const page = await client.request('thread/turns/list', {
+          threadId: sessionId, limit, sortDirection: 'desc', itemsView: 'notLoaded', ...(cursor && { cursor })
+        });
+        const batch = responseArray(page, 'data');
+        turns.push(...batch);
+        cursor = page.nextCursor;
+        if (!historyTurnId || batch.some(turn => turn.id === historyTurnId) || !cursor || seen.has(cursor)) break;
+        seen.add(cursor);
+      }
+      return turns;
     } catch (error) {
       if (error.code === 'NATIVE_REJECTED' && /list_turns is not supported yet|is not materialized yet/i.test(error.nativeMessage)) return [];
       throw error;
     }
   }
 
-  async inspect(client, sessionId, expectedWorkspace) {
+  async inspect(client, sessionId, expectedWorkspace, historyTurnId) {
     const thread = await this.identity(client, sessionId, expectedWorkspace);
-    const [latest] = await this.turns(client, sessionId);
+    const turns = await this.turns(client, sessionId, 20, historyTurnId);
+    const [latest] = turns;
     const session = sessionView(target, thread, latest, client.approvalPending(sessionId));
-    return { thread, status: withLatest(session, latest) };
+    const status = withLatest(session, latest);
+    const older = historyTurnId && turns.slice(1).find(turn => turn.id === historyTurnId);
+    if (older) status.historicalTurn = { id: older.id, status: older.status };
+    return { thread, status };
   }
 
   async list(limit) {
@@ -96,9 +111,9 @@ export class RemoteCodex {
     });
   }
 
-  async status(sessionId) {
-    if (this.desktop) return this.desktop.status(sessionId);
-    return this.withDaemon(async client => (await this.inspect(client, sessionId)).status);
+  async status(sessionId, options) {
+    if (this.desktop) return this.desktop.status(sessionId, options);
+    return this.withDaemon(async client => (await this.inspect(client, sessionId, undefined, options?.historyTurnId)).status);
   }
 
   async usageLimits() {

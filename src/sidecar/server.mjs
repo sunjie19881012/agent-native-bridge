@@ -18,7 +18,7 @@ import { workspaceKey } from '../shared/state.mjs';
 import { cageTargets, dshTargets, optionalTargets } from '../shared/targets.mjs';
 import { cleanPairText, validHostId } from '../shared/pairing.mjs';
 import { antigravityCatalogTarget, createAntigravityCatalog } from './antigravity-catalog.mjs';
-import { cageAutoReadSources, createAutoRead, sendHostMessage } from './auto-read.mjs';
+import { cageAutoReadSources, createAutoRead, priorCageQuotaError, sendHostMessage } from './auto-read.mjs';
 import { listRunningConversations, readConversationInfo } from './conversation-title.mjs';
 import { createHeartbeat } from './heartbeat.mjs';
 import { startHostProxy } from './host-proxy.mjs';
@@ -30,6 +30,8 @@ const uiPath = new URL('./ui.html', import.meta.url);
 const activeConversationMs = 10 * 60_000;
 const matchingRetryMs = 2 * 60_000;
 const originReservationMs = 120_000;
+const historicalCageQuotaNotice = '上次回推因 Cage 限额未发出，请在执行会话查看';
+const terminalReturnStatus = new Set(['completed', 'failed', 'interrupted']);
 const validOperationId = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(value);
 const themeModes = new Set(['auto', 'dark', 'light']);
 const creationMessages = {
@@ -107,6 +109,7 @@ export async function startSidecar({
     load('state.json'), load('prefs.json').then(value => value ?? load('preferences.json')), readFile(uiPath, 'utf8')
   ]);
   const targets = [...bridgeTargets, ...optionalTargets.filter(target => adapters[target])];
+  const cage = adapters['cage-claude'];
   const hasDsh = targets.some(target => dshTargets.includes(target));
   const isTarget = value => targets.includes(value);
   let state = initialSnapshot(previous, targets);
@@ -228,7 +231,7 @@ export async function startSidecar({
     getPreference: preference, updatePreference,
     read: (target, id, options) => adapters[target].read(id, options), markRead,
     sendMessage: (id, message, options) => callHost('send', sendMessage, [id, message, options], true),
-    sendCage: adapters['cage-claude'] && (args => adapters['cage-claude'].send(args)),
+    sendCage: cage && (args => cage.send(args)),
     approvalPending: event => state.targets[event.target]?.sessions.some(row => row.sessionId === event.sessionId
       && row.state === 'waiting_approval' && (row.activeTurnId ?? row.latestTurn?.id) === event.turnId),
     allowHost: hasHost,
@@ -242,6 +245,70 @@ export async function startSidecar({
     },
     clock, timers, paused: () => prefs.paused
   });
+
+  // Older builds finalized quota refusals even though no send was attempted.
+  // Recover only an exact terminal turn still tied to its known owner.
+  async function recoverQuotaReturns() {
+    const now = clock();
+    const pending = Object.entries(prefs.sessions).filter(([, pref]) => pref.returnError === priorCageQuotaError);
+    const candidates = (await Promise.all(pending.map(async ([key, prior]) => {
+      const source = prior.mainSession;
+      if (source?.target !== 'cage-claude' || !source.returnEnabled
+          || !Number.isFinite(source.acceptedAt) || source.acceptedAt > now || now - source.acceptedAt >= originTrackingMs
+          || typeof source.expectedWorkspace !== 'string' || !Array.isArray(prior.returnHistory)) return null;
+      const separator = key.indexOf(':');
+      const target = key.slice(0, separator), sessionId = key.slice(separator + 1);
+      if (!cageAutoReadSources.includes(target) || !isSession(sessionId)) return null;
+      const deliveryKey = prior.returnHistory.at(-1);
+      let marker;
+      try { marker = JSON.parse(deliveryKey); } catch { return null; }
+      if (!Array.isArray(marker) || marker.length !== 4 || marker[0] !== key || marker[1] !== source.dispatchId
+          || !isSession(marker[2]) || marker[3] !== 'terminal') return null;
+      const row = state.targets[target];
+      const cached = row?.sessions.find(session => session.sessionId === sessionId);
+      const known = cached ?? row?.catalog?.sessions?.find(session => session.sessionId === sessionId);
+      const workspace = workspaceKey(target, known?.workspacePath);
+      if (!workspace) return null;
+      // A newer turn can be running while the original result is ready to return.
+      const turnId = marker[2];
+      const current = cached?.latestTurn?.id === turnId ? cached
+        : await Promise.resolve().then(() => adapters[target]?.status?.(sessionId, { historyTurnId: turnId })).catch(() => null);
+      if (current?.sessionId !== sessionId || workspaceKey(target, current.workspacePath) !== workspace) return null;
+      const turn = [current.latestTurn, current.historicalTurn].find(item => item?.id === turnId);
+      let kind = turn?.status;
+      if (!turn && dshTargets.includes(target)) {
+        const history = await Promise.resolve().then(() => adapters[target].read(sessionId,
+          { turnId, limit: 10, maxChars: 1000, includeTurnStatus: true })).catch(() => null);
+        if (history?.sessionId === sessionId && workspaceKey(target, history.workspacePath) === workspace) {
+          kind = history.recentTurns?.find(item => item.id === turnId)?.status;
+        }
+      }
+      if (!terminalReturnStatus.has(kind)) return null;
+      const { historicalTurn, ...session } = current;
+      return { key, prior, deliveryKey, session: { ...known, ...session }, event: { target, sessionId, title: current.title,
+        workspacePath: current.workspacePath, turnId, kind, source } };
+    }))).filter(Boolean);
+    const recovered = [];
+    const updatedTargets = { ...state.targets };
+    for (const candidate of candidates) {
+      const { target, sessionId, source, workspacePath, turnId, kind } = candidate.event;
+      const row = updatedTargets[target];
+      const session = row.sessions.find(item => item.sessionId === sessionId) ?? candidate.session;
+      if (preference(candidate.key) !== candidate.prior
+          || returnRoutes(session).some(route => route.source.dispatchId === source.dispatchId)) continue;
+      const pending = { ...session, pendingReturns: [...returnRoutes(session), { source, acceptedAt: source.acceptedAt,
+        workspacePath, turnId, result: kind }] };
+      updatedTargets[target] = { ...row, sessions: [...row.sessions.filter(item => item.sessionId !== sessionId), pending] };
+      recovered.push(candidate);
+    }
+    if (recovered.length) {
+      await Promise.all([commit({ ...state, targets: updatedTargets }), ...recovered.map(({ key, deliveryKey }) =>
+        updatePreference(key, prior => ({ ...prior, returnError: 'Cage 限额已重置，等待回推',
+          returnHistory: prior.returnHistory.filter(value => value !== deliveryKey) })))]);
+    }
+    return { events: recovered.map(item => item.event),
+      unverifiedReturns: pending.filter(([key, previous]) => preference(key) === previous).length };
+  }
 
   function rememberDispatch(notice, source) {
     const at = clock();
@@ -395,9 +462,12 @@ export async function startSidecar({
     if (localCatalog) visibleTargets[antigravityCatalogTarget] = localCatalog;
     const currentInitiator = Object.values(prefs.sessions).reduce((latest, row) => row?.mainSession
       && (!latest || compareDispatch(dispatchRank(row.mainSession), dispatchRank(latest)) > 0) ? row.mainSession : latest, null);
+    const visiblePrefs = { ...prefs, sessions: Object.fromEntries(Object.entries(prefs.sessions).map(([key, pref]) => [
+      key, pref.returnError === priorCageQuotaError ? { ...pref, returnError: null, returnNotice: historicalCageQuotaNotice } : pref
+    ])) };
     return {
-      ...state, prefs, mode: hostView ? 'antigravity' : mode, cageDestinations: cageDestinations(),
-      antigravityConnected: hasHost(), currentInitiator,
+      ...state, prefs: visiblePrefs, mode: hostView ? 'antigravity' : mode, cageDestinations: cageDestinations(),
+      antigravityConnected: hasHost(), currentInitiator, cageQuotaResetAvailable: typeof cage?.resetDispatchWindow === 'function',
       ...(hasDsh && { dshUsage: { ...dshUsage, pricingTier: getDeepSeekPricingTier(now) } }),
       targets: visibleTargets
     };
@@ -579,6 +649,18 @@ export async function startSidecar({
       if (request.method !== 'POST') return answer(404, { error: 'not_found' });
       const body = await bodyJson(request);
       if (!object(body)) return answer(400, { error: 'invalid_json' });
+      if (url.pathname === '/api/cage-quota/reset') {
+        if (!fromDashboard && !relayed && !(uiToken && tokenMatches(request.headers['x-sidecar-token'], uiToken))) {
+          return answer(401, { error: 'invalid_token' });
+        }
+        if (Object.keys(body).length) return answer(400, { error: 'invalid_quota_reset' });
+        if (typeof cage?.resetDispatchWindow !== 'function') return answer(404, { error: 'not_found' });
+        await cage.resetDispatchWindow();
+        autoRead.resetCageQuota();
+        const { events, unverifiedReturns } = await recoverQuotaReturns();
+        autoRead.offer(events);
+        return answer(200, { ...view(relayed), unverifiedReturns });
+      }
       if (url.pathname === '/api/origin-dispatch') return await reserveOrigin(body, answer);
       if (url.pathname === '/api/create') {
         return await createSession(dashboard ? { ...body, conversationId: undefined, projectId: undefined } : body,

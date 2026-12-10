@@ -79,7 +79,7 @@ async function fixture(t, saved = {}, configuredDsh, {
     async sendMessage(...args) { wakes.push(args); await sendMessage?.(...args); },
     adapters: { [target]: { heartbeat: heartbeat(target), read: async (...args) => {
       reads.push(args);
-      return readPage ? readPage(args[1]?.turnId ?? latest.id) : {
+      return readPage ? readPage(args[1]?.turnId ?? latest.id, args[1]?.cursor) : {
         messages: [{ text: 'safe answer', role: 'assistant', turnId: latest.id }], pageTruncated: false
       };
     }, ...adapterMethods[target] }, 'win-codex': { heartbeat: heartbeat('win-codex'), ...adapterMethods['win-codex'] },
@@ -795,7 +795,7 @@ async function panelFixture(snapshot, conversationId, { systemDark = false, cach
   summary, clipboard, focused = true, now = Date.now, createRoute, prefsRoute, savedDrafts, locationSearch = '',
   projectId, dashboardToken = '', requestOverride, webView = false } = {}) {
   const html = readFileSync(new URL('../src/sidecar/ui.html', import.meta.url), 'utf8');
-  const ids = ['sync-status', 'synced', 'usage', 'refresh', 'pause', 'notifications', 'theme-toggle', 'current-only',
+  const ids = ['sync-status', 'synced', 'usage', 'refresh', 'pause', 'reset-cage-quota', 'notifications', 'theme-toggle', 'current-only',
     'target-tabs', 'controller', 'outside-approvals', 'feedback', 'targets', 'search', 'clear-search', 'new-session', 'create-panel',
     'create-target', 'create-thinking', 'create-model', 'create-model-input', 'create-workspace', 'create-workspace-input', 'create-title', 'create-prompt',
     'create-submit', 'create-cancel'];
@@ -869,6 +869,26 @@ async function panelFixture(snapshot, conversationId, { systemDark = false, cach
     switchConversation(id) { window.sidecar.conversationId = id; update(snapshot); }
   };
 }
+
+test('Cage 已配置时显示重置限额，按钮只提交一次本地重置', async () => {
+  const base = { prefs: {}, targets: {} };
+  const hidden = await panelFixture(base, '', {});
+  assert.equal(hidden.get('reset-cage-quota').hidden, true);
+  const shown = await panelFixture({ ...base, cageQuotaResetAvailable: true }, '', {
+    dashboardToken: 'a'.repeat(64),
+    requestOverride: async route => route === '/api/cage-quota/reset' && ({
+      ok: true, json: async () => ({ ...base, cageQuotaResetAvailable: true, unverifiedReturns: 1 })
+    })
+  });
+  const button = shown.get('reset-cage-quota');
+  assert.equal(button.hidden, false);
+  await button.onclick();
+  const requests = shown.requests.filter(([route]) => route === '/api/cage-quota/reset');
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0][1].method, 'POST');
+  assert.equal(button.disabled, false);
+  assert.match(shown.get('feedback').textContent, /限额已重置，1 条旧回推需在执行会话查看/);
+});
 
 test('已打开的桌面看板在服务换代后恢复操作且只重试一次', async () => {
   const initial = 'a'.repeat(64), next = 'b'.repeat(64);
@@ -1802,9 +1822,8 @@ test('目标 Cage 忙碌或未就绪时保留轮次，冷却后复用同一请�
   assert.equal(f.files.get('state.json').targets[target].sessions[0].unread, null);
 });
 
-test('Cage 回推保留限频、停用开关与未知回执，不计数或自动重发', async t => {
+test('Cage 回推遇到停用开关与未知回执时不会自动重发', async t => {
   for (const [result, message] of [
-    [{ result: 'not_sent', reason: 'cage_rate_limit_exceeded' }, /5 小时/],
     [new BridgeError('CAGE_KILL_SWITCH_ACTIVE', 'paused'), /停用开关/],
     [{ result: 'unknown' }, /autoread:101-codex:.*停止重试/]
   ]) {
@@ -1829,6 +1848,129 @@ test('Cage 回推保留限频、停用开关与未知回执，不计数或自动
     assert.equal(f.files.get('state.json').targets[target].sessions[0].unread.turnId, lastTurn);
     await f.app.close();
   }
+});
+
+test('同源看板可一键重置并立刻续投等待 Cage 限额的原轮次', async t => {
+  const sends = [];
+  let reset = 0;
+  const f = await fixture(t, {}, 'cage-claude', { mode: 'standalone',
+    adapterMethods: { 'cage-claude': {
+      verifyOrigin: async () => ({ sessionId: cageRecipient.sessionId, expectedWorkspace: cageRecipient.workspacePath }),
+      resetDispatchWindow: async () => { reset++; },
+      send: async args => {
+        sends.push(args.operationId);
+        return reset ? { result: 'accepted' } : { result: 'not_sent', reason: 'cage_rate_limit_exceeded', retryAtMs: f.now() + 3600_000 };
+      }
+    } } });
+  f.extraSessions.push(cageRecipient);
+  await probe(f);
+  await acceptCageDispatch(f);
+  f.conclude();
+  await probe(f);
+  assert.deepEqual(sends.length, 1);
+  assert.match(autoReadPref(f).returnError, /等待额度恢复/);
+  assert.equal(f.files.get('state.json').targets[target].sessions[0].pendingReturns.length, 1);
+  assert.ok([...f.tasks.values()].some(task => task.delay === 3600_000));
+  const route = '/api/cage-quota/reset';
+  const nudge = f.files.get(runtimeName).nudgeToken;
+  assert.equal((await f.request('POST', route, {}, { 'X-Sidecar-Token': '', 'X-Bridge-Token': nudge })).status, 401);
+  assert.equal((await f.request('POST', route, {}, { Origin: 'https://example.invalid' })).status, 403);
+  assert.equal((await f.request('POST', route, { limit: 200 })).status, 400);
+  const accepted = await f.request('POST', route, {});
+  assert.equal(accepted.status, 200);
+  assert.equal(accepted.body.cageQuotaResetAvailable, true);
+  await flush();
+  await flush();
+  assert.equal(reset, 1);
+  assert.equal(sends.length, 2);
+  assert.equal(sends[0], sends[1]);
+  assert.equal(f.files.get('state.json').targets[target].sessions[0].pendingReturns.length, 0);
+  assert.equal(autoReadPref(f).returnError, null);
+});
+
+test('Cage 限额等待使用相同请求编号，名额自然释放后继续回推', async t => {
+  const sends = [];
+  const wait = 47 * 60_000;
+  const f = await fixture(t, {}, 'cage-claude', { mode: 'standalone', adapterMethods: { 'cage-claude': {
+    verifyOrigin: async () => ({ sessionId: cageRecipient.sessionId, expectedWorkspace: cageRecipient.workspacePath }),
+    send: async args => {
+      sends.push(args.operationId);
+      return sends.length === 1 ? { result: 'not_sent', reason: 'cage_rate_limit_exceeded', retryAtMs: f.now() + wait }
+        : { result: 'accepted' };
+    }
+  } } });
+  await acceptCageDispatch(f);
+  f.conclude();
+  await probe(f);
+  const pending = [...f.tasks].find(([, task]) => task.delay === wait);
+  assert.ok(pending);
+  await probe(f);
+  assert.equal(sends.length, 1);
+  f.tick(wait);
+  f.tasks.delete(pending[0]);
+  pending[1].fn();
+  await flush();
+  await flush();
+  assert.equal(sends.length, 2);
+  assert.equal(sends[1], sends[0]);
+  assert.equal(autoReadPref(f).returnError, null);
+});
+
+test('旧版限额红字只补投可精确核对的原轮次', async t => {
+  const initial = await fixture(t, {}, 'cage-claude', { mode: 'standalone', adapterMethods: {
+    'cage-claude': { verifyOrigin: async () => ({ sessionId: cageRecipient.sessionId, expectedWorkspace: cageRecipient.workspacePath }) }
+  } });
+  await acceptCageDispatch(initial);
+  const prev = Object.fromEntries(initial.files);
+  await initial.app.close();
+  const key = target + ':' + id;
+  const prior = prev['prefs.json'].sessions[key];
+  const source = prior.mainSession;
+  const route = prev['state.json'].targets[target].sessions.find(row => row.sessionId === id);
+  route.pendingReturns = [];
+  route.latestTurn = { id: lastTurn, status: 'completed' };
+  prior.returnError = '已达到 Cage 的 5 小时派单上限，请核对原会话';
+  prior.returnHistory = [JSON.stringify([key, source.dispatchId, lastTurn, 'terminal'])];
+  const otherKey = target + ':wrong-turn';
+  prev['prefs.json'].sessions[otherKey] = { ...prior,
+    returnHistory: [JSON.stringify([otherKey, source.dispatchId, 'other-turn', 'terminal'])] };
+  prev['state.json'].targets[target].sessions = [{ ...route, sessionId: 'wrong-turn' }];
+  prev['state.json'].targets[target].catalog = { reachable: true, sessions: [{ ...route, latestTurn: null }] };
+  const sends = [];
+  const checked = [];
+  const nextTurn = { id: 'newer-turn', status: 'inProgress' };
+  const f = await fixture(t, prev, 'cage-claude', { mode: 'standalone',
+    readPage: (turnId, cursor) => cursor === 'prior-page'
+      ? { messages: [{ turnId, role: 'assistant', text: '旧轮次的答复' }] }
+      : { messages: [], nextCursor: 'prior-page' },
+    adapterMethods: {
+    [target]: { status: async (sessionId, options) => {
+      checked.push([sessionId, options.historyTurnId]);
+      return { ...route, sessionId, latestTurn: nextTurn, historicalTurn: sessionId === id ? route.latestTurn : null };
+    } },
+    'cage-claude': { resetDispatchWindow: async () => {}, send: async args => { sends.push(args); return { result: 'accepted' }; } }
+  } });
+  const observed = await f.request('GET', '/api/state');
+  assert.equal(observed.body.prefs.sessions[key].returnError, null);
+  assert.match(observed.body.prefs.sessions[key].returnNotice, /^上次回推因 Cage 限额未发出/);
+  const endpoint = '/api/cage-quota/reset';
+  const reset = await f.request('POST', endpoint, {});
+  assert.equal(reset.status, 200);
+  assert.equal(reset.body.unverifiedReturns, 1);
+  assert.equal(reset.body.prefs.sessions[otherKey].returnError, null);
+  assert.match(reset.body.prefs.sessions[otherKey].returnNotice, /^上次回推因 Cage 限额未发出/);
+  await flush();
+  await flush();
+  assert.equal(sends.length, 1);
+  assert.deepEqual(checked, [[id, lastTurn], ['wrong-turn', 'other-turn']]);
+  assert.equal(sends[0].sessionId, cageRecipient.sessionId);
+  assert.ok(sends[0].prompt.includes('turnId: ' + lastTurn));
+  assert.ok(!sends[0].prompt.includes('turnId: ' + nextTurn.id));
+  assert.ok(sends[0].prompt.includes('旧轮次的答复'));
+  assert.equal(f.files.get('prefs.json').sessions[otherKey].returnError, prior.returnError);
+  assert.equal((await f.request('POST', endpoint, {})).status, 200);
+  await flush();
+  assert.equal(sends.length, 1);
 });
 
 test('旧轮次自动转发返回后保留更新轮次的未读回复', async t => {

@@ -85,6 +85,7 @@ Windows 需要能通过 WSL 访问已更新并解锁的 Super-Cage。`cage.cage-
 - `wslDistro` 可指定发行版。省略时使用 WSL 默认发行版。
 - `cageBin` 默认 `/home/jay/.claude-cage-wsl/bin/cage`。单次请求超时默认 20 秒。
 - `maxSendsPer5h` 默认 10 次，可设置 1 至 200。限频和发送编号保存在本机状态目录的 `cage-dispatch.sqlite`。
+- 指挥中心工具栏的「重置 Cage 限额」会立即释放本机共享的 5 小时额度，并唤醒仍在等待额度的回推。发送编号继续用于去重。回推也会在滚动窗口释放名额后重试。
 - `killSwitchPath` 可指向 Windows 或 WSL 的绝对路径。文件存在时阻止桥接写操作。
 - `approvalTimeoutMs` 默认 15 分钟。超时提醒一次并停止该轮的高频详情轮询和自动跟进。
 

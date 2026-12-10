@@ -209,10 +209,29 @@ test('SQLite 滑窗按持久回执计次，窗口到期后可派新单', async t
   const opts = { sessionId: session, expectedWorkspace: workspace, prompt: 'first', operationId: 'first' };
   const outcomes = await Promise.all([f.make().send(opts), f.make().send({ ...opts, operationId: 'second' })]);
   assert.deepEqual(outcomes.map(x => x.result).sort(), ['accepted', 'not_sent']);
-  assert.equal(outcomes.find(x => x.result === 'not_sent').reason, 'cage_rate_limit_exceeded');
+  const limited = outcomes.find(x => x.result === 'not_sent');
+  assert.equal(limited.reason, 'cage_rate_limit_exceeded');
+  assert.equal(limited.retryAtMs, now + 5 * 60 * 60_000);
   assert.equal((await f.make().create({ workspacePath: workspace, title: 'blocked' })).reason, 'cage_rate_limit_exceeded');
   f.clock(now + 5 * 60 * 60_000);
   assert.equal((await f.make().send({ ...opts, operationId: 'after-window' })).result, 'accepted');
+});
+
+test('重置共享限额立即释放名额，同毫秒的新派单计数且未知回执仍去重', async t => {
+  const f = await fixture(t, ({ method, body }) => method === 'GET' ? detail()
+    : body.text.includes('unknown-first') ? { error: new Error('lost receipt') }
+      : detail(session, { acknowledged_request_id: body.request_id }));
+  const first = f.make({ maxSendsPer5h: 1 });
+  const second = f.make({ maxSendsPer5h: 1 });
+  const opts = { sessionId: session, expectedWorkspace: workspace, prompt: 'unknown-first', operationId: 'old-request' };
+  assert.equal((await first.send(opts)).result, 'unknown');
+  const next = { ...opts, prompt: 'new request', operationId: 'new-request' };
+  assert.equal((await second.send(next)).reason, 'cage_rate_limit_exceeded');
+  await second.resetDispatchWindow();
+  assert.equal((await first.send(opts)).result, 'unknown');
+  assert.equal((await first.send(next)).result, 'accepted');
+  assert.equal((await second.send({ ...next, operationId: 'third-request' })).reason, 'cage_rate_limit_exceeded');
+  assert.equal(f.calls.filter(call => call.method === 'POST').length, 2);
 });
 
 test('创建后工作区和开通状态复核，发送首条消息，中断只作用于指定在途轮次', async t => {
