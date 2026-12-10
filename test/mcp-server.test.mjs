@@ -77,7 +77,7 @@ test('MCP 2025-03-26 接收入站 JSON-RPC 批次且不回复通知', () => {
 
 test('生产 MCP 入口支持 CLI 排除和环境变量兜底，六个工具都拒绝自调', () => {
   const entry = path.resolve('src', 'mcp', 'server.mjs');
-  const targets = ['win-codex', '101-codex', 'win-dsh', '101-dsh'];
+  const targets = ['win-codex', '101-codex', 'win-dsh', '101-dsh', 'win-antigravity'];
   const cage = { target: 'cage-claude', sessionId: 'local' };
   const writes = { ...cage, expectedWorkspace: '/mock' };
   const messages = [

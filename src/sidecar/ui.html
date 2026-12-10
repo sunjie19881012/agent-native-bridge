@@ -82,6 +82,11 @@
   .quota-tier-peak { color: var(--attention); }
   .quota-track { height: 2.5px; margin-top: 3px; border-radius: 2px; background: var(--surface-subtle); overflow: hidden; }
   .quota-fill { display: block; height: 100%; width: var(--fill, 0%); background: linear-gradient(90deg, var(--accent), var(--sky)); }
+  .quota-ring { display: inline-flex; gap: 4px; align-items: center; white-space: nowrap; font-size: 10px; }
+  .quota-ring::before { content: ''; width: 12px; height: 12px; border-radius: 50%; flex: none;
+    background: conic-gradient(var(--ring-color, var(--accent)) var(--fill), var(--border) 0);
+    mask-image: radial-gradient(transparent 47%, black 50%); }
+  .quota-ring.low { color: var(--attention); --ring-color: var(--attention); }
   .tool-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 8px 0; border-bottom: 1px solid var(--border); }
   .search-bar { display: flex; flex: 1 1 148px; align-items: center; gap: 5px; min-width: 0; padding: 0 6px;
     border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--faint); }
@@ -706,6 +711,48 @@
       meta.append(workspace);
     }
     if (meta.children.length) node.append(meta);
+    if (pref.reviewNotice) node.append(el('p', 'workspace', pref.reviewNotice));
+    if (pref.reviewOf) node.append(el('p', 'workspace', '交叉审查 · 第 ' + pref.reviewRound + ' 轮'));
+    if (pref.reviewRecord?.status === 'ready') {
+      const triage = el('div', 'actions');
+      for (const [choice, label] of [['accept', '采纳'], ['dismiss', '驳回'], ['recheck', '再审一轮']]) {
+        if (choice === 'recheck' && pref.reviewRecord.round >= 2) continue;
+        const button = el('button', '', label);
+        button.type = 'button';
+        button.onclick = async () => {
+          try { update(await request('/api/review-triage', { target: row.target, sessionId: row.sessionId,
+            operationId: pref.reviewRecord.id, choice })); }
+          catch (error) { feedback(error.message); }
+        };
+        triage.append(button);
+      }
+      node.append(triage);
+    }
+    if (row.runtime) {
+      const { model, thinking, tokens, stage, startedAt, endedAt } = row.runtime;
+      const elapsed = Number.isFinite(startedAt) ? Math.max(0, Math.floor(((endedAt ?? Date.now()) - startedAt) / 1000)) : null;
+      const values = [model, thinking, Number.isFinite(tokens) && tokens.toLocaleString() + ' Token', stage,
+        elapsed !== null && (elapsed < 60 ? elapsed + ' 秒' : Math.floor(elapsed / 60) + ' 分 ' + elapsed % 60 + ' 秒')].filter(Boolean);
+      if (values.length) node.append(el('p', 'workspace', values.join(' · ')));
+    }
+    if (code === 'waiting_approval') {
+      const pending = row.question;
+      const waiting = el('div', 'actions');
+      waiting.append(el('span', 'workspace', '等老板确认' + (pending?.summary || row.approval?.tool
+        ? ' · ' + (pending?.summary || row.approval.tool) : '')));
+      if (pending) for (const option of pending.options) {
+        const button = el('button', '', option.label);
+        button.type = 'button';
+        button.onclick = async () => {
+          button.disabled = true;
+          try { await request('/api/answer', { target: row.target, sessionId: row.sessionId,
+            questionId: pending.id, optionId: option.id }); await refresh(); }
+          finally { button.disabled = false; }
+        };
+        waiting.append(button);
+      }
+      node.append(waiting);
+    }
     for (const job of state.dispatchQueue ?? []) {
       if (job.target !== row.target || job.sessionId !== row.sessionId) continue;
       const queueRow = el('div', 'actions');
@@ -726,6 +773,54 @@
         }
       }
       node.append(queueRow);
+    }
+    if (reachable && row.workspacePath && ['active', 'idle', 'waiting_approval'].includes(code)) {
+      const dispatch = el('details', 'workspace');
+      dispatch.append(el('summary', '', '追加派单'));
+      const prompt = el('textarea');
+      prompt.setAttribute('aria-label', '追加派单内容');
+      const git = el('input');
+      git.type = 'checkbox';
+      git.checked = true;
+      const gitLabel = el('label');
+      gitLabel.append(git, el('span', '', '附 Git 摘要'));
+      const reviewer = el('select');
+      reviewer.setAttribute('aria-label', '完成后交叉审查');
+      reviewer.append(Object.assign(el('option', '', '完成后交叉审查（可选）'), { value: '' }));
+      dispatch.ontoggle = () => {
+        if (!dispatch.open || !pref.mainSession || reviewer.children.length > 1) return;
+        for (const [target, info] of Object.entries(state.targets)) {
+          if (info.readOnly || !info.reachable) continue;
+          const rows = new Map([...(info.catalog?.sessions ?? []), ...info.sessions].map(item => [item.sessionId, item]));
+          for (const candidate of rows.values()) {
+            if (!candidate.workspacePath || target === row.target && candidate.sessionId === row.sessionId) continue;
+            reviewer.append(Object.assign(el('option', '', target + ' · ' + (candidate.title || candidate.sessionId)), {
+              value: JSON.stringify({ reviewTarget: target, reviewSessionId: candidate.sessionId, reviewWorkspace: candidate.workspacePath })
+            }));
+          }
+        }
+      };
+      const quotas = Object.entries(state.targets[row.target]?.rateLimits?.windows ?? {}).map(([key, window]) =>
+        key + ' 剩余 ' + Math.round(window.remainingPercent) + '%');
+      if (quotas.length) dispatch.append(el('p', 'workspace', quotas.join(' · ')));
+      const send = el('button', '', '派单');
+      send.type = 'button';
+      send.onclick = async () => {
+        if (!prompt.value.trim()) return;
+        send.disabled = true;
+        try {
+          const result = await request('/api/dispatch-queue', { target: row.target, sessionId: row.sessionId,
+            expectedWorkspace: row.workspacePath, operationId: crypto.randomUUID(), prompt: prompt.value, gitSummary: git.checked,
+            ...(reviewer.value && JSON.parse(reviewer.value)) });
+          if (!['queued', 'accepted'].includes(result?.result)) throw new Error(result?.reason || '无法确认派单');
+          feedback(result.result === 'queued' ? '已加入队列' : '派单已受理');
+          prompt.value = '';
+          await refresh();
+        } catch (error) { feedback(error.message); }
+        finally { send.disabled = false; }
+      };
+      dispatch.append(prompt, gitLabel, reviewer, send);
+      node.append(dispatch);
     }
     const options = el('div', 'actions');
     const primary = el('div', 'actions-main');
@@ -977,7 +1072,7 @@
   function renderUsage(target) {
     const quota = byId('usage');
     quota.replaceChildren();
-    quota.hidden = state.targets[target]?.readOnly === true;
+    quota.hidden = state.targets[target]?.readOnly === true && !state.targets[target].rateLimits;
     if (quota.hidden) return;
     const now = Date.now();
     quotaMinute = Math.floor(now / 60_000);
@@ -1002,33 +1097,28 @@
       quota.append(item);
       return;
     }
-    quota.setAttribute('aria-label', target === 'cage-claude' ? 'Claude 剩余额度' : 'Codex 剩余额度');
-    const limits = target === 'all' ? state.targets['101-codex']?.rateLimits ?? state.targets['win-codex']?.rateLimits
-      : state.targets[target]?.rateLimits;
-    const windows = limits?.windows;
-    const hasValues = ['5h', '7d'].some(period => Number.isFinite(windows?.[period]?.remainingPercent));
-    for (const period of ['5h', '7d']) {
-      const { remainingPercent: value, resetsAt } = windows?.[period] ?? {};
-      if (!Number.isFinite(value) && (hasValues || period !== '7d')) continue;
-      const remaining = Number.isFinite(value) ? Math.round(Math.max(0, Math.min(100, value))) : null;
-      const item = el('div', 'quota-pill');
-      item.title = remaining === null ? period + ' 暂无额度数据' : period + ' 剩余 ' + remaining + '%';
-      if (remaining !== null && Number.isFinite(resetsAt)) {
-        item.title += ' · ' + countdown(resetsAt < 1e12 ? resetsAt * 1000 : resetsAt, now) + '重置';
+    quota.setAttribute('aria-label', '剩余额度');
+    const endpoints = target === 'all' ? ['cage-claude', 'win-codex', '101-codex', 'win-antigravity'] : [target];
+    const names = { 'cage-claude': 'Claude', 'win-codex': 'Codex', '101-codex': '101', 'win-antigravity': 'AGY' };
+    for (const id of endpoints) {
+      if (!state.targets[id]) continue;
+      const periods = Object.entries(state.targets[id].rateLimits?.windows ?? {});
+      if (!periods.length) quota.append(el('span', 'quota-pill', names[id] + ' —'));
+      for (const [period, { remainingPercent, resetsAt }] of periods) {
+        if (!Number.isFinite(remainingPercent)) continue;
+        const label = names[id] + ' ' + period + ' ' + Math.round(remainingPercent) + '%';
+        const reset = Number.isFinite(resetsAt) ? ' · ' + countdown(resetsAt < 1e12 ? resetsAt * 1000 : resetsAt, now) : '';
+        const item = el('span', 'quota-ring' + (remainingPercent < 15 ? ' low' : ''), label + reset);
+        item.style.setProperty('--fill', remainingPercent + '%');
+        item.title = label + ' 剩余' + (reset ? reset + '重置' : '');
+        quota.append(item);
       }
-      const values = el('div', 'quota-values');
-      values.append(el('span', '', period), el('strong', '', remaining === null ? '—' : remaining + '%'));
-      const track = el('div', 'quota-track');
-      track.setAttribute('aria-hidden', 'true');
-      const fill = el('span', 'quota-fill');
-      fill.style.setProperty('--fill', (remaining ?? 0) + '%');
-      track.append(fill);
-      item.append(values, track);
-      quota.append(item);
     }
   }
 
   function render() {
+    document.title = Object.values(state.targets).some(row => row.sessions?.some(session => session.state === 'waiting_approval'))
+      ? '等老板确认 · Agent指挥中心' : 'Agent指挥中心';
     if (!state) return;
     const { prefs } = state;
     byId('pause').textContent = prefs.paused ? '恢复心跳' : '暂停心跳';

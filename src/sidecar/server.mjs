@@ -18,9 +18,12 @@ import { workspaceKey } from '../shared/state.mjs';
 import { cageTargets, dshTargets, optionalTargets } from '../shared/targets.mjs';
 import { cleanPairText, validHostId } from '../shared/pairing.mjs';
 import { antigravityCatalogTarget, createAntigravityCatalog } from './antigravity-catalog.mjs';
+import { readAntigravityQuota } from './antigravity-quota.mjs';
 import { cageAutoReadSources, createAutoRead, priorCageQuotaError, sendHostMessage } from './auto-read.mjs';
 import { listRunningConversations, readConversationInfo } from './conversation-title.mjs';
 import { createDispatchQueue } from './dispatch-queue.mjs';
+import { gitDispatchSummary, gitRunner } from './git-summary.mjs';
+import { reviewDispatch } from './review-dispatch.mjs';
 import { createHeartbeat } from './heartbeat.mjs';
 import { startHostProxy } from './host-proxy.mjs';
 import { bodyJson, isLoopbackHost, isLoopbackOrigin, listenLoopback, sendJson, tokenMatches } from './http.mjs';
@@ -102,6 +105,7 @@ export async function startSidecar({
     : id => readConversationInfo(id, { env }),
   lookupRunning = () => listRunningConversations({ env }),
   readAntigravity = createAntigravityCatalog({ env, clock }),
+  readAgyQuota = options => readAntigravityQuota({ ...options, env }),
   readDshUsage = options => readDshUsageSummary({ ...options, env }),
   remove = unlink, listen = server => server.listen({ host: '127.0.0.1', port })
 } = {}) {
@@ -129,6 +133,8 @@ export async function startSidecar({
   const hasHost = () => !independent || (companion?.expiresAt ?? 0) > clock();
   let usageInFlight;
   let usageCheckedAt = -Infinity;
+  let agyQuotaCheckedAt = -Infinity;
+  let agyQuota = null;
   let dshUsage = { balance: null, todayUsage: null, todayCalls: null, currency: 'CNY', source: 'local' };
 
   async function callHost(action, local, args, required = false) {
@@ -162,6 +168,12 @@ export async function startSidecar({
     }).catch(() => {}).finally(() => { usageInFlight = undefined; });
   }
 
+  function refreshAgyQuota(now) {
+    if (closing || now - agyQuotaCheckedAt < quotaPeriodMs) return;
+    agyQuotaCheckedAt = now;
+    void Promise.resolve().then(() => readAgyQuota({ now })).then(value => { agyQuota = value; }).catch(() => {});
+  }
+
   function save(name, value) {
     const pending = writes.catch(() => {}).then(() => write(path.join(directory, name), value));
     writes = pending;
@@ -171,7 +183,26 @@ export async function startSidecar({
   const commit = next => { state = next; return save('state.json', next); };
   const dispatchQueue = createDispatchQueue({ previous: savedQueue,
     save: value => save('dispatch-queue.json', value),
-    deliver: job => adapters[job.target].send(job.input),
+    async deliver(job) {
+      const adapter = adapters[job.target];
+      const key = job.target + ':' + job.sessionId;
+      const previousHead = preference(key).dispatchGitHead;
+      let git = {};
+      const runner = job.notice.gitSummary !== false && !job.notice.reviewOf && gitRunner(job.target, config);
+      if (runner) {
+        const observed = state.targets[job.target]?.catalog?.sessions?.find(row => row.sessionId === job.sessionId)
+          ?? state.targets[job.target]?.sessions?.find(row => row.sessionId === job.sessionId)
+          ?? await Promise.resolve().then(() => adapter.status?.(job.sessionId)).catch(() => null);
+        if (workspaceKey(job.target, observed?.workspacePath) === workspaceKey(job.target, job.input.expectedWorkspace)) {
+          git = await gitDispatchSummary(job.input.expectedWorkspace, previousHead, runner);
+        }
+      }
+      const result = await adapter.send({ ...job.input, ...(git.summary && {
+        prompt: job.input.prompt.slice(0, 124_000) + '\n\n[接续时的本地 Git 摘要]\n' + git.summary
+      }) });
+      if (result?.result === 'accepted' && git.head) job.notice.dispatchGitHead = git.head;
+      return result;
+    },
     accepted: ({ target, sessionId, result, source, notice }) => rememberDispatch({
       ...notice, target, sessionId, action: 'send', turnId: result.turnId,
       beforeTurnId: result.beforeTurnId, receipt: result.receipt
@@ -336,6 +367,10 @@ export async function startSidecar({
     const next = recordDispatch(state, { ...notice, mainSession }, at, primary);
     if (next === state) return Promise.resolve();
     const saved = updatePreference(key, prior => ({ ...prior, dispatchOperations: [...operations.slice(-127), operationId],
+      ...(notice.dispatchGitHead && { dispatchGitHead: notice.dispatchGitHead }),
+      ...(notice.reviewer && source && { dispatchReviews: { ...prior.dispatchReviews, [operationId]: notice.reviewer } }),
+      ...(notice.reviewOf && { reviewOf: notice.reviewOf, reviewRound: notice.reviewRound,
+        reviewParents: { ...prior.reviewParents, [operationId]: { key: notice.reviewParentKey, id: notice.reviewOf, round: notice.reviewRound } } }),
       ...(primary && { mainSession, latestDispatch: rank, returnError: null }) }));
     const committed = commit(next);
     if (primary && mainSession && !mainSession.title && mainSession.target === 'antigravity') {
@@ -427,6 +462,7 @@ export async function startSidecar({
     async probe({ reason, target: forcedTarget }) {
       refreshDshUsage();
       const now = clock();
+      if (readAntigravity()) refreshAgyQuota(now);
       const snapshots = await Promise.all(targets.map(async target => {
         const row = state.targets[target];
         if (row.retryAt > now && reason !== 'manual' && !(reason === 'action' && target === forcedTarget)) return null;
@@ -447,6 +483,30 @@ export async function startSidecar({
       await commit(next.state);
       autoRead.offer(next.transitions);
       if (!closing) void dispatchQueue.tick();
+      for (const event of next.transitions) {
+        const id = event.source?.operationId;
+        const key = event.target + ':' + event.sessionId;
+        const reviewParent = preference(key).reviewParents?.[id];
+        if (event.kind === 'completed' && reviewParent?.key) {
+          await updatePreference(reviewParent.key, prior => prior.reviewRecord?.id === reviewParent.id
+            && prior.reviewRecord.round === reviewParent.round ? { ...prior, reviewNotice: '交叉审查已回推，等待分诊',
+              reviewRecord: { ...prior.reviewRecord, status: 'ready' } } : prior);
+        }
+        const reviewer = preference(key).dispatchReviews?.[id];
+        const row = state.targets[event.target]?.sessions?.find(session => session.sessionId === event.sessionId);
+        if (event.kind !== 'completed' || !reviewer || !row?.workspacePath || closing) continue;
+        const job = reviewDispatch({ operationId: id, reviewedTitle: row.title, reviewedWorkspace: row.workspacePath,
+          reviewers: reviewer, parent: event.source });
+        if (!job) continue;
+        job.notice.reviewParentKey = key;
+        await updatePreference(key, prior => ({ ...prior, reviewNotice: '已安排交叉审查',
+          reviewRecord: { id, round: 1, status: 'pending', reviewer, origin: event.source, title: row.title, workspace: row.workspacePath },
+          dispatchReviews: Object.fromEntries(Object.entries(prior.dispatchReviews ?? {}).filter(([operation]) => operation !== id))
+        }));
+        void dispatchQueue.enqueue(job).then(result => {
+          if (result.result === 'not_sent') return updatePreference(key, prior => ({ ...prior, reviewNotice: '交叉审查未受理' }));
+        }).catch(() => {});
+      }
       if (prefs.notifications && next.transitions.length) {
         try { notify(next.transitions.filter(event => !event.source)); } catch { /* notifications are optional */ }
       }
@@ -470,7 +530,12 @@ export async function startSidecar({
       target, { ...state.targets[target], rateLimits: latestQuota(state, target, now) }
     ]));
     const localCatalog = readAntigravity({ fresh: refreshCatalog });
-    if (localCatalog) visibleTargets[antigravityCatalogTarget] = localCatalog;
+    if (localCatalog || visibleTargets[antigravityCatalogTarget]) {
+      const acp = visibleTargets[antigravityCatalogTarget];
+      visibleTargets[antigravityCatalogTarget] = { ...localCatalog, ...acp, readOnly: !acp,
+        catalog: acp?.catalog ?? localCatalog?.catalog,
+        ...(agyQuota && now - Date.parse(agyQuota.sampledAt) < quotaPeriodMs * 2 && { rateLimits: agyQuota }) };
+    }
     const currentInitiator = Object.values(prefs.sessions).reduce((latest, row) => row?.mainSession
       && (!latest || compareDispatch(dispatchRank(row.mainSession), dispatchRank(latest)) > 0) ? row.mainSession : latest, null);
     const visiblePrefs = { ...prefs, sessions: Object.fromEntries(Object.entries(prefs.sessions).map(([key, pref]) => [
@@ -530,6 +595,7 @@ export async function startSidecar({
     const dispatchStartedAt = clock();
     const result = await adapters[target].create({
       workspacePath, title, ...(prompt !== undefined && { prompt: operationId ? '[AGY_BRIDGE_OP:' + operationId + ']\n' + prompt : prompt }),
+      ...(target === antigravityCatalogTarget && operationId && { operationId }),
       ...(thinking && { thinking }), ...(model && { model })
     });
     if (result.result !== 'created') {
@@ -615,7 +681,9 @@ export async function startSidecar({
         } else companion = { port: peer.port, token: peer.token, expiresAt: clock() + 15_000 };
         return answer(200, { ok: true });
       }
-      const internal = ['/api/nudge', '/api/catalog', '/api/origin-dispatch', '/api/dispatch-queue'].includes(url.pathname);
+      const queueViaUi = url.pathname === '/api/dispatch-queue' && !request.headers['x-bridge-token']
+        && (fromDashboard || relayed || (uiToken && tokenMatches(request.headers['x-sidecar-token'], uiToken)));
+      const internal = !queueViaUi && ['/api/nudge', '/api/catalog', '/api/origin-dispatch', '/api/dispatch-queue', '/api/origin-answer', '/api/acp'].includes(url.pathname);
       if (internal && !tokenMatches(request.headers['x-bridge-token'], nudgeToken)) return answer(401, { error: 'invalid_token' });
       if (!internal && !fromDashboard && !relayed && (dashboardListener || independent
           || (uiToken && !tokenMatches(request.headers['x-sidecar-token'], uiToken)))) {
@@ -658,11 +726,62 @@ export async function startSidecar({
         return answer(200, { messages, truncated: page.pageTruncated });
       }
       if (request.method !== 'POST') return answer(404, { error: 'not_found' });
-      const body = await bodyJson(request, url.pathname === '/api/dispatch-queue' ? 800 * 1024 : undefined);
+      const body = await bodyJson(request, ['/api/dispatch-queue', '/api/acp'].includes(url.pathname) ? 800 * 1024 : undefined);
       if (!object(body)) return answer(400, { error: 'invalid_json' });
+      if (url.pathname === '/api/acp') {
+        const target = antigravityCatalogTarget;
+        const adapter = adapters[target];
+        if (!adapter || body.target !== target) return answer(200, { result: 'not_sent', reason: 'antigravity_acp_unavailable' });
+        if (body.action === 'status' && isSession(body.sessionId)) return answer(200, await adapter.status(body.sessionId) ?? {});
+        if (body.action === 'read' && isSession(body.sessionId)) {
+          const limit = Number.isInteger(body.limit) && body.limit >= 1 && body.limit <= 20 ? body.limit : 3;
+          const maxChars = Number.isInteger(body.maxChars) && body.maxChars >= 1 && body.maxChars <= 24_000 ? body.maxChars : 12_000;
+          return answer(200, await adapter.read(body.sessionId, { limit, maxChars }));
+        }
+        if (body.action !== 'create' || !workspaceKey(target, body.workspacePath) || !isSession(body.title)
+            || (body.prompt !== undefined && (typeof body.prompt !== 'string' || body.prompt.length > 128_000))) {
+          return answer(400, { error: 'invalid_acp_request' });
+        }
+        const origin = body.proof === undefined ? null : await verifyOrigin(body.proof);
+        if (body.proof !== undefined && !origin) return answer(200, { result: 'not_sent', reason: 'cage_origin_unavailable' });
+        const source = origin ? { ...origin, target: 'cage-claude' }
+          : validHostId(body.conversationId) ? { target: 'antigravity', sessionId: body.conversationId } : null;
+        const operationId = randomUUID();
+        const result = await adapter.create({ workspacePath: body.workspacePath, title: body.title, prompt: body.prompt, operationId });
+        if (result.promptDelivery?.result === 'accepted') {
+          await rememberDispatch({ action: 'create', target, sessionId: result.sessionId, workspacePath: result.workspacePath,
+            tracking: true, operationId, turnId: result.promptDelivery.turnId, autoReadOnFinish: body.autoReadOnFinish }, source);
+        }
+        heartbeat.nudge(target);
+        return answer(200, origin && body.autoReadOnFinish !== false && result.promptDelivery?.result === 'accepted'
+          ? { ...result, returnToOrigin: 'registered' } : result);
+      }
+      if (['/api/answer', '/api/origin-answer'].includes(url.pathname)) {
+        const { target, sessionId, questionId, optionId } = body;
+        if (!isTarget(target) || !isSession(sessionId) || !isSession(questionId) || !isSession(optionId)) {
+          return answer(400, { error: 'invalid_answer' });
+        }
+        const adapter = adapters[target];
+        const pending = await adapter.pendingQuestion?.(sessionId);
+        if (!pending || pending.id !== questionId || !pending.options.some(option => option.id === optionId)) {
+          return answer(409, { error: 'question_already_changed' });
+        }
+        if (url.pathname === '/api/origin-answer') {
+          const origin = await verifyOrigin(body.proof);
+          const owner = preference(target + ':' + sessionId).mainSession;
+          if (!origin || owner?.target !== 'cage-claude' || owner.sessionId !== origin.sessionId || pending.kind !== 'question') {
+            return answer(403, { error: 'human_answer_required' });
+          }
+        }
+        if (!await adapter.answerQuestion?.(sessionId, questionId, optionId)) {
+          return answer(409, { error: 'question_already_changed' });
+        }
+        heartbeat.nudge(target);
+        return answer(200, { ok: true });
+      }
       if (url.pathname === '/api/dispatch-queue') {
         const { target, sessionId, expectedWorkspace, operationId, prompt, model, thinking, proof,
-          conversationId, projectId, dispatchStartedAt, autoReadOnFinish } = body;
+          conversationId, projectId, dispatchStartedAt, autoReadOnFinish, gitSummary, reviewTarget, reviewSessionId, reviewWorkspace } = body;
         if (!isTarget(target) || !adapters[target]?.send || !isSession(sessionId) || !validOperationId(operationId)
             || !workspaceKey(target, expectedWorkspace) || typeof prompt !== 'string' || !prompt.trim() || prompt.length > 128_000
             || invalidHostIds(body) || (model !== undefined && (typeof model !== 'string' || model.length > 128))
@@ -672,14 +791,21 @@ export async function startSidecar({
         const destination = proof === undefined ? undefined : await verifyOrigin(proof);
         if (proof !== undefined && !destination) return answer(200, { result: 'not_sent', reason: 'cage_origin_unavailable' });
         const source = destination ? { ...destination, target: 'cage-claude' }
+          : queueViaUi ? preference(target + ':' + sessionId).mainSession ?? null
           : validHostId(conversationId) ? { target: 'antigravity', sessionId: conversationId, projectId } : null;
+        const reviewer = reviewTarget === undefined ? undefined
+          : { target: reviewTarget, sessionId: reviewSessionId, workspacePath: reviewWorkspace };
+        if (reviewer && (!source || !adapters[reviewer.target]?.send || !isSession(reviewer.sessionId)
+            || !workspaceKey(reviewer.target, reviewer.workspacePath) || reviewer.target === target && reviewer.sessionId === sessionId)) {
+          return answer(200, { result: 'not_sent', reason: 'invalid_review_target' });
+        }
         const result = await dispatchQueue.enqueue({ target, source,
           input: { sessionId, expectedWorkspace, operationId, prompt, model, thinking, mode: 'queue' },
-          notice: { operationId, workspacePath: expectedWorkspace, dispatchStartedAt, autoReadOnFinish }
+          notice: { operationId, workspacePath: expectedWorkspace, dispatchStartedAt, autoReadOnFinish, gitSummary, reviewer }
         });
         heartbeat.nudge(target);
-        return answer(200, destination && autoReadOnFinish !== false && result.result === 'accepted'
-          ? { ...result, returnToOrigin: 'registered' } : result);
+        return answer(200, result.result === 'accepted' && body.fromCage === true && autoReadOnFinish !== false
+          ? { ...result, returnToOrigin: destination ? 'registered' : 'unavailable' } : result);
       }
       if (url.pathname === '/api/dispatch-queue/edit') {
         if (!validOperationId(body.operationId) || !['cancel', 'up', 'down'].includes(body.action)) {
@@ -687,6 +813,29 @@ export async function startSidecar({
         }
         const changed = await dispatchQueue.edit(body.operationId, body.action);
         return answer(changed ? 200 : 409, changed ? view(relayed) : { error: 'queue_already_changed' });
+      }
+      if (url.pathname === '/api/review-triage') {
+        if (!isTarget(body.target) || !isSession(body.sessionId) || !['accept', 'dismiss', 'recheck'].includes(body.choice)) {
+          return answer(400, { error: 'invalid_review_triage' });
+        }
+        const key = body.target + ':' + body.sessionId;
+        const current = preference(key).reviewRecord;
+        if (current?.id !== body.operationId || current?.status !== 'ready' || body.choice === 'recheck' && current.round >= 2) {
+          return answer(409, { error: 'review_already_changed' });
+        }
+        const recheck = body.choice === 'recheck';
+        const next = { ...current, status: recheck ? 'pending' : 'triaged', choice: body.choice,
+          round: current.round + Number(recheck) };
+        await updatePreference(key, prior => ({ ...prior, reviewRecord: next,
+          reviewNotice: { accept: '已采纳审查结果', dismiss: '已驳回审查结果', recheck: '已安排第二轮交叉审查' }[body.choice] }));
+        if (recheck) {
+          const job = reviewDispatch({ operationId: current.id, reviewedTitle: current.title, reviewedWorkspace: current.workspace,
+            reviewers: current.reviewer, parent: current.origin, stage: next.round });
+          job.notice.reviewParentKey = key;
+          const result = await dispatchQueue.enqueue(job);
+          if (result.result === 'not_sent') return answer(409, { error: result.reason });
+        }
+        return answer(200, view(relayed));
       }
       if (url.pathname === '/api/cage-quota/reset') {
         if (!fromDashboard && !relayed && !(uiToken && tokenMatches(request.headers['x-sidecar-token'], uiToken))) {
@@ -822,6 +971,7 @@ export async function startSidecar({
       const httpClosed = [server, browserServer].filter(Boolean).map(listener =>
         new Promise(resolve => listener.close(resolve)));
       await Promise.allSettled([stopped, ...httpClosed, deliveries, dispatchQueue.close()]);
+      await Promise.allSettled(Object.values(adapters).map(adapter => adapter.close?.()));
       await writes.catch(() => {});
       const runtime = await load(runtimeName);
       if (runtime?.nudgeToken === nudgeToken) await remove(path.join(directory, runtimeName)).catch(() => {});

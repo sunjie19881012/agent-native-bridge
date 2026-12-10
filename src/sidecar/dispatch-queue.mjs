@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
 
 const belongs = (left, right) => left.target === right.target && left.sessionId === right.sessionId;
-const fingerprint = (target, input, source) => createHash('sha256')
-  .update(JSON.stringify([target, input, source?.target, source?.sessionId])).digest('hex');
+const fingerprint = (target, input, source, notice) => createHash('sha256')
+  .update(JSON.stringify([target, input, source?.target, source?.sessionId,
+    notice?.reviewer, notice?.gitSummary, notice?.autoReadOnFinish])).digest('hex');
 const resultFor = job => job.result ?? { result: 'queued', operationId: job.operationId };
 
 export function createDispatchQueue({ previous, save, deliver, accepted }) {
@@ -55,7 +56,7 @@ export function createDispatchQueue({ previous, save, deliver, accepted }) {
 
   return {
     async enqueue({ target, input, source, notice }) {
-      const signature = fingerprint(target, input, source);
+      const signature = fingerprint(target, input, source, notice);
       const prior = jobs.find(row => row.operationId === input.operationId);
       if (prior) return prior.signature === signature ? resultFor(prior)
         : { result: 'not_sent', reason: 'operation_id_conflict' };

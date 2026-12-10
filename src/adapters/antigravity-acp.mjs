@@ -1,0 +1,194 @@
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { createInterface } from 'node:readline';
+import { nativeRpc } from '../shared/rpc.mjs';
+import { workspaceKey } from '../shared/state.mjs';
+import { BridgeError, notSent } from '../shared/errors.mjs';
+import { formatConversation, publicMessage, redact } from '../shared/conversation.mjs';
+import { workspaceProjects } from '../shared/creation.mjs';
+
+const target = 'win-antigravity';
+
+export async function openAntigravityAcp(program, onEvent, onClose, start = spawn) {
+  const child = start(program, ['acp', '--stdio'], { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
+  const send = (message, callback) => child.stdin.write(JSON.stringify(message) + '\n', callback);
+  const rpc = nativeRpc(send, 12_000, onEvent);
+  const lines = createInterface({ input: child.stdout });
+  lines.on('line', line => { try { rpc.receive(JSON.parse(line)); } catch { /* ignore non-protocol banners */ } });
+  let disconnected = false;
+  function dispose() {
+    if (disconnected) return;
+    disconnected = true;
+    rpc.disconnect();
+    onClose();
+  }
+  child.on('error', dispose);
+  child.on('exit', dispose);
+  child.stdin.on('error', dispose);
+  const close = () => { child.stdin.end(); child.kill(); dispose(); };
+  try {
+    const setup = await rpc.request('initialize', { protocolVersion: 1, clientCapabilities: {} });
+    return { ...rpc, close, load: setup?.agentCapabilities?.loadSession === true,
+      respond: (id, result) => send({ jsonrpc: '2.0', id, result }),
+      reject: id => send({ jsonrpc: '2.0', id, error: { code: -32601, message: 'Unsupported ACP client request' } }) };
+  } catch (error) {
+    close();
+    throw error;
+  }
+}
+
+export class AntigravityAcp {
+  constructor({ program, catalog, open = openAntigravityAcp, clock = Date.now }) {
+    Object.assign(this, { program, catalog, open, clock });
+    this.rows = new Map();
+    this.operations = new Set();
+  }
+
+  async connection() {
+    this.client ??= this.open(this.program, message => this.event(message), () => {
+      this.client = undefined;
+      for (const row of this.rows.values()) {
+        row.loading = null;
+        row.prompt = null;
+        row.question = null;
+        if (row.state === 'active' || row.state === 'waiting_approval') this.finish(row, 'failed');
+      }
+    }).catch(error => { this.client = undefined; throw error; });
+    return this.client;
+  }
+
+  event({ method, params, id }) {
+    const row = this.rows.get(params?.sessionId);
+    if (method === 'session/update') {
+      const update = params.update;
+      if (!row || !row.latestTurn || !update) return;
+      if (update.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
+        row.reply = (row.reply + update.content.text).slice(0, 128_000);
+      }
+      if (update.sessionUpdate === 'tool_call' && !row.loading) row.runtime.stage = redact(String(update.title ?? '调用工具')).slice(0, 120);
+      const usage = update.usage;
+      if (Number.isFinite(usage?.totalTokens)) row.runtime.tokens = usage.totalTokens;
+      return;
+    }
+    if (id == null) return;
+    if (method === 'session/request_permission' && row?.state === 'active') {
+      const options = (params.options ?? []).filter(option => typeof option.optionId === 'string')
+        .map(option => ({ id: option.optionId, label: redact(String(option.name)).slice(0, 120) }));
+      if (options.length) {
+        row.question = { id: String(id), nativeId: id, kind: 'approval', options,
+          summary: redact(String(params.toolCall?.title ?? 'Antigravity 工具审批')).slice(0, 200) };
+        row.state = 'waiting_approval';
+        return;
+      }
+    }
+    void this.connection().then(client => client.reject(id)).catch(() => {});
+  }
+
+  history() { return this.catalog({ fresh: true })?.catalog?.sessions ?? []; }
+  all() {
+    return [...new Map([...this.history().map(row => [row.sessionId, row]), ...this.rows]).values()];
+  }
+  projection(row) {
+    const { target, sessionId, workspacePath, title, state, updatedAt, latestTurn, runtime, question } = row;
+    const pending = question && { id: question.id, kind: question.kind, options: question.options, summary: question.summary };
+    return { target, sessionId, workspacePath, title, state, updatedAt, ...(latestTurn && { latestTurn }),
+      ...(runtime && { runtime }), ...(pending && { question: pending }),
+      ...(['active', 'waiting_approval'].includes(state) && latestTurn && { activeTurnId: latestTurn.id }) };
+  }
+  async list(limit = 30) { return this.all().slice(0, limit).map(row => this.projection(row)); }
+  async heartbeat() { const sessions = await this.list(100); return { sessions, catalog: sessions }; }
+  async status(id) { const row = this.rows.get(id) ?? this.history().find(row => row.sessionId === id); return row && this.projection(row); }
+  async projects() { return workspaceProjects(target, this.all().map(row => ({ path: row.workspacePath }))); }
+  pendingQuestion(id) { return this.projection(this.rows.get(id) ?? {}).question; }
+  async answerQuestion(id, questionId, optionId) {
+    const row = this.rows.get(id);
+    const pending = row?.question;
+    if (pending?.id !== questionId || !pending.options.some(option => option.id === optionId)) return false;
+    const client = await this.connection();
+    if (row.question !== pending) return false;
+    client.respond(pending.nativeId, { outcome: { outcome: 'selected', optionId } });
+    row.question = null;
+    row.state = 'active';
+    return true;
+  }
+
+  newRow(sessionId, workspacePath, title) {
+    const row = { target, sessionId, workspacePath, title, state: 'idle', messages: [], updatedAt: new Date(this.clock()).toISOString() };
+    this.rows.set(sessionId, row);
+    return row;
+  }
+
+  async create({ workspacePath, title, prompt, operationId = randomUUID() }) {
+    if (!workspaceKey(target, workspacePath)) return notSent('workspace_not_found');
+    const client = await this.connection();
+    const reply = await client.request('session/new', { cwd: workspacePath, mcpServers: [] });
+    if (typeof reply?.sessionId !== 'string') throw new BridgeError('INVALID_NATIVE_RESPONSE', 'Antigravity 未返回会话编号。');
+    const row = this.newRow(reply.sessionId, workspacePath, title);
+    row.loading = Promise.resolve();
+    return { result: 'created', sessionId: row.sessionId, workspacePath, title, ...(prompt && {
+      promptDelivery: this.startPrompt(client, row, prompt, operationId)
+    }) };
+  }
+
+  async send({ sessionId, expectedWorkspace, prompt, operationId, mode }) {
+    const existing = this.rows.get(sessionId);
+    const descriptor = existing ?? this.history().find(row => row.sessionId === sessionId);
+    const workspace = workspaceKey(target, expectedWorkspace);
+    if (!workspace || workspace !== workspaceKey(target, descriptor?.workspacePath)) return notSent('session_identity_mismatch');
+    if (descriptor.state === 'active' || descriptor.state === 'waiting_approval') return notSent('queue_waiting_for_idle');
+    if (descriptor.state !== 'idle' || mode === 'steer') return notSent('state_changed_before_send');
+    if (this.operations.has(operationId)) return notSent('duplicate_send');
+    const client = await this.connection();
+    if (!existing && !client.load) return notSent('antigravity_session_read_only');
+    const row = this.rows.get(sessionId) ?? this.newRow(sessionId, descriptor.workspacePath, descriptor.title);
+    if (!row.loading) {
+      if (!client.load) return notSent('antigravity_session_read_only');
+      row.loading = client.request('session/load', { sessionId, cwd: row.workspacePath, mcpServers: [] }).catch(error => {
+        row.loading = null;
+        throw error;
+      });
+    }
+    try { await row.loading; } catch { return notSent('antigravity_session_load_failed'); }
+    if (row.state !== 'idle') return notSent('queue_waiting_for_idle');
+    if (this.operations.has(operationId)) return notSent('duplicate_send');
+    return this.startPrompt(client, row, prompt, operationId);
+  }
+
+  startPrompt(client, row, prompt, operationId) {
+    this.operations.add(operationId);
+    const id = operationId;
+    const text = '[AGY_BRIDGE_OP:' + operationId + ']\n' + prompt;
+    const user = publicMessage({ turnId: id, item: { id: id + '-user', type: 'userMessage', content: [{ type: 'text', text }] } });
+    if (user) row.messages.push(user);
+    row.latestTurn = { id, status: 'inProgress' };
+    row.runtime = { stage: '处理中', startedAt: this.clock() };
+    row.state = 'active';
+    row.reply = '';
+    row.prompt = client.request('session/prompt', { sessionId: row.sessionId, prompt: [{ type: 'text', text }] }, { timeoutMs: 60 * 60_000 })
+      .then(answer => this.finish(row, answer?.stopReason === 'cancelled' ? 'interrupted' : 'completed'))
+      .catch(() => this.finish(row, 'failed'));
+    return { result: 'accepted', sessionId: row.sessionId, turnId: id, operationId };
+  }
+
+  finish(row, status) {
+    if (!row.latestTurn || row.latestTurn.status !== 'inProgress') return;
+    const { id } = row.latestTurn;
+    const message = publicMessage({ turnId: id, item: { id: id + '-assistant', type: 'agentMessage', phase: 'final_answer', text: row.reply } });
+    if (message) row.messages.push(message);
+    row.messages = row.messages.slice(-120);
+    row.latestTurn = { id, status };
+    row.state = 'idle';
+    row.question = null;
+    row.runtime = { ...row.runtime, stage: status === 'completed' ? '已完成' : '已结束', endedAt: this.clock() };
+    row.updatedAt = new Date(this.clock()).toISOString();
+  }
+
+  async read(sessionId, { limit = 3, maxChars = 12_000, turnId } = {}) {
+    const row = this.rows.get(sessionId);
+    const descriptor = row ?? this.history().find(item => item.sessionId === sessionId);
+    const messages = (row?.messages ?? []).filter(message => !turnId || message.turnId === turnId).slice(-limit).reverse();
+    return formatConversation({ target, sessionId, workspacePath: descriptor?.workspacePath, messages }, maxChars);
+  }
+
+  async close() { const client = await this.client?.catch(() => null); client?.close(); }
+}

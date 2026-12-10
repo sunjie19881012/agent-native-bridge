@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { publicMessage, redact } from '../shared/conversation.mjs';
 import { matchesWorkspace } from '../shared/creation.mjs';
 import { validHostId } from '../shared/pairing.mjs';
-import { codexTargets, dshTargets } from '../shared/targets.mjs';
+import { antigravityTarget, codexTargets, dshTargets } from '../shared/targets.mjs';
 import { originTrackingMs } from './snapshot.mjs';
 export { validHostId };
 
@@ -22,7 +22,7 @@ const cageErrors = {
   CAGE_FORBIDDEN: '目标会话无权接收回推',
   CAGE_AUTH_FAILED: 'Cage 桥接凭据不可用'
 };
-export const cageAutoReadSources = [...codexTargets, ...dshTargets];
+export const cageAutoReadSources = [...codexTargets, ...dshTargets, antigravityTarget];
 const maxChars = 4000;
 const terminalLabels = { completed: '已完成', failed: '执行失败', interrupted: '已中断' };
 export function sendHostMessage(conversationId, message, { projectId, env = process.env, exec = execFile } = {}) {

@@ -45,6 +45,14 @@ function time(value) {
 export function sessionView(target, thread, latest, approvalPending = false) {
   const { state, activeFlags } = normalizeState(thread.status, latest, approvalPending);
   const busy = ['active', 'waiting_approval', 'paused'].includes(state);
+  const model = latest?.model ?? thread.model;
+  const thinking = latest?.reasoningEffort ?? thread.reasoningEffort;
+  const startedAt = time(latest?.startedAt);
+  const endedAt = time(latest?.completedAt);
+  const tokens = latest?.usage?.totalTokens ?? latest?.tokenUsage?.totalTokens;
+  const runtime = { ...(typeof model === 'string' && { model }), ...(typeof thinking === 'string' && { thinking }),
+    ...(Number.isFinite(tokens) && tokens >= 0 && { tokens }), ...(startedAt && { startedAt: Date.parse(startedAt) }),
+    ...(endedAt && { endedAt: Date.parse(endedAt) }), ...(state === 'waiting_approval' && { stage: '等确认' }) };
   return {
     target,
     sessionId: thread.id,
@@ -53,7 +61,7 @@ export function sessionView(target, thread, latest, approvalPending = false) {
     state,
     activeTurnId: busy ? (latest?.status === 'inProgress' ? latest.id : thread.activeTurnId) ?? null : null,
     activeFlags,
-    updatedAt: time(thread.updatedAt)
+    updatedAt: time(thread.updatedAt), ...(Object.keys(runtime).length > 0 && { runtime })
   };
 }
 

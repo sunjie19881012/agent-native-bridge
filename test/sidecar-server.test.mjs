@@ -39,6 +39,29 @@ function endpointRequest(app, method, route, value, headers = {}) {
   });
 }
 
+test('authenticated sidecar queue edits and native question choices reach only the intended session', async t => {
+  const choices = [];
+  const f = await fixture(t, {}, undefined, { adapterMethods: { [target]: {
+    send: async () => ({ result: 'not_sent', reason: 'queue_waiting_for_idle' }),
+    pendingQuestion: session => session === id ? { id: 'question', kind: 'approval', options: [{ id: 'decline' }] } : null,
+    answerQuestion: (...args) => { choices.push(args); return true; }
+  } } });
+  const { app, files } = f;
+  const headers = { 'X-Bridge-Token': files.get(runtimeName).nudgeToken };
+  const dispatch = { target, sessionId: id, operationId: 'queue-fixture', prompt: 'example', expectedWorkspace: '/mock' };
+  assert.equal((await endpointRequest(app, 'POST', '/api/dispatch-queue', dispatch, headers)).body.result, 'queued');
+  const sidecar = await endpointRequest(app, 'GET', '/api/state');
+  assert.equal(sidecar.body.dispatchQueue[0].position, 1);
+  assert.equal((await endpointRequest(app, 'POST', '/api/dispatch-queue/edit', {
+    operationId: dispatch.operationId, action: 'cancel'
+  })).status, 200);
+  const input = { target, sessionId: id, questionId: 'question', optionId: 'decline' };
+  assert.equal((await endpointRequest(app, 'POST', '/api/origin-answer', input, headers)).status, 403);
+  assert.equal((await endpointRequest(app, 'POST', '/api/answer', { ...input, optionId: 'wrong' })).status, 409);
+  assert.equal((await endpointRequest(app, 'POST', '/api/answer', input)).status, 200);
+  assert.deepEqual(choices, [[id, 'question', 'decline']]);
+});
+
 async function fixture(t, saved = {}, configuredDsh, {
   env = {}, sendMessage, readPage, sidecar, lookupTitle, lookupConversation, lookupRunning,
   readDshUsage = async () => null, adapterMethods = {}, mode
@@ -1309,12 +1332,12 @@ test('顶栏跟随目标显示有效 Codex 窗口和重置时间，DSH 按余额
   const f = await panelFixture(snapshot, '', { now: () => now });
   const quota = () => f.get('usage').children;
   const select = name => f.get('target-tabs').children.find(node => node.textContent === name).events.click();
-  assert.deepEqual(quota().map(node => node.textContent), ['7d66%']);
-  assert.equal(quota()[0].title, '7d 剩余 66% · 约 2天5小时 后重置');
+  assert.deepEqual(quota().map(node => node.textContent), ['Codex 7d 66% · 约 2天5小时 后']);
+  assert.equal(quota()[0].title, 'Codex 7d 66% 剩余 · 约 2天5小时 后重置');
   now += 3600_000;
   await f.timer.poll();
   await flush();
-  assert.equal(quota()[0].title, '7d 剩余 66% · 约 2天4小时 后重置');
+  assert.equal(quota()[0].title, 'Codex 7d 66% 剩余 · 约 2天4小时 后重置');
   select(dsh);
   assert.deepEqual(quota().map(node => node.textContent), ['谷价 1×', '$0.00']);
   assert.match(quota()[0].className, /quota-tier-valley/);
@@ -1331,7 +1354,7 @@ test('顶栏跟随目标显示有效 Codex 窗口和重置时间，DSH 按余额
   assert.equal(quota()[1].textContent, '本地账本 —');
   f.update({ ...snapshot, targets: { [codex]: panelTarget([]), [dsh]: panelTarget([]) } });
   select(codex);
-  assert.deepEqual(quota().map(node => node.textContent), ['7d—']);
+  assert.deepEqual(quota().map(node => node.textContent), ['Codex —']);
 });
 
 test('新建面板联动模型和思考强度，可手动输入，默认值省略且失败保留选择', async () => {

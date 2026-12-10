@@ -10,12 +10,13 @@ import { thinkingLevels } from '../shared/creation.mjs';
 import { BridgeError, errorDetails } from '../shared/errors.mjs';
 import { cachedCatalog, postSidecar, readLocalJson } from '../shared/bridge-cache.mjs';
 import { latestQuota } from '../sidecar/snapshot.mjs';
-import { cageTargets, optionalTargets, toolTargets } from '../shared/targets.mjs';
+import { antigravityTarget, cageTargets, optionalTargets, toolTargets } from '../shared/targets.mjs';
 import { cageNotConfigured } from '../adapters/cage-claude.mjs';
 import { validHostId } from '../shared/pairing.mjs';
 
 const versions = ['2025-11-25', '2025-03-26', '2024-11-05'];
-const unconfigured = id => cageTargets.includes(id) ? cageNotConfigured() : new BridgeError('DSH_NOT_CONFIGURED', '该 DSH 目标未配置。');
+const unconfigured = id => id === antigravityTarget ? new BridgeError('ACP_NOT_AVAILABLE', '本机 Antigravity ACP 不可用。')
+  : cageTargets.includes(id) ? cageNotConfigured() : new BridgeError('DSH_NOT_CONFIGURED', '该 DSH 目标未配置。');
 const text = maxLength => ({ type: 'string', minLength: 1, maxLength });
 const number = (maximum, defaultValue) => ({ type: 'integer', minimum: 1, maximum, default: defaultValue });
 const sessionId = text(200);
@@ -37,11 +38,16 @@ function defineTools(targetNames, autoWake, cageOriginStdin) {
       fresh: { type: 'boolean' }, limit: number(100, 30)
     }, [], true),
     toolDefinition('bridge_status', '实时查看指定会话状态、当前轮次和待审批标记。', session, sessionKeys, true),
+    ...(cageOriginStdin ? [toolDefinition('bridge_answer', '用已认证的发起会话回复同轮的原生问题。权限审批由用户在界面处理。', {
+      ...session, questionId: text(200), optionId: text(200)
+    }, [...sessionKeys, 'questionId', 'optionId'], false)] : []),
     toolDefinition('bridge_read', '分页读取原会话的公开问答。派发回执未知时，用 operationId 核对历史。', {
       ...session, cursor: text(16_384), limit: number(20, 3), maxChars: number(24_000, 12_000)
     }, sessionKeys, true),
     toolDefinition('bridge_send', '向现有原生会话提交一次消息。收到 unknown 时先核对原会话。', {
       ...writeSession, prompt: text(128_000), ...overrides,
+      gitSummary: { type: 'boolean', description: '追加派单时附上目标仓库的 Git 摘要，默认开启。' },
+      reviewTarget: target, reviewSessionId: sessionId, reviewWorkspace: text(4096),
       mode: { type: 'string', enum: ['queue', 'steer'], default: 'queue' },
       operationId: { ...text(128), pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$' },
       ...(autoWake && { notifyOnFinish: { type: 'boolean' } }),
@@ -91,6 +97,11 @@ export function createToolInvoker(adapters, {
     if (!(await readLocalJson('sidecar-runtime.json'))?.dispatchQueue) return undefined;
     return await post('/api/dispatch-queue', body, { timeoutMs: 30_000, json: true }) ||
       { result: 'unknown', reason: 'queue_receipt_unknown', operationId: body.operationId };
+  } : undefined,
+  acpDispatch = post === postSidecar ? async body => {
+    if (!(await readLocalJson('sidecar-runtime.json'))?.dispatchQueue) return undefined;
+    return await post('/api/acp', body, { timeoutMs: 30_000, json: true }) ||
+      { result: 'unknown', reason: 'acp_sidecar_unavailable' };
   } : undefined
 } = {}) {
   const recentSends = new Map();
@@ -161,7 +172,7 @@ export function createToolInvoker(adapters, {
     const mode = args.mode ?? 'queue';
     if (mode === 'queue' && queueDispatch) {
       const queued = await queueDispatch({ ...args, ...host, operationId, dispatchStartedAt,
-        ...(hasCageOrigin && { proof: cageOrigin }) });
+        fromCage: cageOrigin !== undefined, ...(hasCageOrigin && { proof: cageOrigin }) });
       if (queued !== undefined) return queued;
     }
     const now = clock();
@@ -219,6 +230,15 @@ export function createToolInvoker(adapters, {
   return async function invokeTool(name, args) {
     if (excludedTargets.has(args.target)) {
       throw new BridgeError('TARGET_EXCLUDED', '当前 MCP 实例禁止访问该目标。');
+    }
+    if (name === 'bridge_answer') {
+      const ok = hasCageOrigin && await originRequest('/api/origin-answer', { ...args, proof: cageOrigin });
+      return ok ? { result: 'answered' } : { result: 'not_sent', reason: 'answer_not_available' };
+    }
+    if (args.target === antigravityTarget && acpDispatch && ['bridge_create', 'bridge_status', 'bridge_read'].includes(name)) {
+      const result = await acpDispatch({ action: name.slice('bridge_'.length), ...args, ...host,
+        ...(hasCageOrigin && { proof: cageOrigin }) });
+      if (result !== undefined) return result;
     }
     if (name === 'bridge_list') return list(args);
     const adapter = adapters[args.target];
@@ -380,6 +400,7 @@ export async function serve(adapters, {
     task.then(() => tasks.delete(task), () => tasks.delete(task));
   }
   await Promise.all(tasks);
+  await Promise.allSettled(Object.values(adapters).map(adapter => adapter.close?.()));
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
