@@ -125,7 +125,10 @@ test('two Cage initiators receive only their own dispatch, independently of the 
   await refresh();
   await waitForCount(4);
   assert.equal(deliveries[3].sessionId, 'claude-two');
-  assert.equal((await invoke(null)('bridge_send', args('personal'))).returnToOrigin, 'unavailable');
+  const personal = await invoke(null)('bridge_send', args('personal'));
+  assert.equal(personal.returnToOrigin, 'unavailable');
+  assert.match(personal.returnMessage, /当前 Claude 进程没有 Cage 回推凭证/);
+  assert.match(personal.returnMessage, /从 Cage 项目列表接续同一会话/);
   finish('personal');
   await refresh();
   assert.equal(deliveries.length, 4);

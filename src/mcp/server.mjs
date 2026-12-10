@@ -110,7 +110,7 @@ export function createToolInvoker(adapters, {
     return { ...result, returnToOrigin: available ? 'registered' : 'unavailable', ...(!available && {
       returnMessage: hasCageOrigin
         ? '派单已受理，指挥中心未确认回推登记。请用 bridge_read 核对结果，避免重复派单。'
-        : '派单已受理，本 Cage 会话未启用回推。请用 bridge_read 核对结果。后续可在 Cage 启用指挥中心回推。'
+        : '派单已受理，当前 Claude 进程没有 Cage 回推凭证。请用 bridge_read 核对本次结果。后续派单前，请退出当前 Claude Code，从 Cage 项目列表接续同一会话。'
     }) };
   }
 
