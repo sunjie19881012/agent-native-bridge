@@ -262,7 +262,7 @@ export function createToolInvoker(adapters, {
       const ok = hasCageOrigin && await originRequest('/api/origin-answer', { ...args, proof: cageOrigin });
       return ok ? { result: 'answered' } : { result: 'not_sent', reason: 'answer_not_available' };
     }
-    if (args.target === antigravityTarget && acpDispatch && ['bridge_create', 'bridge_status', 'bridge_read'].includes(name)) {
+    if (args.target === antigravityTarget && acpDispatch && ['bridge_create', 'bridge_status', 'bridge_read', 'bridge_interrupt'].includes(name)) {
       const result = await acpDispatch({ action: name.slice('bridge_'.length), ...args, ...host,
         ...(hasCageOrigin && { proof: cageOrigin }) });
       if (result !== undefined) return result;

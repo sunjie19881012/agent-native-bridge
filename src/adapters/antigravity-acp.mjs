@@ -8,6 +8,8 @@ import { formatConversation, publicMessage, redact } from '../shared/conversatio
 import { workspaceProjects } from '../shared/creation.mjs';
 
 const target = 'win-antigravity';
+const executionUpdates = new Set(['tool_call', 'tool_call_update', 'plan']);
+const notStarted = 'antigravity_start_unconfirmed';
 
 export async function openAntigravityAcp(program, onEvent, onClose, start = spawn) {
   const child = start(program, ['acp', '--stdio'], { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
@@ -38,8 +40,8 @@ export async function openAntigravityAcp(program, onEvent, onClose, start = spaw
 }
 
 export class AntigravityAcp {
-  constructor({ program, catalog, open = openAntigravityAcp, clock = Date.now }) {
-    Object.assign(this, { program, catalog, open, clock });
+  constructor({ program, catalog, open = openAntigravityAcp, clock = Date.now, timers = globalThis, startTimeoutMs = 60_000 }) {
+    Object.assign(this, { program, catalog, open, clock, timers, startTimeoutMs });
     this.rows = new Map();
     this.operations = new Set();
   }
@@ -49,9 +51,9 @@ export class AntigravityAcp {
       this.client = undefined;
       for (const row of this.rows.values()) {
         row.loading = null;
+        if (row.prompt) this.finish(row, row.prompt, 'failed', 'antigravity_disconnected');
         row.prompt = null;
         row.question = null;
-        if (row.state === 'active' || row.state === 'waiting_approval') this.finish(row, 'failed');
       }
     }).catch(error => { this.client = undefined; throw error; });
     return this.client;
@@ -61,20 +63,24 @@ export class AntigravityAcp {
     const row = this.rows.get(params?.sessionId);
     if (method === 'session/update') {
       const update = params.update;
-      if (!row || !row.latestTurn || !update) return;
+      if (!row?.prompt || row.prompt.finished || !update) return;
+      const chunk = ['agent_message_chunk', 'agent_thought_chunk'].includes(update.sessionUpdate)
+        && update.content?.type === 'text' && Boolean(update.content.text?.trim());
+      if (chunk || executionUpdates.has(update.sessionUpdate)) this.started(row);
       if (update.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
         row.reply = (row.reply + update.content.text).slice(0, 128_000);
       }
-      if (update.sessionUpdate === 'tool_call' && !row.loading) row.runtime.stage = redact(String(update.title ?? '调用工具')).slice(0, 120);
+      if (update.sessionUpdate === 'tool_call') row.runtime.stage = redact(String(update.title ?? '调用工具')).slice(0, 120);
       const usage = update.usage;
       if (Number.isFinite(usage?.totalTokens)) row.runtime.tokens = usage.totalTokens;
       return;
     }
     if (id == null) return;
-    if (method === 'session/request_permission' && row?.state === 'active') {
+    if (method === 'session/request_permission' && row?.prompt && !row.prompt.finished) {
       const options = (params.options ?? []).filter(option => typeof option.optionId === 'string')
         .map(option => ({ id: option.optionId, label: redact(String(option.name)).slice(0, 120) }));
       if (options.length) {
+        this.started(row);
         row.question = { id: String(id), nativeId: id, kind: 'approval', options,
           summary: redact(String(params.toolCall?.title ?? 'Antigravity 工具审批')).slice(0, 200) };
         row.state = 'waiting_approval';
@@ -93,7 +99,7 @@ export class AntigravityAcp {
     const pending = question && { id: question.id, kind: question.kind, options: question.options, summary: question.summary };
     return { target, sessionId, workspacePath, title, state, updatedAt, ...(latestTurn && { latestTurn }),
       ...(runtime && { runtime }), ...(pending && { question: pending }),
-      ...(['active', 'waiting_approval'].includes(state) && latestTurn && { activeTurnId: latestTurn.id }) };
+      ...(['pending_start', 'active', 'waiting_approval'].includes(state) && latestTurn && { activeTurnId: latestTurn.id }) };
   }
   async list(limit = 30) { return this.all().slice(0, limit).map(row => this.projection(row)); }
   async heartbeat() { const sessions = await this.list(100); return { sessions, catalog: sessions }; }
@@ -145,8 +151,14 @@ export class AntigravityAcp {
 
   async create({ workspacePath, title, prompt, model, thinking, operationId = randomUUID() }) {
     if (!workspaceKey(target, workspacePath)) return notSent('workspace_not_found');
-    const client = await this.connection();
-    const reply = await client.request('session/new', { cwd: workspacePath, mcpServers: [] });
+    const client = await this.connection().catch(() => null);
+    if (!client) return notSent('antigravity_acp_unavailable');
+    let reply;
+    try { reply = await client.request('session/new', { cwd: workspacePath, mcpServers: [] }); }
+    catch (error) {
+      return error.code === 'NATIVE_REJECTED' ? notSent('antigravity_acp_unavailable')
+        : { result: 'unknown', reason: 'antigravity_creation_unconfirmed' };
+    }
     if (typeof reply?.sessionId !== 'string') throw new BridgeError('INVALID_NATIVE_RESPONSE', 'Antigravity 未返回会话编号。');
     const row = this.newRow(reply.sessionId, workspacePath, title);
     row.loading = Promise.resolve();
@@ -162,7 +174,8 @@ export class AntigravityAcp {
     const descriptor = existing ?? this.history().find(row => row.sessionId === sessionId);
     const workspace = workspaceKey(target, expectedWorkspace);
     if (!workspace || workspace !== workspaceKey(target, descriptor?.workspacePath)) return notSent('session_identity_mismatch');
-    if (descriptor.state === 'active' || descriptor.state === 'waiting_approval') return notSent('queue_waiting_for_idle');
+    if (existing?.prompt?.finished) return notSent('antigravity_previous_turn_unconfirmed');
+    if (['pending_start', 'active', 'waiting_approval'].includes(descriptor.state)) return notSent('queue_waiting_for_idle');
     if (descriptor.state !== 'idle' || mode === 'steer') return notSent('state_changed_before_send');
     if (this.operations.has(operationId)) {
       if (!recall || existing?.latestTurn?.id !== operationId
@@ -171,7 +184,8 @@ export class AntigravityAcp {
       existing.messages = existing.messages.filter(message => message.turnId !== operationId);
       this.operations.delete(operationId);
     }
-    const client = await this.connection();
+    const client = await this.connection().catch(() => null);
+    if (!client) return notSent('antigravity_acp_unavailable');
     if (!existing && !client.load) return notSent('antigravity_session_read_only');
     const row = this.rows.get(sessionId) ?? this.newRow(sessionId, descriptor.workspacePath, descriptor.title);
     if (!row.loading) {
@@ -197,29 +211,74 @@ export class AntigravityAcp {
     const text = '[AGY_BRIDGE_OP:' + operationId + ']\n' + prompt;
     const user = publicMessage({ turnId: id, item: { id: id + '-user', type: 'userMessage', content: [{ type: 'text', text }] } });
     if (user) row.messages.push(user);
-    row.latestTurn = { id, status: 'inProgress' };
+    row.latestTurn = { id, status: 'queued' };
     const model = this.sessionOption(row, 'model')?.currentValue;
     const thinking = (this.sessionOption(row, 'thought_level') ?? this.sessionOption(row, 'reasoning'))?.currentValue
       ?? /-(minimal|low|medium|high|xhigh|max|ultra)$/.exec(model ?? '')?.[1];
-    row.runtime = { stage: '处理中', startedAt: this.clock(), ...(model && { model }), ...(thinking && { thinking }) };
-    row.state = 'active';
+    row.runtime = { stage: '等待 Antigravity 开始', ...(model && { model }), ...(thinking && { thinking }) };
+    row.state = 'pending_start';
+    row.updatedAt = new Date(this.clock()).toISOString();
     row.reply = '';
-    row.prompt = client.request('session/prompt', { sessionId: row.sessionId, prompt: [{ type: 'text', text }] }, { timeoutMs: 60 * 60_000 })
-      .then(answer => this.finish(row, answer?.stopReason === 'cancelled' ? 'interrupted' : 'completed'))
-      .catch(() => this.finish(row, 'failed'));
-    return { result: 'accepted', sessionId: row.sessionId, turnId: id, operationId };
+    const pending = row.prompt = { client, started: false, finished: false };
+    pending.timer = this.timers.setTimeout(() => {
+      if (row.prompt !== pending || pending.finished || pending.started) return;
+      this.finish(row, pending, 'failed', notStarted);
+      this.cancelPrompt(row, pending);
+    }, this.startTimeoutMs);
+    pending.timer?.unref?.();
+    void client.request('session/prompt', { sessionId: row.sessionId, prompt: [{ type: 'text', text }] }, { timeoutMs: 60 * 60_000 })
+      .then(answer => {
+        if (answer?.stopReason === 'cancelled') this.finish(row, pending, 'interrupted');
+        else if (!pending.started) this.finish(row, pending, 'failed', notStarted);
+        else this.finish(row, pending, 'completed');
+      })
+      .catch(error => this.finish(row, pending, 'failed', pending.started ? 'antigravity_prompt_failed'
+        : error.code === 'NATIVE_REJECTED' ? 'antigravity_prompt_rejected' : notStarted))
+      .finally(() => { if (row.prompt === pending) row.prompt = null; });
+    return { result: 'accepted', sessionId: row.sessionId, turnId: id, operationId, receipt: 'pending_start' };
   }
 
-  finish(row, status) {
-    if (!row.latestTurn || row.latestTurn.status !== 'inProgress') return;
+  started(row) {
+    if (row.prompt.started) return;
+    row.prompt.started = true;
+    this.timers.clearTimeout(row.prompt.timer);
+    row.latestTurn.status = 'inProgress';
+    row.state = 'active';
+    row.updatedAt = new Date(this.clock()).toISOString();
+    row.runtime = { ...row.runtime, stage: '处理中', startedAt: this.clock() };
+  }
+
+  cancelPrompt(row, pending) {
+    try {
+      pending.client.notify('session/cancel', { sessionId: row.sessionId });
+      return 'requested';
+    } catch { return 'unconfirmed'; }
+  }
+
+  async interrupt({ sessionId, expectedWorkspace, expectedTurnId }) {
+    const row = this.rows.get(sessionId);
+    if (!row || !workspaceKey(target, expectedWorkspace)
+        || workspaceKey(target, expectedWorkspace) !== workspaceKey(target, row.workspacePath)) return notSent('session_identity_mismatch');
+    if (!row.prompt || row.latestTurn?.id !== expectedTurnId) return notSent('target_execution_changed');
+    if (!row.prompt.finished) this.finish(row, row.prompt, 'interrupted');
+    const nativeCancellation = this.cancelPrompt(row, row.prompt);
+    return { result: 'accepted', sessionId, turnId: expectedTurnId, nativeCancellation };
+  }
+
+  finish(row, pending, status, reason) {
+    if (row.prompt !== pending || pending.finished) return;
+    pending.finished = true;
+    this.timers.clearTimeout(pending.timer);
     const { id } = row.latestTurn;
     const message = publicMessage({ turnId: id, item: { id: id + '-assistant', type: 'agentMessage', phase: 'final_answer', text: row.reply } });
     if (message) row.messages.push(message);
     row.messages = row.messages.slice(-120);
-    row.latestTurn = { id, status };
+    row.latestTurn = { id, status, ...(reason && { reason }) };
     row.state = 'idle';
     row.question = null;
-    row.runtime = { ...row.runtime, stage: status === 'completed' ? '已完成' : '已结束', endedAt: this.clock() };
+    row.runtime = { ...row.runtime, stage: reason === notStarted ? '未开始 · 投递失败'
+      : status === 'completed' ? '已完成' : status === 'interrupted' ? '已中断'
+        : pending.started ? '执行失败' : '投递失败', endedAt: this.clock() };
     row.updatedAt = new Date(this.clock()).toISOString();
   }
 

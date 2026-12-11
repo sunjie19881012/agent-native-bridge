@@ -43,6 +43,7 @@ const creationMessages = {
   initial_prompt_required: '该端新建会话需要填写首条消息',
   workspace_not_found: '未在目标端找到匹配的工作区项目',
   workspace_ambiguous: '目标端有多个同路径的工作区项目，请在原窗口核对',
+  antigravity_acp_unavailable: 'Antigravity 暂不可派单',
   delivery_mode_unsupported: '目标端暂不支持通过侧栏新建会话'
 };
 const isSession = value => typeof value === 'string' && value.trim() && value.length <= 200;
@@ -850,6 +851,13 @@ export async function startSidecar({
         const adapter = adapters[target];
         if (!adapter || body.target !== target) return answer(200, { result: 'not_sent', reason: 'antigravity_acp_unavailable' });
         if (body.action === 'status' && isSession(body.sessionId)) return answer(200, await adapter.status(body.sessionId) ?? {});
+        if (body.action === 'interrupt' && isSession(body.sessionId) && isSession(body.expectedTurnId)
+            && workspaceKey(target, body.expectedWorkspace)) {
+          const result = await adapter.interrupt({ sessionId: body.sessionId, expectedTurnId: body.expectedTurnId,
+            expectedWorkspace: body.expectedWorkspace });
+          heartbeat.nudge(target);
+          return answer(200, result);
+        }
         if (body.action === 'read' && isSession(body.sessionId)) {
           const limit = Number.isInteger(body.limit) && body.limit >= 1 && body.limit <= 20 ? body.limit : 3;
           const maxChars = Number.isInteger(body.maxChars) && body.maxChars >= 1 && body.maxChars <= 24_000 ? body.maxChars : 12_000;

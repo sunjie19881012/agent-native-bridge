@@ -127,7 +127,7 @@ async function fixture(t, saved = {}, configuredDsh, {
   return {
     app, probes, notices, reads, wakes, files, tasks, offline, extraSessions, recentTurns, now: () => now,
     tick: delta => { now += delta; },
-    observe(value, turnId, status = 'inProgress') { state = value; latest = { id: turnId, status }; },
+    observe(value, turnId, status = 'inProgress', reason) { state = value; latest = { id: turnId, status, ...(reason && { reason }) }; },
     conclude: () => { state = 'idle'; latest = { id: lastTurn, status: 'completed' }; },
     request: (method, route, value, headers) => endpointRequest(app, method, route, value,
       { 'X-Sidecar-Token': token, ...headers })
@@ -1778,6 +1778,19 @@ async function acceptHostDispatch(f, turnId, conversationId, projectId) {
     workspacePath: '/mock', turnId, operationId: 'order-' + turnId, conversationId, projectId }, headers);
   assert.equal(response.status, 202);
 }
+
+test('未确认开始的投递只回推一次，并说明失败发生在执行前', async t => {
+  const f = await fixture(t, {}, undefined, { readPage: turnId => ({ messages: [{ role: 'user', turnId, text: '测试单' }] }) });
+  f.observe('pending_start', lastTurn, 'queued');
+  await acceptHostDispatch(f, lastTurn, 'fixture_chat');
+  await probe(f);
+  assert.equal(f.wakes.length, 0);
+  f.observe('idle', lastTurn, 'failed', 'antigravity_start_unconfirmed');
+  await probe(f);
+  await probe(f);
+  assert.equal(f.wakes.length, 1);
+  assert.match(f.wakes[0][1], /^【本次派单回执】Antigravity 未确认开始，投递失败/);
+});
 
 const fixtureOrigin = '11111111-1111-4111-8111-111111111111.22222222-2222-4222-8222-222222222222.' + 'a'.repeat(64);
 async function acceptCageDispatch(f) {

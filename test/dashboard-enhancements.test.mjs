@@ -23,6 +23,8 @@ test('ACP loads desktop session, keeps approval bound to it and exposes complete
   } });
   const output = await adapter.send({ sessionId: 'desktop', expectedWorkspace: cwd, operationId: 'one', prompt: 'hello' });
   assert.equal(output.result, 'accepted');
+  assert.equal(output.receipt, 'pending_start');
+  assert.equal((await adapter.status('desktop')).state, 'pending_start');
   assert.deepEqual(requests.map(([method]) => method), ['session/load', 'session/prompt']);
   events({ id: 9, method: 'session/request_permission', params: { sessionId: 'desktop', toolCall: { title: 'Read' },
     options: [{ optionId: 'deny', name: '拒绝' }] } });
@@ -62,6 +64,42 @@ test('ACP uses advertised model and reasoning options and confirms the resulting
   assert.equal((await adapter.status('options-session')).runtime.thinking, 'high');
   const rejected = await adapter.create({ title: '不可选', workspacePath: cwd, model: 'missing', prompt: '确认' });
   assert.equal(rejected.promptDelivery.reason, 'model_unsupported');
+});
+
+test('ACP 只按执行事件开始，超时和中断都清掉等待状态，迟到消息不会改写结果', async () => {
+  let events, finish, timeout;
+  const cancel = [];
+  let number = 0;
+  const cwd = 'E:\\Projects\\fixture';
+  const adapter = new AntigravityAcp({ program: 'fixture', catalog: () => null,
+    timers: { setTimeout(callback, ms) { assert.equal(ms, 60_000); timeout = callback; }, clearTimeout() {} },
+    open: async (_, callback) => {
+      events = callback;
+      return { notify: (...args) => cancel.push(args), request(method) {
+        return method === 'session/new' ? Promise.resolve({ sessionId: 'fixture-' + ++number })
+          : new Promise(resolve => { finish = resolve; });
+      } };
+    } });
+  const args = { workspacePath: cwd, title: 'fixture', prompt: 'test' };
+  const { sessionId, promptDelivery } = await adapter.create(args);
+  const turnId = promptDelivery.turnId;
+  events({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'usage_update', usage: { totalTokens: 1 } } } });
+  assert.equal((await adapter.status(sessionId)).state, 'pending_start');
+  timeout();
+  assert.deepEqual((await adapter.status(sessionId)).latestTurn, { id: turnId, status: 'failed', reason: 'antigravity_start_unconfirmed' });
+  assert.equal((await adapter.status(sessionId)).activeTurnId, undefined);
+  assert.deepEqual(cancel, [['session/cancel', { sessionId }]]);
+  events({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'late' } } } });
+  finish({ stopReason: 'end_turn' });
+  assert.deepEqual((await adapter.read(sessionId)).messages.map(row => row.role), ['user']);
+  assert.equal((await adapter.status(sessionId)).latestTurn.status, 'failed');
+
+  const second = await adapter.create(args);
+  const interrupted = await adapter.interrupt({ sessionId: second.sessionId, expectedWorkspace: cwd,
+    expectedTurnId: second.promptDelivery.turnId });
+  assert.equal(interrupted.nativeCancellation, 'requested');
+  assert.equal((await adapter.status(second.sessionId)).latestTurn.status, 'interrupted');
+  finish({ stopReason: 'cancelled' });
 });
 
 test('quota values and runtime counters preserve their native meanings', () => {

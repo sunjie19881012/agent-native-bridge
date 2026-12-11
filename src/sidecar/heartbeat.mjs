@@ -5,7 +5,7 @@ const followUps = [5_000, 15_000];
 export const recentUnreadMs = 15 * 60_000;
 
 export function busy(state) {
-  return state === 'active' || state === 'waiting_approval';
+  return state === 'active' || state === 'waiting_approval' || state === 'pending_start';
 }
 
 export function intervalFor(targets) {

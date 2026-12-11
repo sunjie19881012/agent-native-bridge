@@ -7,7 +7,7 @@ import { hasDispatchedTurn } from '../shared/conversation.mjs';
 
 const roles = ['host', 'lead', 'participant'];
 export const discussionTargets = ['win-codex', 'win-antigravity', 'win-dsh', 'cage-claude'];
-const liveStates = ['active', 'waiting_approval', 'running'];
+const liveStates = ['pending_start', 'active', 'waiting_approval', 'running'];
 const doneStates = ['completed', 'failed', 'interrupted', 'cancelled'];
 const sizeLimit = 4 * 1024 * 1024;
 const resultDeadlineMs = 24 * 60 * 60_000;

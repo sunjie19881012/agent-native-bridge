@@ -95,7 +95,7 @@ function mergeSession(prior, { dispatchMatches, recentTurns, ...current }, now, 
     const kind = finished ? outcome : 'waiting_approval';
     const turnId = latest?.id ?? current.activeTurnId;
     next.unread = { kind, at: now, turnId };
-    transitions.push({ ...identity, turnId, kind, workspacePath: current.workspacePath });
+    transitions.push({ ...identity, turnId, kind, workspacePath: current.workspacePath, ...(finished && latest.reason && { reason: latest.reason }) });
   } else if (isBusy ? current.state !== 'waiting_approval' : prior?.approvalTimedOut || !isUnreadFresh(next.unread, now)) {
     next.unread = null;
   }
@@ -111,8 +111,10 @@ function mergeSession(prior, { dispatchMatches, recentTurns, ...current }, now, 
     const result = route.result ?? (terminal.has(status) ? status : null);
     const kind = result ?? (turnId === (current.activeTurnId ?? latest?.id) &&
       (current.approvalTimedOut ? 'approval_timeout' : current.state === 'waiting_approval' ? 'waiting_approval' : null));
-    if (kind) transitions.push({ ...identity, turnId, kind, workspacePath: route.workspacePath, source: route.source });
-    return { ...route, turnId, ...(result && { result }) };
+    const reason = route.reason ?? (turnId === latest?.id ? latest.reason : undefined);
+    if (kind) transitions.push({ ...identity, turnId, kind, workspacePath: route.workspacePath, source: route.source,
+      ...(reason && { reason }) });
+    return { ...route, turnId, ...(result && { result }), ...(reason && { reason }) };
   });
   if (ownedTurns.size) next.returnTurnIds = [...ownedTurns].slice(-128);
   return next;

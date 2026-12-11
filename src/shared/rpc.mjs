@@ -51,9 +51,9 @@ export function nativeRpc(send, timeoutMs, onEvent = () => {}) {
         }
       });
     },
-    notify(method) {
+    notify(method, params) {
       if (closed) throw new BridgeError('NATIVE_DISCONNECTED', '原生连接已断开。');
-      send({ jsonrpc: '2.0', method }, error => { if (error) disconnect(); });
+      send({ jsonrpc: '2.0', method, ...(params !== undefined && { params }) }, error => { if (error) disconnect(); });
     },
     disconnect
   };
