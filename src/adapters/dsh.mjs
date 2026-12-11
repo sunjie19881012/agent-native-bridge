@@ -274,20 +274,27 @@ export class DshAdapter {
   }
 
   async create({ workspacePath, title, prompt, operationId }) {
-    let anchor;
+    const sessionId = 'session-collab-' + (operationId
+      ? nativeRequestId(this.target, 'create:' + workspaceKey(this.target, workspacePath), operationId) : randomUUID());
+    let anchor, view;
     try {
       const tasks = await this.directory();
-      const task = tasks.find(entry => matchesWorkspace(this.target, entry.workspacePath, workspacePath));
-      if (!task) return notSent('workspace_not_found');
-      anchor = (await this.inspect(task.nativeTaskId, workspacePath, tasks)).identity;
+      if (operationId && tasks.some(entry => entry.nativeTaskId === sessionId)) {
+        const existing = await this.inspect(sessionId, workspacePath, tasks);
+        view = existing.status;
+      } else {
+        const task = tasks.find(entry => matchesWorkspace(this.target, entry.workspacePath, workspacePath));
+        if (!task) return notSent('workspace_not_found');
+        anchor = (await this.inspect(task.nativeTaskId, workspacePath, tasks)).identity;
+      }
     } catch (error) {
       return preflightFailure(error);
     }
-    const sessionId = 'session-collab-' + randomUUID();
-    let view;
     try {
-      view = await this.call('create', { ...anchor, sessionId, title });
-      this.checkSession(view, { nativeTaskId: sessionId, workspacePath: anchor.workspacePath });
+      if (!view) {
+        view = await this.call('create', { ...anchor, sessionId, title });
+        this.checkSession(view, { nativeTaskId: sessionId, workspacePath: anchor.workspacePath });
+      }
     } catch (error) {
       return { ...creationFailure(error), sessionId };
     }

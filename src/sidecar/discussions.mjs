@@ -17,6 +17,8 @@ const integer = (value, fallback, upper) => value === undefined ? fallback
 const bad = message => Object.assign(new Error(message), { status: 400 });
 const conflict = message => Object.assign(new Error(message), { status: 409 });
 const sameSource = (member, source) => member.target === source?.target && member.sessionId === source?.sessionId;
+const canRecall = member => Boolean(member.lostJob && (member.sessionId
+  || member.target === 'win-dsh' && member.lostJob.kind === 'ready'));
 
 export function mentionedMembers(text, members, author) {
   const order = [...members].sort((a, b) => b.name.length - a.name.length);
@@ -44,8 +46,11 @@ function publicRoom(room, viewer, full = false) {
   return { id: rest.id, title: rest.title, topic: rest.topic, state: rest.state, round: rest.round,
     maxRounds: rest.maxRounds, maxMessages: rest.maxMessages, phase: room.phase, summary: room.summary, summaryPath: room.summaryPath,
     summaryError: room.summaryError, backgroundStatus: room.backgroundStatus, hostNote: room.hostNote, attachments: room.attachments, conclusionDirectory: room.conclusionDirectory,
-    members: members.map(({ id, name, role, target, model, thinking, workspacePath, sessionId, status, error, existing, ready, lostJob }) =>
-      ({ id, name, role, target, model, thinking, workspacePath, ...(owner && { sessionId }), status, error, existing, ready, recallAvailable: Boolean(lostJob && sessionId) })),
+    members: members.map(member => {
+      const { id, name, role, target, model, thinking, workspacePath, sessionId, status, error, existing, ready } = member;
+      return { id, name, role, target, model, thinking, workspacePath, ...(owner && { sessionId }), status, error, existing, ready,
+        recallAvailable: canRecall(member) };
+    }),
     messages: visible };
 }
 
@@ -54,8 +59,9 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
   for (const room of rooms) {
     for (const member of room.members) {
       if (member.job?.stage === 'starting') {
+        if (member.target === 'win-dsh') member.lostJob = member.job;
         member.job = null;
-        member.status = 'failed';
+        member.status = canRecall(member) ? 'unanswered' : 'failed';
         member.error = '会话创建时服务断开，请核对目标端。该次创建回执未知。';
       }
     }
@@ -81,7 +87,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     touch(room);
     if (event && room.state === 'running' && (author === 'owner' || author === host(room).id)) for (const id of to) {
       const member = room.members.find(row => row.id === id);
-      if (member?.lostJob && !member.job && member.sessionId) recall(member);
+      if (member && !member.job && canRecall(member)) recall(member);
     }
     if (event && room.state === 'running' && room.round > 1) {
       for (const id of to) {
@@ -169,8 +175,8 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
 
   function recall(member) {
     const job = member.lostJob;
-    if (!job || member.job || !member.sessionId) return false;
-    member.job = { ...job, stage: 'recover', deadline: clock() + resultDeadlineMs, missingAnswer: 0, offline: 0, readFailures: 0,
+    if (!canRecall(member) || member.job) return false;
+    member.job = { ...job, stage: member.sessionId ? 'recover' : 'ready', deadline: clock() + resultDeadlineMs, missingAnswer: 0, offline: 0, readFailures: 0,
       recallAttempt: (job.recallAttempt ?? 0) + 1 };
     member.status = 'thinking';
     return true;
@@ -284,12 +290,26 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       }
       if (job.turnId === latest?.id && latest?.id && !doneStates.includes(latestStatus)) return;
       const requestedTurn = job.turnId;
-      const page = await adapter.read(member.sessionId, { limit: 20, maxChars: 24_000, turnId: requestedTurn });
+      let page = await adapter.read(member.sessionId, { limit: 20, maxChars: 24_000, turnId: requestedTurn });
       if (member.job !== job) return;
-      const turn = requestedTurn ?? page.messages.find(row =>
-        row.role === 'user' && hasDispatchedTurn([row], row.turnId, job.opMarker ?? job.operationId))?.turnId;
+      const operationId = job.opMarker ?? job.operationId;
+      let turn = requestedTurn ?? page.messages.find(row =>
+        row.role === 'user' && hasDispatchedTurn([row], row.turnId, operationId))?.turnId;
+      if (!turn && adapter.findDispatches) {
+        const found = await adapter.findDispatches({ sessionId: member.sessionId, expectedWorkspace: member.workspacePath,
+          operationIds: [operationId], turnLimit: 12 });
+        if (member.job !== job) return;
+        turn = found[operationId];
+        if (turn) {
+          job.turnId = turn;
+          if (!page.messages.some(row => row.turnId === turn)) {
+            page = await adapter.read(member.sessionId, { limit: 20, maxChars: 24_000, turnId: turn });
+            if (member.job !== job) return;
+          }
+        }
+      }
       job.readFailures = 0;
-      if ((!turn || !job.turnId && !hasDispatchedTurn(page.messages, turn, job.opMarker ?? job.operationId)) && job.stage !== 'recover') {
+      if (!turn && job.stage !== 'recover') {
         if (!liveStates.includes(session.state) && (job.missingAnswer = (job.missingAnswer ?? 0) + 1) >= 4) {
           fail(member, '未找到这次派发的回答，可在讨论室召回', job);
           await persist();

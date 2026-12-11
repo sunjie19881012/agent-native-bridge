@@ -69,6 +69,27 @@ async function fixture(t, reply, settings = {}) {
 
 const returnArgs = (operationId, sessionId = session) => ({ sessionId, expectedWorkspace: workspace, operationId, prompt: '回执' });
 
+test('Cage 收信进程拒绝未就绪会话时保留原请求编号，允许就绪后重试', async t => {
+  const requests = [];
+  const f = await fixture(t, ({ method, body }) => {
+    if (method === 'GET') return detail();
+    requests.push(body.request_id);
+    if (requests.length === 1) {
+      const error = refusal('state_conflict', 409);
+      error.packet.error.message = '桥接会话尚未确认审批模式或通道未就绪';
+      return error;
+    }
+    return detail(session, { acknowledged_request_id: body.request_id });
+  });
+  const cage = f.make();
+  const args = returnArgs('discussion-ready');
+  assert.equal((await cage.send(args)).reason, 'bridge_not_ready');
+  assert.equal((await cage.send(args)).result, 'accepted');
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0], requests[1]);
+  assert.equal(f.warnings.length, 0);
+});
+
 test('Cage 回推超时后核对未送达，复用原请求编号重试并记录错误', async t => {
   const posts = [];
   const f = await fixture(t, ({ method, body }) => {

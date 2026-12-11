@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createToolInvoker } from '../src/mcp/server.mjs';
+import { preflightFailure, BridgeError } from '../src/shared/errors.mjs';
 import { createDiscussions, mentionedMembers } from '../src/sidecar/discussions.mjs';
 import { startSidecar } from '../src/sidecar/server.mjs';
 
@@ -66,6 +67,52 @@ test('mention parsing excludes senders, recognizes Chinese punctuation and avoid
   const names = members.map((member, index) => ({ ...member, id: String(index) }));
   assert.deepEqual(mentionedMembers('请@约翰，foo@克小姐 @小深。', names, '2'), ['1']);
   assert.deepEqual(mentionedMembers('＠All', names, '1'), ['0', '2']);
+});
+
+test('就绪阶段可以召回尚未建会话的 DSH，并从 Codex 原生派单认领 READY', async () => {
+  const native = fixture();
+  const dsh = native.adapters['win-dsh'];
+  const codex = native.adapters['win-codex'];
+  const createDsh = dsh.create;
+  const createCodex = codex.create;
+  const dshAttempts = [];
+  dsh.create = args => {
+    dshAttempts.push(args.operationId);
+    if (dshAttempts.length === 1) return preflightFailure(new BridgeError('NATIVE_TRANSPORT_LOST', 'offline'));
+    return createDsh(args);
+  };
+  codex.create = async args => {
+    const { promptDelivery, ...created } = await createCodex(args);
+    return created;
+  };
+  codex.read = async id => ({ messages: [native.sessions.get(id).answer].filter(Boolean) });
+  codex.findDispatches = async ({ sessionId, expectedWorkspace, operationIds }) => {
+    const row = native.sessions.get(sessionId);
+    assert.equal(expectedWorkspace, local);
+    assert.deepEqual(operationIds, [row.message.operationId]);
+    return { [row.message.operationId]: row.latestTurn.id };
+  };
+  const engine = createDiscussions({ directory: tmpdir(), adapters: native.adapters, save: async () => {},
+    dispatch: (member, job) => native.adapters[member.target].send({ sessionId: member.sessionId, ...job }) });
+  const { room } = await engine.action(initial);
+  const read = () => engine.action({ action: 'read', roomId: room.id }).then(result => result.room);
+  await engine.tick();
+  const disconnected = (await read()).members[2];
+  assert.equal(disconnected.sessionId, undefined);
+  assert.equal(disconnected.recallAvailable, true);
+  native.finish('cage-claude', readyAnswer);
+  native.finish('win-codex', readyAnswer);
+  await engine.tick();
+  assert.equal((await read()).members[1].ready.model, 'fixture-model');
+  await engine.action({ action: 'recall', roomId: room.id, memberId: disconnected.id });
+  await assert.rejects(engine.action({ action: 'recall', roomId: room.id, memberId: disconnected.id }), /没有可召回/);
+  await engine.tick();
+  assert.equal(dshAttempts.length, 2);
+  assert.equal(dshAttempts[0], dshAttempts[1]);
+  native.finish('win-dsh', readyAnswer);
+  await engine.tick();
+  assert.equal((await read()).members[2].ready.model, 'fixture-model');
+  await engine.close();
 });
 
 test('discussion isolates round one, resumes durable member turns and closes with minutes', async () => {

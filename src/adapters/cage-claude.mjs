@@ -79,7 +79,9 @@ function publicResponseError(code, method, native, processError) {
   if (processError?.code === 'ENOENT' || native?.http_status === 503) return new BridgeError(...responses.service_unavailable);
   // The two normal send races are explicit pre-admission rejections.
   if (code === 'state_conflict') {
-    if (native.message?.includes('尚未确认手动审批模式或通道未就绪')) return new BridgeError('CAGE_NOT_READY', 'Cage 手动审批通道尚未就绪。');
+    if (/尚未确认(?:手动)?审批模式或通道未就绪/.test(native.message ?? '')) {
+      return new BridgeError('CAGE_NOT_READY', 'Cage 桥接通道尚未就绪。');
+    }
     if (/已有消息正在处理|会话正忙/.test(native.message ?? '')) return new BridgeError('CAGE_BUSY', 'Cage 会话正在处理消息。');
     return new BridgeError('CAGE_CONFLICT', 'Cage 会话状态已变化，请重新读取状态。');
   }

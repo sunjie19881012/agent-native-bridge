@@ -226,6 +226,12 @@ test('DSH 两个端都能新建，校验同工作区锚点和返回的原生身�
     const prompted = await f.adapter.create({ ...args, prompt: 'mock first message' });
     assert.equal(prompted.promptDelivery.result, 'accepted');
     assert.equal(f.calls.at(-1).input.nativeTaskId, prompted.sessionId);
+    const stable = { ...args, operationId: 'discussion-ready-fixture' };
+    const first = await f.adapter.create(stable);
+    const replay = await f.adapter.create(stable);
+    assert.equal(first.result, 'created');
+    assert.equal(replay.sessionId, first.sessionId);
+    assert.equal(f.calls.filter(call => call.action === 'create' && call.input.sessionId === first.sessionId).length, 1);
     assert.equal((await f.adapter.create({ ...args, workspacePath: '/' })).reason, 'workspace_not_found');
   }
   for (const bad of [{ hostId: 'another-host' }, { nativeTaskId: 'wrong' }, { workspacePath: '/wrong' }, { independent: false }]) {
