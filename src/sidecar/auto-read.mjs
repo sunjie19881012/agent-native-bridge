@@ -80,6 +80,7 @@ function terminalMessage(event, messages) {
   const introduction = [
     '【本次派单回执】' + (verificationFailed ? '核验失败、未执行'
       : event.reason === 'antigravity_start_unconfirmed' ? 'Antigravity 未确认开始，投递失败'
+        : event.reason === 'antigravity_start_not_verified' ? '无法核对 Antigravity 后台会话，请先检查原会话'
         : event.reason === 'antigravity_prompt_rejected' ? 'Antigravity 拒绝派单' : terminalLabels[event.kind]),
     reference(event),
     verificationFailed ? '请核对本次派单的身份校验状态，再决定如何继续。'

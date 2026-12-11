@@ -824,7 +824,7 @@ export async function startSidecar({
         const turnId = selected.latestTurn?.id ?? page.messages.at(-1)?.turnId;
         const messages = page.messages.filter(message => message.turnId === turnId);
         if (event && messages.length) await markRead({ target, sessionId: id, turnId }, event);
-        return answer(200, { messages, truncated: page.pageTruncated });
+        return answer(200, { messages, truncated: page.pageTruncated, ...(page.steps && { steps: page.steps, cli: page.cli }) });
       }
       if (request.method !== 'POST') return answer(404, { error: 'not_found' });
       const bodyLimit = url.pathname === '/api/discussions' ? 24 * 1024 * 1024
@@ -861,7 +861,8 @@ export async function startSidecar({
         if (body.action === 'read' && isSession(body.sessionId)) {
           const limit = Number.isInteger(body.limit) && body.limit >= 1 && body.limit <= 20 ? body.limit : 3;
           const maxChars = Number.isInteger(body.maxChars) && body.maxChars >= 1 && body.maxChars <= 24_000 ? body.maxChars : 12_000;
-          return answer(200, await adapter.read(body.sessionId, { limit, maxChars }));
+          return answer(200, await adapter.read(body.sessionId, { limit, maxChars,
+            ...(isSession(body.turnId) && { turnId: body.turnId }) }));
         }
         if (body.action !== 'create' || !workspaceKey(target, body.workspacePath) || !isSession(body.title)
             || (body.prompt !== undefined && (typeof body.prompt !== 'string' || body.prompt.length > 128_000))) {

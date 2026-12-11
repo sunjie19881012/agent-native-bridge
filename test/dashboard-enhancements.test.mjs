@@ -21,6 +21,8 @@ test('ACP loads desktop session, keeps approval bound to it and exposes complete
       return Promise.resolve(method === 'session/new' ? { sessionId: 'new-acp' } : {});
     } };
   } });
+  assert.equal((await adapter.interrupt({ sessionId: 'desktop', expectedWorkspace: cwd,
+    expectedTurnId: 'old-turn' })).reason, 'target_execution_changed');
   const output = await adapter.send({ sessionId: 'desktop', expectedWorkspace: cwd, operationId: 'one', prompt: 'hello' });
   assert.equal(output.result, 'accepted');
   assert.equal(output.receipt, 'pending_start');

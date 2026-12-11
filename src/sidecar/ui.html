@@ -574,6 +574,14 @@
   function update(next) {
     state = next;
     const now = Date.now();
+    const antigravity = next.targets['win-antigravity'];
+    if (antigravity) for (const row of [...antigravity.sessions ?? [], ...antigravity.catalog?.sessions ?? []]) {
+      const box = summaries.get(row.target + ':' + row.sessionId);
+      if (box && !box.pending && !box.updating && row.cli &&
+          now - box.checkedAt >= 5000 && (box.cli?.stepCount !== row.cli.stepCount || row.state === 'active')) {
+        void refreshCliSummary(row, box);
+      }
+    }
     const freshReplies = Object.values(next.targets).reduce((count, info) =>
       count + info.sessions.filter(row => freshReply(row.unread, now)).length, 0);
     const fingerprint = JSON.stringify([currentConversation(), cageConversation !== undefined, next.sampledAt, next.prefs,
@@ -647,13 +655,24 @@
     const params = new URLSearchParams({ target: row.target, sessionId: row.sessionId });
     try {
       const result = await request('/api/summary?' + params);
-      Object.assign(box, result, { pending: false });
+      Object.assign(box, result, { pending: false, checkedAt: Date.now() });
       update(await request('/api/state'));
       render();
     } catch {
       Object.assign(box, { pending: false, failed: true });
       render();
     }
+  }
+
+  async function refreshCliSummary(row, box) {
+    box.updating = true;
+    box.checkedAt = Date.now();
+    try {
+      const params = new URLSearchParams({ target: row.target, sessionId: row.sessionId });
+      Object.assign(box, await request('/api/summary?' + params), { failed: false });
+      render();
+    } catch { /* Preserve the last readable CLI steps during a temporary lock. */ }
+    finally { box.updating = false; }
   }
 
   function button(text, handler, pressed) {
@@ -730,6 +749,16 @@
       meta.append(workspace);
     }
     if (meta.children.length) node.append(meta);
+    if (row.cli) {
+      const cli = el('div', 'actions');
+      cli.append(el('span', 'workspace', '后台 CLI 会话' + (Number.isFinite(row.cli.stepCount) ? ' · ' + row.cli.stepCount + ' 步' : '')));
+      if (row.cli.directory) {
+        const location = button('复制步骤位置', () => copyText(row.cli.directory, '已复制 CLI 步骤目录'));
+        location.title = row.cli.directory;
+        cli.append(location);
+      }
+      node.append(cli);
+    }
     if (pref.reviewNotice) node.append(el('p', 'workspace', pref.reviewNotice));
     if (pref.reviewOf) node.append(el('p', 'workspace', '交叉审查 · 第 ' + pref.reviewRound + ' 轮'));
     if (pref.reviewRecord?.status === 'ready') {
@@ -879,6 +908,15 @@
     if (summaries.has(key)) {
       const result = summaries.get(key);
       const detail = el('div', 'summary');
+      if (result.steps?.length) {
+        const steps = el('details');
+        steps.open = true;
+        steps.append(el('summary', '', '后台 CLI · 最近步骤'));
+        const list = el('ol');
+        for (const step of result.steps) list.append(el('li', '', '第 ' + (step.index + 1) + ' 步 · ' + step.label + ' · ' + step.status));
+        steps.append(list);
+        detail.append(steps);
+      }
       if (result.pending || result.failed || !result.messages?.length) {
         detail.append(el('p', 'muted', result.pending ? '读取中…' : result.failed ? '读取失败，收起后可重试' : '本轮暂无公开问答'));
       } else {
@@ -1015,8 +1053,8 @@
     const status = readOnly && row.updatedAt ? new Date(row.updatedAt).toLocaleString([], {
       month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit'
     }) : code === 'active' ? labels.active : hasNewReply(row, code) ? '新回复' : '';
-    if (directory || status) {
-      const subtitle = el('span', 'compact-sub', [directory, status].filter(Boolean).join(' · '));
+    if (directory || status || row.cli) {
+      const subtitle = el('span', 'compact-sub', [row.cli && '后台 CLI', directory, status].filter(Boolean).join(' · '));
       if (workspacePath) subtitle.title = workspacePath;
       main.append(subtitle);
     }

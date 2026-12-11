@@ -40,8 +40,8 @@ export async function openAntigravityAcp(program, onEvent, onClose, start = spaw
 }
 
 export class AntigravityAcp {
-  constructor({ program, catalog, open = openAntigravityAcp, clock = Date.now, timers = globalThis, startTimeoutMs = 60_000 }) {
-    Object.assign(this, { program, catalog, open, clock, timers, startTimeoutMs });
+  constructor({ program, catalog, cli, open = openAntigravityAcp, clock = Date.now, timers = globalThis, startTimeoutMs = 60_000 }) {
+    Object.assign(this, { program, catalog, cli, open, clock, timers, startTimeoutMs });
     this.rows = new Map();
     this.operations = new Set();
   }
@@ -51,7 +51,14 @@ export class AntigravityAcp {
       this.client = undefined;
       for (const row of this.rows.values()) {
         row.loading = null;
-        if (row.prompt) this.finish(row, row.prompt, 'failed', 'antigravity_disconnected');
+        if (row.prompt) {
+          const disk = this.cli?.inspect(row.sessionId, { operationId: row.latestTurn.id });
+          this.observeDisk(row, row.prompt, disk);
+          if (!row.prompt.finished && disk?.latestTurn?.status !== 'inProgress') {
+            this.finish(row, row.prompt, 'failed', 'antigravity_disconnected');
+          }
+          this.timers.clearTimeout(row.prompt.timer);
+        }
         row.prompt = null;
         row.question = null;
       }
@@ -91,19 +98,40 @@ export class AntigravityAcp {
   }
 
   history() { return this.catalog({ fresh: true })?.catalog?.sessions ?? []; }
+  descriptor(id) { return this.cli?.summary(id) ?? this.history().find(row => row.sessionId === id); }
   all() {
-    return [...new Map([...this.history().map(row => [row.sessionId, row]), ...this.rows]).values()];
+    const catalog = [...this.history(), ...this.cli?.list() ?? []];
+    return [...new Map([...catalog.map(row => [row.sessionId, row]), ...this.rows]).values()];
   }
   projection(row) {
     const { target, sessionId, workspacePath, title, state, updatedAt, latestTurn, runtime, question } = row;
     const pending = question && { id: question.id, kind: question.kind, options: question.options, summary: question.summary };
-    return { target, sessionId, workspacePath, title, state, updatedAt, ...(latestTurn && { latestTurn }),
+    const cli = row.cli ?? this.cli?.summary(sessionId)?.cli;
+    return { target, sessionId, workspacePath, title, state, updatedAt, ...(latestTurn && { latestTurn }), ...(cli && { cli }),
       ...(runtime && { runtime }), ...(pending && { question: pending }),
       ...(['pending_start', 'active', 'waiting_approval'].includes(state) && latestTurn && { activeTurnId: latestTurn.id }) };
   }
-  async list(limit = 30) { return this.all().slice(0, limit).map(row => this.projection(row)); }
+  async list(limit = 30) {
+    return Promise.all(this.all().sort((a, b) => String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? '')))
+      .slice(0, limit).map(row => this.inspectStatus(row.sessionId, row)));
+  }
   async heartbeat() { const sessions = await this.list(100); return { sessions, catalog: sessions }; }
-  async status(id) { const row = this.rows.get(id) ?? this.history().find(row => row.sessionId === id); return row && this.projection(row); }
+  async status(id) { return this.inspectStatus(id, this.rows.get(id) ?? this.descriptor(id)); }
+
+  inspectStatus(id, row) {
+    if (!row) return undefined;
+    if (row.prompt && !row.prompt.finished) {
+      const disk = this.cli?.inspect(id, { operationId: row.latestTurn.id });
+      this.observeDisk(row, row.prompt, disk);
+    } else if (!row.prompt && this.cli) {
+      const persisted = this.cli.summary(id);
+      if (persisted) {
+        const disk = this.cli.inspect(id, { operationId: row.latestTurn?.id });
+        if (disk.latestTurn) row = { ...row, cli: persisted.cli, state: persisted.state, latestTurn: disk.latestTurn };
+      }
+    }
+    return this.projection(row);
+  }
   async projects() { return workspaceProjects(target, this.all().map(row => ({ path: row.workspacePath }))); }
   pendingQuestion(id) { return this.projection(this.rows.get(id) ?? {}).question; }
   async answerQuestion(id, questionId, optionId) {
@@ -171,7 +199,7 @@ export class AntigravityAcp {
 
   async send({ sessionId, expectedWorkspace, prompt, operationId, mode, model, thinking, recall }) {
     const existing = this.rows.get(sessionId);
-    const descriptor = existing ?? this.history().find(row => row.sessionId === sessionId);
+    const descriptor = existing ?? this.descriptor(sessionId);
     const workspace = workspaceKey(target, expectedWorkspace);
     if (!workspace || workspace !== workspaceKey(target, descriptor?.workspacePath)) return notSent('session_identity_mismatch');
     if (existing?.prompt?.finished) return notSent('antigravity_previous_turn_unconfirmed');
@@ -219,23 +247,50 @@ export class AntigravityAcp {
     row.state = 'pending_start';
     row.updatedAt = new Date(this.clock()).toISOString();
     row.reply = '';
-    const pending = row.prompt = { client, started: false, finished: false };
-    pending.timer = this.timers.setTimeout(() => {
-      if (row.prompt !== pending || pending.finished || pending.started) return;
-      this.finish(row, pending, 'failed', notStarted);
-      this.cancelPrompt(row, pending);
-    }, this.startTimeoutMs);
-    pending.timer?.unref?.();
+    const pending = row.prompt = { client, started: false, finished: false,
+      beforeCount: this.cli?.inspect(row.sessionId).count ?? 0 };
+    this.watchStart(row, pending, this.startTimeoutMs);
     void client.request('session/prompt', { sessionId: row.sessionId, prompt: [{ type: 'text', text }] }, { timeoutMs: 60 * 60_000 })
       .then(answer => {
+        this.observeDisk(row, pending, this.cli?.inspect(row.sessionId, { operationId: id }));
         if (answer?.stopReason === 'cancelled') this.finish(row, pending, 'interrupted');
-        else if (!pending.started) this.finish(row, pending, 'failed', notStarted);
+        else if (!pending.started) this.finish(row, pending, 'failed', pending.diskUnverified ? 'antigravity_start_not_verified' : notStarted);
         else this.finish(row, pending, 'completed');
       })
-      .catch(error => this.finish(row, pending, 'failed', pending.started ? 'antigravity_prompt_failed'
-        : error.code === 'NATIVE_REJECTED' ? 'antigravity_prompt_rejected' : notStarted))
+      .catch(error => {
+        this.observeDisk(row, pending, this.cli?.inspect(row.sessionId, { operationId: id }));
+        this.finish(row, pending, 'failed', pending.started ? 'antigravity_prompt_failed'
+          : error.code === 'NATIVE_REJECTED' ? 'antigravity_prompt_rejected'
+            : pending.diskUnverified ? 'antigravity_start_not_verified' : notStarted);
+      })
       .finally(() => { if (row.prompt === pending) row.prompt = null; });
     return { result: 'accepted', sessionId: row.sessionId, turnId: id, operationId, receipt: 'pending_start' };
+  }
+
+  observeDisk(row, pending, disk) {
+    if (row.prompt !== pending || pending.finished || !disk) return;
+    if (disk.matched && (disk.progressed || disk.latestTurn?.status === 'inProgress')) {
+      this.started(row);
+      if (disk.row?.updatedAt > row.updatedAt) row.updatedAt = disk.row.updatedAt;
+      if (['completed', 'interrupted'].includes(disk.latestTurn?.status)) this.finish(row, pending, disk.latestTurn.status);
+    }
+    pending.diskUnverified = disk.evidence === 'unknown' || disk.generated || !disk.matched && disk.count > pending.beforeCount;
+  }
+
+  watchStart(row, pending, delay) {
+    pending.timer = this.timers.setTimeout(() => {
+      if (row.prompt !== pending || pending.finished || pending.started) return;
+      this.observeDisk(row, pending, this.cli?.inspect(row.sessionId, { operationId: row.latestTurn.id }));
+      if (pending.started) return;
+      if (pending.diskUnverified) {
+        row.runtime.stage = '等待核对后台步骤';
+        this.watchStart(row, pending, 15_000);
+        return;
+      }
+      this.finish(row, pending, 'failed', notStarted);
+      this.cancelPrompt(row, pending);
+    }, delay);
+    pending.timer?.unref?.();
   }
 
   started(row) {
@@ -257,11 +312,19 @@ export class AntigravityAcp {
 
   async interrupt({ sessionId, expectedWorkspace, expectedTurnId }) {
     const row = this.rows.get(sessionId);
-    if (!row || !workspaceKey(target, expectedWorkspace)
-        || workspaceKey(target, expectedWorkspace) !== workspaceKey(target, row.workspacePath)) return notSent('session_identity_mismatch');
-    if (!row.prompt || row.latestTurn?.id !== expectedTurnId) return notSent('target_execution_changed');
-    if (!row.prompt.finished) this.finish(row, row.prompt, 'interrupted');
+    const descriptor = row ?? this.descriptor(sessionId);
+    if (!descriptor || !workspaceKey(target, expectedWorkspace)
+        || workspaceKey(target, expectedWorkspace) !== workspaceKey(target, descriptor.workspacePath)) return notSent('session_identity_mismatch');
+    if (!row?.prompt && (descriptor.cli || this.cli?.summary(sessionId))) {
+      return { ...notSent('antigravity_cli_owner_required'),
+        message: '当前指挥中心没有这条后台会话的 ACP 连接，请由启动该会话的终端中断。' };
+    }
+    if (!row?.prompt || row.latestTurn?.id !== expectedTurnId) return notSent('target_execution_changed');
+    this.observeDisk(row, row.prompt, this.cli?.inspect(sessionId, { operationId: expectedTurnId }));
+    if (row.prompt.finished) return notSent('target_execution_changed');
+    if (!row.prompt.finished && row.state === 'pending_start' && !row.prompt.diskUnverified) this.finish(row, row.prompt, 'interrupted');
     const nativeCancellation = this.cancelPrompt(row, row.prompt);
+    if (nativeCancellation === 'unconfirmed') return notSent('antigravity_cancel_not_sent');
     return { result: 'accepted', sessionId, turnId: expectedTurnId, nativeCancellation };
   }
 
@@ -284,9 +347,18 @@ export class AntigravityAcp {
 
   async read(sessionId, { limit = 3, maxChars = 12_000, turnId } = {}) {
     const row = this.rows.get(sessionId);
-    const descriptor = row ?? this.history().find(item => item.sessionId === sessionId);
-    const messages = (row?.messages ?? []).filter(message => !turnId || message.turnId === turnId).slice(-limit).reverse();
-    return formatConversation({ target, sessionId, workspacePath: descriptor?.workspacePath, messages }, maxChars);
+    const descriptor = row ?? this.descriptor(sessionId);
+    const disk = this.cli?.inspect(sessionId, { turnId: turnId ?? row?.latestTurn?.id, read: true });
+    const native = (row?.messages ?? []).filter(message => !turnId || message.turnId === turnId);
+    const matched = disk?.messages ?? [];
+    const messages = [...native];
+    for (const message of matched) {
+      if (!messages.some(existing => existing.turnId === message.turnId && existing.role === message.role
+          && (existing.text === message.text || message.role === 'user'))) messages.push(message);
+    }
+    const page = formatConversation({ target, sessionId, workspacePath: descriptor?.workspacePath ?? disk?.row?.workspacePath,
+      messages: messages.slice(-limit).reverse() }, maxChars);
+    return { ...page, ...(disk?.steps && { steps: disk.steps, cli: { ...disk.row?.cli, stepCount: disk.count } }) };
   }
 
   async close() { const client = await this.client?.catch(() => null); client?.close(); }
