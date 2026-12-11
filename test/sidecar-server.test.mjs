@@ -1812,6 +1812,37 @@ test('等待审批每轮只提醒一次，既不读正文也不计数，中断�
 
 const cageRecipient = { target: 'cage-claude', sessionId: 'cage-discussion',
   title: '克小姐调度会话', workspacePath: '/cage/myWork', state: 'idle' };
+
+test('Cage 发起方收到核验失败回执，用户消息不能改变回执标题', async t => {
+  for (const rejected of [true, false]) {
+    const sends = [];
+    const refusal = '核验失败、未执行。Agent 协作入口返回 ETIMEDOUT。';
+    const f = await fixture(t, {}, 'cage-claude', { mode: 'standalone',
+      readPage: turnId => ({ messages: [
+        { role: 'user', text: refusal, turnId },
+        { role: 'assistant', phase: 'final_answer', text: rejected ? refusal : '已执行。', turnId }
+      ] }),
+      adapterMethods: { 'cage-claude': {
+        verifyOrigin: async () => ({ sessionId: cageRecipient.sessionId, expectedWorkspace: cageRecipient.workspacePath }),
+        sendReturn: async args => { sends.push(args); return { result: 'accepted' }; }
+      } }
+    });
+    f.extraSessions.push(cageRecipient);
+    await probe(f);
+    await acceptCageDispatch(f);
+    f.conclude();
+    await probe(f);
+    assert.equal(sends.length, 1);
+    assert.equal(sends[0].sessionId, cageRecipient.sessionId);
+    if (rejected) {
+      assert.match(sends[0].prompt, /^【本次派单回执】核验失败、未执行/);
+      assert.match(sends[0].prompt, /ETIMEDOUT/);
+      assert.doesNotMatch(sends[0].prompt, /需要继续派单时可以直接派/);
+    } else assert.match(sends[0].prompt, /^【本次派单回执】已完成/);
+    await f.app.close();
+  }
+});
+
 const toCage = { autoRead: true, autoReadTarget: 'cage-claude', autoReadSessionId: cageRecipient.sessionId,
   autoReadWorkspacePath: cageRecipient.workspacePath };
 

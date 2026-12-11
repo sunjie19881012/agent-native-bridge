@@ -75,10 +75,13 @@ function approvalMessage(event) {
 }
 
 function terminalMessage(event, messages) {
+  const final = messages.findLast(message => message.role === 'assistant' && message.phase === 'final_answer');
+  const verificationFailed = /^核验失败、未执行(?:[\s。；，：:！!]|$)/.test(final?.text.trimStart() ?? '');
   const introduction = [
-    '【本次派单回执】' + terminalLabels[event.kind],
+    '【本次派单回执】' + (verificationFailed ? '核验失败、未执行' : terminalLabels[event.kind]),
     reference(event),
-    '请核对本次派单结果并向老板汇报。需要继续派单时可以直接派。',
+    verificationFailed ? '请核对本次派单的身份校验状态，再决定如何继续。'
+      : '请核对本次派单结果并向老板汇报。需要继续派单时可以直接派。',
     ...(messages.length ? [] : ['本轮暂无公开问答，请在原会话核对。'])
   ].join('\n');
   const summary = messages.map(message => {
