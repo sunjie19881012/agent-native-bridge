@@ -1332,7 +1332,9 @@ test('顶栏跟随目标显示有效 Codex 窗口和重置时间，DSH 按余额
   const f = await panelFixture(snapshot, '', { now: () => now });
   const quota = () => f.get('usage').children;
   const select = name => f.get('target-tabs').children.find(node => node.textContent === name).events.click();
-  assert.deepEqual(quota().map(node => node.textContent), ['Codex 7d 66% · 约 2天5小时 后']);
+  assert.deepEqual(quota()[0].children.map(node => [node.className, node.textContent]), [
+    ['quota-label', 'Codex 7d 66%'], ['quota-reset', '约 2天5小时 后重置']
+  ]);
   assert.equal(quota()[0].title, 'Codex 7d 66% 剩余 · 约 2天5小时 后重置');
   now += 3600_000;
   await f.timer.poll();

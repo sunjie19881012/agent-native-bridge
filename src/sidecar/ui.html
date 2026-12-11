@@ -62,7 +62,7 @@
   }
   p, h1, h2, h3 { margin: 0; }
   .muted { color: var(--muted); }
-  .top-row, .brand, .usage, .sync-status, .toolbar, .toolbar-main, .group-head, .card-head,
+  .top-row, .brand, .sync-status, .toolbar, .toolbar-main, .group-head, .card-head,
   .card-heading, .card-meta, .actions, .actions-main, .actions-end { display: flex; align-items: center; }
   .top-row, .toolbar, .group-head, .card-head, .actions { justify-content: space-between; }
   .top-row { gap: 6px; }
@@ -73,8 +73,9 @@
   .sync-status { gap: 4px; white-space: nowrap; font-size: 10px; color: var(--muted); }
   .sync-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--success); }
   .sync-status.is-paused .sync-dot, .sync-status.is-pending .sync-dot { background: var(--faint); }
-  .usage { flex: none; gap: 4px; }
-  .quota-pill { min-width: 44px; padding: 3px 4px; border: 1px solid var(--border);
+  .usage:not([hidden]):not(:empty) { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 112px), 1fr));
+    gap: 4px; margin-top: 6px; }
+  .quota-pill { min-width: 0; padding: 3px 5px; border: 1px solid var(--border); overflow-wrap: anywhere;
     border-radius: var(--radius-sm); background: var(--surface); font-size: 10px; }
   .quota-values { display: flex; justify-content: space-between; gap: 3px; color: var(--muted); line-height: 1.25; }
   .quota-values strong { color: var(--text); font-weight: 650; font-variant-numeric: tabular-nums; }
@@ -82,11 +83,12 @@
   .quota-tier-peak { color: var(--attention); }
   .quota-track { height: 2.5px; margin-top: 3px; border-radius: 2px; background: var(--surface-subtle); overflow: hidden; }
   .quota-fill { display: block; height: 100%; width: var(--fill, 0%); background: linear-gradient(90deg, var(--accent), var(--sky)); }
-  .quota-ring { display: inline-flex; gap: 4px; align-items: center; white-space: nowrap; font-size: 10px; }
-  .quota-ring::before { content: ''; width: 12px; height: 12px; border-radius: 50%; flex: none;
+  .quota-ring { display: grid; grid-template-columns: 12px minmax(0, 1fr); align-items: center; column-gap: 5px; }
+  .quota-ring::before { content: ''; grid-area: 1 / 1; width: 12px; height: 12px; border-radius: 50%;
     background: conic-gradient(var(--ring-color, var(--accent)) var(--fill), var(--border) 0);
     mask-image: radial-gradient(transparent 47%, black 50%); }
   .quota-ring.low { color: var(--attention); --ring-color: var(--attention); }
+  .quota-reset { grid-column: 2; color: var(--muted); font-size: 9px; }
   .tool-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 8px 0; border-bottom: 1px solid var(--border); }
   .search-bar { display: flex; flex: 1 1 148px; align-items: center; gap: 5px; min-width: 0; padding: 0 6px;
     border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--faint); }
@@ -236,8 +238,8 @@
         <h1>Agent指挥中心</h1>
         <span id="sync-status" class="sync-status is-pending"><span class="sync-dot" aria-hidden="true"></span><span id="synced">待同步</span></span>
       </div>
-      <div class="usage" id="usage" aria-label="Codex 剩余额度"></div>
     </div>
+    <div class="usage" id="usage" aria-label="剩余额度"></div>
     <div class="tool-row">
       <div class="search-bar">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4 4"/></svg>
@@ -1126,10 +1128,12 @@
       for (const [period, { remainingPercent, resetsAt }] of periods) {
         if (!Number.isFinite(remainingPercent)) continue;
         const label = names[id] + ' ' + period + ' ' + Math.round(remainingPercent) + '%';
-        const reset = Number.isFinite(resetsAt) ? ' · ' + countdown(resetsAt < 1e12 ? resetsAt * 1000 : resetsAt, now) : '';
-        const item = el('span', 'quota-ring' + (remainingPercent < 15 ? ' low' : ''), label + reset);
+        const reset = Number.isFinite(resetsAt) ? countdown(resetsAt < 1e12 ? resetsAt * 1000 : resetsAt, now) : '';
+        const item = el('span', 'quota-pill quota-ring' + (remainingPercent < 15 ? ' low' : ''));
+        item.append(el('span', 'quota-label', label));
+        if (reset) item.append(el('span', 'quota-reset', reset + '重置'));
         item.style.setProperty('--fill', remainingPercent + '%');
-        item.title = label + ' 剩余' + (reset ? reset + '重置' : '');
+        item.title = label + ' 剩余' + (reset ? ' · ' + reset + '重置' : '');
         quota.append(item);
       }
     }
