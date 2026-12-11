@@ -598,7 +598,7 @@ export async function startSidecar({
     return combineCodexCatalog(catalog, catalog?.models);
   }
 
-  async function createSession(body, uiConversationId, answer, hostView) {
+  async function createSession(body, uiConversationId, answer, hostView, fromDashboard) {
     const { target, workspacePath, thinking } = body;
     if (!isTarget(target) || !adapters[target]?.create) return answer(400, { error: 'invalid_target', message: '请选择已配置的目标端' });
     if (typeof workspacePath !== 'string' || workspacePath.length > 4096 || !workspaceKey(target, workspacePath)) {
@@ -622,7 +622,25 @@ export async function startSidecar({
     }
     const title = body.title?.trim() || [...(prompt?.trim().split(/\r?\n/, 1)[0] ?? '')].slice(0, 36).join('') || '新会话';
     const conversationId = validHostId(body.conversationId) ? body.conversationId : uiConversationId;
-    const operationId = validHostId(conversationId) && prompt !== undefined ? randomUUID() : undefined;
+    let source = validHostId(conversationId)
+      ? { target: 'antigravity', sessionId: conversationId, projectId: body.projectId } : null;
+    if (body.cageSessionId !== undefined) {
+      if (!fromDashboard) return answer(403, { error: 'invalid_dashboard_source', message: '请在 Cage 右栏创建并绑定会话' });
+      const sessionId = body.cageSessionId;
+      if (typeof sessionId !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(sessionId)
+          || !prompt || !cageAutoReadSources.includes(target)) {
+        return answer(400, { error: 'invalid_create_binding', message: '请选择支持回推的目标端并填写首条消息' });
+      }
+      // The dashboard chooses a return destination. MCP dispatch identity still requires its own proof.
+      const destination = await Promise.resolve().then(() => cage?.status(sessionId)).catch(() => null);
+      if (destination?.sessionId !== sessionId || destination.canSend !== true
+          || typeof destination.workspacePath !== 'string' || !path.posix.isAbsolute(destination.workspacePath)) {
+        return answer(409, { error: 'cage_create_binding_unavailable', message: '当前 Cage 会话暂不可接收回推，尚未创建目标会话' });
+      }
+      source = { target: 'cage-claude', sessionId, expectedWorkspace: destination.workspacePath,
+        title: cleanPairText(destination.title, 80) };
+    }
+    const operationId = source && prompt !== undefined ? randomUUID() : undefined;
     const dispatchStartedAt = clock();
     const result = await adapters[target].create({
       workspacePath, title, ...(prompt !== undefined && { prompt: operationId ? '[AGY_BRIDGE_OP:' + operationId + ']\n' + prompt : prompt }),
@@ -640,7 +658,7 @@ export async function startSidecar({
     if (started) {
       await rememberDispatch({ action: 'create', target, sessionId: result.sessionId, workspacePath: result.workspacePath, tracking: true, operationId, dispatchStartedAt,
         turnId: result.promptDelivery?.turnId, beforeTurnId: result.promptDelivery?.beforeTurnId, receipt: result.promptDelivery?.receipt
-      }, operationId && { target: 'antigravity', sessionId: conversationId, projectId: body.projectId });
+      }, source);
     }
     heartbeat.nudge(target);
     return answer(200, { created: { ...result, ...((started && operationId) && { bound: true }) }, state: view(hostView) });
@@ -949,7 +967,7 @@ export async function startSidecar({
       if (url.pathname === '/api/origin-dispatch') return await reserveOrigin(body, answer);
       if (url.pathname === '/api/create') {
         return await createSession(dashboard ? { ...body, conversationId: undefined, projectId: undefined } : body,
-          uiConversationId, answer, relayed);
+          uiConversationId, answer, relayed, fromDashboard);
       }
       if (url.pathname === '/api/refresh') {
         const reason = url.searchParams.get('reason') === 'focus' ? 'focus' : 'manual';

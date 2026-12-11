@@ -276,7 +276,7 @@
     <textarea id="create-prompt" aria-label="首条消息" placeholder="首条消息（Codex 必填；DSH 可选）"></textarea>
     <div class="create-actions">
       <button id="create-cancel" type="button">取消</button>
-      <button id="create-submit" class="primary" type="button">创建并绑定</button>
+      <button id="create-submit" class="primary" type="button">创建会话</button>
     </div>
   </section>
   <button id="outside-approvals" class="outside-approvals" type="button" hidden></button>
@@ -348,6 +348,7 @@
     const sessionId = data.sessionId?.toLowerCase() ?? null;
     if (sessionId === cageConversation) return;
     cageConversation = sessionId;
+    updateCreateSubmit();
     if (state) update(state);
   });
 
@@ -1247,6 +1248,13 @@
   const fallbackEfforts = ['low', 'medium', 'high', 'xhigh', 'max'];
   const createOption = (value, label = value) => Object.assign(el('option', '', label), { value });
 
+  function updateCreateSubmit() {
+    if (creating) return;
+    const binds = createPrompt.value.trim() && (hostConversation()
+      || (cageConversation && createTarget.value !== 'cage-claude'));
+    createSubmit.textContent = binds ? '创建并绑定' : '创建会话';
+  }
+
   function closeCreatePanel() {
     createPanel.hidden = true;
     projectRequest++;
@@ -1292,6 +1300,7 @@
 
   async function loadProjects() {
     const target = createTarget.value;
+    updateCreateSubmit();
     const requestId = ++projectRequest;
     createModel.disabled = createThinking.disabled = true;
     createModelInput.hidden = true;
@@ -1331,6 +1340,7 @@
     return loadProjects();
   };
   createTarget.addEventListener('change', loadProjects);
+  createPrompt.addEventListener('input', updateCreateSubmit);
   createModel.addEventListener('change', updateCreateThinking);
   createModelInput.addEventListener('input', updateCreateThinking);
   createCancel.onclick = closeCreatePanel;
@@ -1340,6 +1350,7 @@
     const workspacePath = (createWorkspace.hidden ? createPath.value : createWorkspace.value).trim();
     const title = createTitle.value.trim();
     const prompt = createPrompt.value;
+    const cageSessionId = prompt.trim() && target !== 'cage-claude' ? cageConversation : null;
     const thinking = createThinking.disabled ? '' : createThinking.value;
     const model = createCatalog.supportsModel ? selectedCreateModel() : '';
     if (!workspacePath) return feedback('请选择或填写目标端的工作区绝对路径');
@@ -1353,19 +1364,21 @@
     try {
       const next = await request('/api/create', {
         target, workspacePath, ...(title && { title }), ...(prompt.trim() && { prompt }),
+        ...(cageSessionId && { cageSessionId }),
         ...(thinking && { thinking }), ...(model && { model })
       });
       closeCreatePanel();
       createTitle.value = createPrompt.value = createPath.value = createThinking.value = createModel.value = createModelInput.value = '';
       createModelInput.hidden = true;
       update(next.state);
-      feedback('已创建会话');
+      feedback(next.created.bound ? '已创建并绑定主会话' : cageSessionId
+        ? '已创建会话，但首条消息未确认送达，未绑定主会话' : '已创建会话');
     } catch (error) {
       feedback(!error.message || /^HTTP /.test(error.message) ? '未能确认是否已创建，请先在原窗口核对' : error.message);
     } finally {
       inputs.forEach((input, index) => { input.disabled = disabled[index]; });
       creating = false;
-      createSubmit.textContent = '创建会话';
+      updateCreateSubmit();
     }
   };
 

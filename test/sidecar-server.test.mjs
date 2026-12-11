@@ -1317,6 +1317,44 @@ test('侧栏新建表单默认选中当前端，切端更新工作区与思考�
   assert.equal(get('feedback').textContent, '已创建会话');
 });
 
+test('Cage 右栏新建提交当前宿主会话，宿主清空时使用普通创建', async () => {
+  const sessionId = randomUUID();
+  const createdTask = panelRow(target, '二开培训实践');
+  const snapshot = { mode: 'standalone', prefs: { sessions: {} },
+    currentInitiator: { target: 'cage-claude', sessionId: randomUUID() }, targets: { [target]: panelTarget([]) } };
+  const f = await panelFixture(snapshot, '', { dashboardToken: 'fixture_token', webView: true, createRoute: (route, options) => {
+    if (route.startsWith('/api/projects?')) return Response.json({ projects: [{ path: '/mock' }], requiresPrompt: true });
+    const bound = !!JSON.parse(options.body).cageSessionId;
+    const state = bound ? { ...snapshot, targets: { [target]: panelTarget([createdTask, panelRow(target, '其他任务')]) },
+      prefs: { sessions: { [target + ':' + createdTask.sessionId]: {
+        mainSession: { target: 'cage-claude', sessionId, title: '二开培训资料整改' }
+      } } } } : snapshot;
+    return Response.json({ created: { bound }, state });
+  } });
+  const select = sessionId => f.hostMessage({ kind: 'cage-wsl-conversation', sessionId });
+  const submit = f.get('create-submit');
+  const prompt = f.get('create-prompt');
+  await f.get('new-session').onclick();
+  select(sessionId);
+  assert.equal(submit.textContent, '创建会话');
+  prompt.value = '新任务';
+  prompt.events.input();
+  assert.equal(submit.textContent, '创建并绑定');
+  await submit.onclick();
+  assert.equal(JSON.parse(f.requests.at(-1)[1].body).cageSessionId, sessionId);
+  assert.equal(f.get('feedback').textContent, '已创建并绑定主会话');
+  f.get('current-only').onclick();
+  assert.match(f.get('targets').textContent, /二开培训实践.*主会话：克小姐 · 二开培训资料整改/);
+  assert.doesNotMatch(f.get('targets').textContent, /其他任务/);
+  await f.get('new-session').onclick();
+  prompt.value = '普通新任务';
+  select(null);
+  assert.equal(submit.textContent, '创建会话');
+  await submit.onclick();
+  assert.equal(JSON.parse(f.requests.at(-1)[1].body).cageSessionId, undefined);
+  assert.equal(f.get('feedback').textContent, '已创建会话');
+});
+
 test('顶栏跟随目标显示有效 Codex 窗口和重置时间，DSH 按余额、消耗、次数回退', async () => {
   let now = Date.parse('2026-11-27T12:00:00+08:00');
   const codex = 'win-codex';
@@ -1814,6 +1852,41 @@ test('等待审批每轮只提醒一次，既不读正文也不计数，中断�
 
 const cageRecipient = { target: 'cage-claude', sessionId: 'cage-discussion',
   title: '克小姐调度会话', workspacePath: '/cage/myWork', state: 'idle' };
+
+test('Cage 右栏创建 101 会话时绑定已就绪的主会话，并将首轮结果推回该会话', async t => {
+  const recipient = { ...cageRecipient, sessionId: randomUUID(), canSend: true };
+  const creates = [];
+  const returns = [];
+  const f = await fixture(t, {}, 'cage-claude', { mode: 'standalone', adapterMethods: {
+    'cage-claude': {
+      status: async sessionId => sessionId === recipient.sessionId ? recipient : null,
+      sendReturn: async args => { returns.push(args); return { result: 'accepted' }; }
+    },
+    [target]: { create: async args => {
+      creates.push(args);
+      return { result: 'created', sessionId: id, workspacePath: args.workspacePath,
+        promptDelivery: { result: 'accepted', turnId: lastTurn } };
+    } }
+  } });
+  const input = { target, workspacePath: '/mock', prompt: '首条任务', cageSessionId: recipient.sessionId };
+  assert.equal((await f.request('POST', '/api/create', input, { 'X-Sidecar-Token': uiToken })).status, 401);
+  assert.equal((await f.request('POST', '/api/create', { ...input, cageSessionId: 'invalid' })).status, 400);
+  assert.equal((await f.request('POST', '/api/create', { ...input, cageSessionId: randomUUID() })).status, 409);
+  assert.equal(creates.length, 0);
+  const created = await f.request('POST', '/api/create', { ...input, conversationId: 'ignored-agy-chat' });
+  assert.equal(created.status, 200);
+  assert.equal(created.body.created.bound, true);
+  const { sessionId, expectedWorkspace, title, dispatchId } = autoReadPref(f).mainSession;
+  assert.deepEqual({ sessionId, expectedWorkspace, title }, {
+    sessionId: recipient.sessionId, expectedWorkspace: recipient.workspacePath, title: recipient.title
+  });
+  assert.equal(creates[0].prompt, '[AGY_BRIDGE_OP:' + dispatchId + ']\n' + input.prompt);
+  await probe(f);
+  f.conclude();
+  await probe(f);
+  assert.deepEqual(returns.map(row => [row.sessionId, row.expectedWorkspace]), [[sessionId, expectedWorkspace]]);
+  assert.match(returns[0].prompt, /safe answer/);
+});
 
 test('Cage 发起方收到核验失败回执，用户消息不能改变回执标题', async t => {
   for (const rejected of [true, false]) {
