@@ -7,6 +7,8 @@ import { hasDispatchedTurn } from '../shared/conversation.mjs';
 
 const roles = ['host', 'lead', 'participant'];
 export const discussionTargets = ['win-codex', 'win-antigravity', 'win-dsh', 'cage-claude'];
+const nicknames = { 'win-codex': '约翰', '101-codex': '马克', 'win-dsh': '大肥鱼', '101-dsh': '小肥鱼',
+  'cage-claude': '克小姐', 'win-antigravity': '吉米尼' };
 const liveStates = ['pending_start', 'active', 'waiting_approval', 'running'];
 const doneStates = ['completed', 'failed', 'interrupted', 'cancelled'];
 const sizeLimit = 4 * 1024 * 1024;
@@ -26,7 +28,8 @@ export function mentionedMembers(text, members, author) {
     const name = match[1].replace(/[.]+$/, '');
     if (name.toLowerCase() === 'all') for (const member of order) tokens.add(member.id);
     else {
-      const member = order.find(row => row.name === name || row.target === name);
+      const aliases = order.filter(row => nicknames[row.target] === name);
+      const member = order.find(row => row.name === name || row.target === name) ?? (aliases.length === 1 ? aliases[0] : undefined);
       if (member) tokens.add(member.id);
     }
   }
@@ -47,7 +50,7 @@ function publicRoom(room, viewer, full = false) {
     summaryError: room.summaryError, backgroundStatus: room.backgroundStatus, hostNote: room.hostNote, attachments: room.attachments, conclusionDirectory: room.conclusionDirectory,
     members: members.map(member => {
       const { id, name, role, target, model, thinking, workspacePath, sessionId, status, error, existing, ready } = member;
-      return { id, name, role, target, model, thinking, workspacePath, ...(owner && { sessionId }), status, error, existing, ready,
+      return { id, name, nickname: nicknames[target], role, target, model, thinking, workspacePath, ...(owner && { sessionId }), status, error, existing, ready,
         recallAvailable: canRecall(member), needsSession: !sessionId };
     }),
     messages: visible };
@@ -172,10 +175,10 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     member.error = error;
   }
 
-  function recall(member) {
+  function recall(member, verifyOnly = false) {
     const job = member.lostJob;
     if (!canRecall(member) || member.job) return false;
-    member.job = { ...job, stage: member.sessionId ? 'recover' : 'ready', deadline: clock() + resultDeadlineMs, missingAnswer: 0, offline: 0, readFailures: 0,
+    member.job = { ...job, verifyOnly, stage: member.sessionId ? 'recover' : 'ready', deadline: clock() + resultDeadlineMs, missingAnswer: 0, offline: 0, readFailures: 0,
       recallAttempt: (job.recallAttempt ?? 0) + 1 };
     member.status = 'thinking';
     return true;
@@ -321,6 +324,8 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       if (turn && turn === latest?.id && !doneStates.includes(latestStatus)) return;
       if (answer && (turn !== latest?.id || latestStatus === 'completed')) {
         storeTurn(room, member, job, answer, turn === latest?.id ? session.runtime : undefined);
+      } else if (job.stage === 'recover' && job.verifyOnly) {
+        fail(member, member.error, job);
       } else if (job.stage === 'recover') {
         job.stage = 'ready';
         job.retryDelivery = true;
@@ -576,17 +581,19 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         member.ready = null;
         room.phase = 'check';
         prepare(room, member, 'ready');
-      } else if (body.action === 'recall' && ['running', 'closing'].includes(room.state)) {
+      } else if (['recall', 'recheck'].includes(body.action) && ['running', 'closing'].includes(room.state)) {
         const sender = room.members.find(member => sameSource(member, viewer));
         const member = room.members.find(row => row.id === body.memberId || row.name === body.memberId);
+        const verifyOnly = body.action === 'recheck';
         if ((!canManage(room, viewer) && sender?.role !== 'host') || !member
-            || room.state === 'closing' && member.lostJob?.kind !== 'summary' || !recall(member)) {
+            || verifyOnly && !member.sessionId || room.state === 'closing' && member.lostJob?.kind !== 'summary' || !recall(member, verifyOnly)) {
           throw conflict('该成员当前没有可召回的派发');
         }
       } else if (body.action === 'reinvite' && canManage(room, viewer) && ['running', 'closing'].includes(room.state)) {
         const member = room.members.find(row => row.id === body.memberId);
         const job = member?.lostJob;
-        if (!member?.sessionId || !job || member.job || !adapters[member.target]?.create
+        const adapter = member && adapters[member.target];
+        if (!member || !canRecall(member) || member.job || !(adapter?.createDiscussion || adapter?.create)
             || room.state === 'closing' && job.kind !== 'summary') {
           throw conflict('成员没有可以换会话重试的派发');
         }

@@ -95,6 +95,7 @@ a { color: var(--accent); }
 .phase-card tbody tr { border-top: 1px solid var(--chip); }
 .phase-card td:last-child { text-align: right; }
 .phase-card td .state-badge { white-space: normal; }
+.phase-card .model-pending { margin-inline-start: 5px; white-space: nowrap; }
 .phase-card .dot { display: inline-block; vertical-align: middle; width: 8px; height: 8px; border-radius: 50%;
   background: var(--role-color, var(--owner)); margin-right: 6px; }
 .float-panel { position: fixed; inset: auto; margin: 0; max-width: calc(100vw - 20px); max-height: 70vh; overflow: auto;
@@ -246,7 +247,7 @@ const roleNames = { host: '主持人', lead: '主力', participant: '参与方',
 const roomStates = { running: '讨论中', paused: '已暂停', closing: '正在收尾', finished: '已结束', failed: '收尾失败' };
 const memberStates = { thinking: '思考中', replied: '已回复', waiting: '待 @', failed: '失败', queued: '排队中',
   ready: '已就绪', unanswered: '未回应', offline: '会话离线', pending_start: '等待开始' };
-const labels = { 'win-codex': '约翰', '101-codex': '马克', 'win-dsh': 'Windows-DSH', '101-dsh': '101 DSH',
+const labels = { 'win-codex': '约翰', '101-codex': '马克', 'win-dsh': '大肥鱼', '101-dsh': '小肥鱼',
   'cage-claude': '克小姐', 'win-antigravity': '吉米尼' };
 const levels = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 const headers = { 'Content-Type': 'application/json', 'X-Sidecar-Token': dashboardToken };
@@ -320,7 +321,7 @@ const friendlyErrors = {
 function readableError(error) {
   if (!error) return '';
   if (Object.hasOwn(friendlyErrors, error)) return friendlyErrors[error];
-  if (/未找到这次派发的回答|未取得公开答复/.test(error)) return '未找到派发回答';
+  if (/未找到派发回答|未找到这次派发的回答|未取得公开答复|已派发的回答尚未进入讨论框/.test(error)) return '还没收到回复';
   if (/无法连接|离线/.test(error)) return '会话离线';
   if (/^[a-z0-9_-]+$/i.test(error)) return '未能取得回执';
   return error.replace(/\bHTTP \d{3}\b/g, '连接失败')
@@ -334,8 +335,19 @@ function memberBadge(member) {
       : ['queued', 'thinking'].includes(member.status) ? 'info' : '';
   return chip(readableError(member.error) || memberStates[member.status] || '待确认', 'state-badge ' + kind);
 }
-function avatar(name) { return node('span', [...name][0], 'avatar'); }
-const targetNames = { 'cage-claude': 'Cage', 'win-antigravity': 'Antigravity', 'win-codex': 'Windows Codex', 'win-dsh': 'Windows DSH' };
+function avatar(name) { return node('span', ({ 老板: '板', 大肥鱼: '鱼', 小肥鱼: '鱼' })[name] ?? [...name][0], 'avatar'); }
+const displayName = member => member.nickname ?? labels[member.target] ?? member.name;
+const targetNames = { 'cage-claude': 'Cage', 'win-antigravity': 'Antigravity', 'win-codex': 'Windows Codex',
+  'win-dsh': 'Windows DSH', '101-codex': '101 Codex', '101-dsh': '101 DSH' };
+
+function readinessAction(member, value) {
+  if (!member.recallAvailable || member.status !== 'unanswered' || value.state !== 'running') return null;
+  if (!member.needsSession && ['cage_receipt_unavailable', 'dispatch_receipt_unknown'].includes(member.error)) return ['重新核对', 'recheck'];
+  if (['回复未收录', '会话离线', '会话暂不能接收消息', '无法接续 Antigravity 原会话'].includes(readableError(member.error))) {
+    return ['换新会话并邀请', 'reinvite'];
+  }
+  return [member.needsSession ? '补建会话' : '召回', 'recall'];
+}
 function showAttachments(where, rows = []) {
   if (!rows.length) return;
   const labels = node('div', undefined, 'row');
@@ -391,7 +403,7 @@ function memberActions(member, value) {
   const menu = $('member-menu');
   menu.replaceChildren();
   const heading = node('div', undefined, 'row');
-  heading.append(node('strong', member.name, 'grow'), chip(roleNames[member.role]), memberBadge(member));
+  heading.append(node('strong', displayName(member), 'grow'), chip(roleNames[member.role]), memberBadge(member));
   menu.append(heading);
   const act = (action, fields = {}) => {
     menu.hidePopover();
@@ -449,13 +461,14 @@ function renderMembers(value) {
     });
     card.className = 'member-card role-' + member.role;
     card.setAttribute('aria-haspopup', 'true');
-    card.setAttribute('aria-label', member.name + ' · ' + roleNames[member.role]);
+    const name = displayName(member);
+    card.setAttribute('aria-label', name + ' · ' + roleNames[member.role]);
     const identity = node('span', undefined, 'member-identity');
-    identity.append(node('strong', member.name + ' · ' + roleNames[member.role]), node('small', [
+    identity.append(node('strong', name + ' · ' + roleNames[member.role]), node('small', [
       targetNames[member.target] ?? member.target, member.ready?.model ?? member.model,
       member.ready?.thinking ?? member.thinking, member.existing && '沿用现有会话'
     ].filter(Boolean).join(' · ')));
-    card.append(avatar(member.name), identity, memberBadge(member));
+    card.append(avatar(name), identity, memberBadge(member));
     list.append(card);
   }
   return list;
@@ -506,11 +519,20 @@ function phaseCard(value) {
   for (const member of value.members) {
     const row = rows.insertRow();
     const person = row.insertCell();
-    person.append(node('span', undefined, 'dot role-' + member.role), document.createTextNode(member.name + ' · ' + roleNames[member.role]));
-    row.insertCell().textContent = member.ready ? member.ready.model + ' · ' + member.ready.thinking : '待回报';
+    person.append(node('span', undefined, 'dot role-' + member.role), document.createTextNode(displayName(member) + ' · ' + roleNames[member.role]));
+    const model = row.insertCell();
+    model.textContent = [member.ready?.model ?? member.model ?? '沿用默认', member.ready?.thinking ?? member.thinking].filter(Boolean).join(' · ');
+    if (!member.ready) model.append(chip('待确认', 'chip model-pending'));
     row.insertCell().append(memberBadge(member));
     const action = row.insertCell();
-    const control = button(member.recallAvailable ? '处理' : '详情', () => {
+    const primary = readinessAction(member, value);
+    if (primary) {
+      const control = button(primary[0], () => roomAction(primary[1], { memberId: member.id }));
+      control.className = 'small-button';
+      action.append(control);
+      continue;
+    }
+    const control = button('详情', () => {
       const menu = $('member-menu');
       if (menu.matches(':popover-open')) menu.hidePopover();
       menu.dataset.member = member.id;
@@ -579,10 +601,10 @@ function renderRoom(value) {
       stream.append(node('div', '第 ' + lastRound + ' 轮' + (lastRound === 1 ? ' · 各自独立作答' : ''), 'round'));
     }
     const author = value.members.find(member => member.id === entry.author);
-    stream.append(messageRow({ name: author?.name ?? (entry.author === 'system' ? '讨论室' : '老板'),
+    stream.append(messageRow({ name: author ? displayName(author) : entry.author === 'system' ? '讨论室' : '老板',
       role: author?.role ?? (entry.author === 'system' ? 'system' : 'owner'), text: entry.content, time: entry.at,
       kind: entry.kind === 'background' ? '背景摘要' : undefined, attachments: entry.attachments,
-      to: (entry.to ?? []).map(id => value.members.find(member => member.id === id)?.name).filter(Boolean).map(name => '@' + name) }));
+      to: (entry.to ?? []).map(id => value.members.find(member => member.id === id)).filter(Boolean).map(member => '@' + displayName(member)) }));
   }
   stream.scrollTop = stick ? stream.scrollHeight : sameRoom ? scroll : 0;
   const wideHeading = node('h2', '成员', 'wide-only');
@@ -686,7 +708,9 @@ message.addEventListener('input', () => {
   picker.replaceChildren();
   picker.hidden = !found;
   if (!found) return;
-  for (const name of ['All', ...room.members.map(member => member.name)].filter(name =>
+  const names = room.members.map(displayName);
+  const mentions = room.members.map((member, index) => names.indexOf(names[index]) === names.lastIndexOf(names[index]) ? names[index] : member.name);
+  for (const name of ['All', ...mentions].filter(name =>
     name.toLowerCase().startsWith(found[1].toLowerCase()))) {
     picker.append(button('@' + name, () => {
       const end = message.selectionStart;

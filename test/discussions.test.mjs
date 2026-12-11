@@ -67,6 +67,7 @@ test('mention parsing excludes senders, recognizes Chinese punctuation and avoid
   const names = members.map((member, index) => ({ ...member, id: String(index) }));
   assert.deepEqual(mentionedMembers('请@约翰，foo@克小姐 @小深。', names, '2'), ['1']);
   assert.deepEqual(mentionedMembers('＠All', names, '1'), ['0', '2']);
+  assert.deepEqual(mentionedMembers('请 @大肥鱼 看一下', [{ id: 'legacy', name: 'Windows-DSH', target: 'win-dsh' }]), ['legacy']);
 });
 
 test('就绪阶段可以召回尚未建会话的 DSH，并从 Codex 原生派单认领 READY', async () => {
@@ -216,6 +217,11 @@ test('recall correlates late answers, retries the same question and deduplicates
   native.sessions.get(participant.sessionId).latestTurn = { id: 'turn-' + next, status: 'failed' };
   await engine.tick();
   assert.equal((await read()).members[1].status, 'unanswered');
+  await engine.action({ action: 'recheck', roomId, memberId: 'part' });
+  await engine.tick();
+  await engine.tick();
+  assert.equal((await read()).members[1].status, 'unanswered');
+  assert.equal(native.calls.length, 0);
   await engine.action({ action: 'recall', roomId, memberId: 'part' });
   await engine.tick();
   await engine.tick();
@@ -246,6 +252,23 @@ test('unknown session creation is not automatically replayed after restart', asy
   await resumed.action({ action: 'recall', roomId, memberId: member.id });
   await resumed.tick();
   assert.deepEqual(native.calls.filter(row => row.target === 'cage-claude').map(row => row.operationId), [originalOperation]);
+  await resumed.close();
+});
+
+test('失去新会话回执时，换新会话可以用新派发编号邀请成员', async () => {
+  const native = fixture();
+  let saved;
+  const setup = { adapters: native.adapters, directory: tmpdir(), save: async value => { saved = value; } };
+  await createDiscussions(setup).action(initial);
+  const { id: roomId, members: [host] } = saved.rooms[0];
+  const originalOperation = host.job.operationId;
+  host.job.stage = 'starting';
+  const resumed = createDiscussions({ ...setup, previous: saved });
+  await resumed.action({ action: 'reinvite', roomId, memberId: host.id });
+  const newOperation = saved.rooms[0].members[0].job.operationId;
+  assert.notEqual(newOperation, originalOperation);
+  await resumed.tick();
+  assert.deepEqual(native.calls.filter(row => row.target === 'cage-claude').map(row => row.operationId), [newOperation]);
   await resumed.close();
 });
 
