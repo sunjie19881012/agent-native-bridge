@@ -14,7 +14,7 @@
 | 方案 | 状态 | 派单编号 |
 |---|---|---|
 | [放宽限制与状态栏](2026-12-11-放宽限制与状态栏.md)（10 项） | 第 1–8、10 项已上线，第 9 项已完成。待 review 后提交 | `op-cage-loosen-restrictions-20261211-01`、`op-cage-statusline-style-20261211-03` |
-| [指挥中心增强方案](2026-12-11-指挥中心增强方案.md)（7 项） | 本地候选见 `8bbfeaa`、`408f5a4`。E2 和 E3 尚有客户端接口限制，待确认上线 | `op-push-and-enhance-20261211-01`、`op-push-and-enhance-20261211-01-addendum-quota` |
+| [指挥中心增强方案](2026-12-11-指挥中心增强方案.md)（8 项） | E1–E7 的提交见 `8bbfeaa`、`408f5a4`。E8 已实现，部署前核对原生客户端能力和共享附件路径 | `op-push-and-enhance-20261211-01`、`op-push-and-enhance-20261211-01-addendum-quota`、`op-e8-discussion-room-20261211-01` |
 
 ## 已上线
 

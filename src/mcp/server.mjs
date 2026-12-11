@@ -41,6 +41,16 @@ function defineTools(targetNames, autoWake, cageOriginStdin) {
     ...(cageOriginStdin ? [toolDefinition('bridge_answer', '用已认证的发起会话回复同轮的原生问题。权限审批由用户在界面处理。', {
       ...session, questionId: text(200), optionId: text(200)
     }, [...sessionKeys, 'questionId', 'optionId'], false)] : []),
+    ...(cageOriginStdin ? [
+      toolDefinition('bridge_discussion_create', '新建讨论室，为成员新开专用会话。membersJson 是成员数组的 JSON，每项含 name、target、role、workspacePath，可选 model、thinking。role 为 host、lead 或 participant。', {
+        title: text(120), topic: text(24_000), membersJson: text(64_000), requestId: text(120),
+        maxRounds: number(40, 6), maxMessages: number(300, 60)
+      }, ['title', 'topic', 'membersJson', 'requestId'], false),
+      toolDefinition('bridge_discussion_read', '读取当前发起会话或成员可以查看的讨论。省略 roomId 列出可见讨论，首轮结束后可传 full=true 读取全文。', { roomId: text(80), full: { type: 'boolean' } }, [], true),
+      toolDefinition('bridge_discussion_post', '以已认证的发起者或房间主持人身份发言，支持 @成员名。', {
+        roomId: text(80), message: text(24_000)
+      }, ['roomId', 'message'], false)
+    ] : []),
     toolDefinition('bridge_read', '分页读取原会话的公开问答。派发回执未知时，用 operationId 核对历史。', {
       ...session, cursor: text(16_384), limit: number(20, 3), maxChars: number(24_000, 12_000)
     }, sessionKeys, true),
@@ -230,6 +240,20 @@ export function createToolInvoker(adapters, {
   return async function invokeTool(name, args) {
     if (excludedTargets.has(args.target)) {
       throw new BridgeError('TARGET_EXCLUDED', '当前 MCP 实例禁止访问该目标。');
+    }
+    if (name.startsWith('bridge_discussion_')) {
+      if (!hasCageOrigin) throw new BridgeError('CAGE_ORIGIN_REQUIRED', '讨论室需要已登记的 Cage 会话。');
+      const { membersJson, ...input } = args;
+      let members;
+      if (membersJson !== undefined) {
+        try { members = JSON.parse(membersJson); }
+        catch { throw new BridgeError('INVALID_ARGUMENTS', '成员清单须为 JSON 数组。'); }
+      }
+      const suffix = name.slice('bridge_discussion_'.length);
+      const action = suffix === 'read' && !args.roomId ? 'list' : suffix;
+      const result = await post('/api/discussion-mcp', { action, ...input, members, proof: cageOrigin },
+        { timeoutMs: 8000, json: true });
+      return result || { error: '指挥中心讨论室不可用' };
     }
     if (name === 'bridge_answer') {
       const ok = hasCageOrigin && await originRequest('/api/origin-answer', { ...args, proof: cageOrigin });

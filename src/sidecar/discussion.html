@@ -1,0 +1,546 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>讨论室 · Agent 指挥中心</title>
+<style>
+:root { color-scheme: light dark; --background: #f2f5f9; --surface: #fff; --ink: #162139; --muted: #53647c;
+  --line: #d7e0ec; --accent: #2f6fb3; --tint: #eaf2fc; --host: #dceafc; --lead: #ddf2e7; --participant: #f0e8fa; --owner: #fff0d4; }
+@media (prefers-color-scheme: dark) {
+  :root { --background: #101827; --surface: #1b2638; --ink: #e9eff9; --muted: #b1bdd0; --line: #40516b; --accent: #65d2bf;
+    --tint: #254740; --host: #263f62; --lead: #284739; --participant: #423655; --owner: #4d402a; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--background); color: var(--ink); font: 14px/1.5 system-ui, sans-serif; }
+button, input, select, textarea { font: inherit; color: inherit; border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; background: var(--surface); }
+button, summary { cursor: pointer; }
+button:hover { border-color: var(--accent); }
+button:disabled { opacity: .6; cursor: wait; }
+button[aria-pressed="true"], .primary { background: var(--tint); color: var(--accent); border-color: var(--accent); }
+header { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--line); background: var(--surface); }
+header strong { font-size: 16px; flex: 1; }
+a { color: var(--accent); }
+main { display: grid; grid-template-columns: minmax(122px, 1fr) minmax(245px, 3.8fr) minmax(145px, 1.3fr);
+  gap: 12px; padding: 12px; max-width: 1600px; margin: auto; min-height: calc(100vh - 95px); }
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 12px; min-width: 0; }
+.rooms, .members { display: grid; gap: 7px; align-content: start; }
+.rooms button { text-align: left; overflow-wrap: anywhere; }
+.members h2, .chat h2 { margin-top: 0; }
+.chat { display: flex; flex-direction: column; gap: 10px; }
+#stream { flex: 1; max-height: 64vh; overflow: auto; min-height: 120px; }
+h2 { font-size: 16px; margin: 0 0 5px; }
+h3 { font-size: 14px; }
+small, .muted, .round { color: var(--muted); }
+.round { text-align: center; font-size: 12px; border-top: 1px solid var(--line); padding-top: 6px; margin-top: 12px; }
+.bubble { width: fit-content; max-width: 96%; margin: 8px 0; padding: 7px 11px; border-radius: 10px; border: 1px solid var(--line); }
+.role-host { background: var(--host); } .role-lead { background: var(--lead); } .role-participant { background: var(--participant); }
+.role-owner { background: var(--owner); margin-left: auto; }
+.pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 4px 0; }
+textarea { resize: vertical; min-height: 72px; width: 100%; }
+.row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.row label { display: flex; align-items: center; gap: 5px; }
+.grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.grid label { display: grid; gap: 3px; min-width: 0; }
+.full { grid-column: 1/-1; }
+#members-form { display: grid; gap: 7px; margin: 8px 0; }
+.member-row { border: 1px solid var(--line); border-radius: 8px; padding: 8px; }
+dialog { width: min(710px, calc(100% - 20px)); max-height: 93vh; overflow: auto; color: var(--ink); background: var(--surface);
+  border: 1px solid var(--line); border-radius: 14px; padding: 15px; }
+dialog::backdrop { background: #09101c80; }
+#results { max-height: 245px; overflow: auto; display: grid; gap: 5px; }
+#results button { text-align: left; }
+.status { margin: 0; padding: 2px 14px; }
+.drop { border: 1px dashed var(--line); border-radius: 8px; padding: 6px; }
+.drop[data-over] { border-color: var(--accent); }
+[hidden] { display: none !important; }
+@media (max-width: 730px) {
+  main { grid-template-columns: minmax(125px, 1fr) minmax(0, 2.5fr); gap: 8px; }
+  .members { grid-column: 1/-1; }
+}
+@media (max-width: 460px) { main { display: flex; flex-direction: column; } .rooms { display: flex; overflow-x: auto; }
+  .rooms button { min-width: 96px; } .grid { grid-template-columns: minmax(0, 1fr); } }
+</style>
+</head>
+<body>
+<header><a href="/?dashboard=1">‹ 指挥中心</a><strong>讨论室</strong><button id="dispatch-alone">派单</button><button class="primary" id="new">＋ 新增讨论</button></header>
+<p class="status muted" id="status" role="status"></p>
+<main>
+  <aside id="rooms" class="panel rooms" aria-label="讨论列表"></aside>
+  <section class="panel chat">
+    <div id="intro"></div>
+    <div id="stream" aria-label="讨论消息"></div>
+    <form id="post" hidden>
+      <div class="drop" id="post-drop">
+        <textarea id="message" aria-label="发言" placeholder="输入发言，键入 @ 选择成员" maxlength="24000"></textarea>
+        <div class="row" id="mentions" hidden aria-label="提及成员"></div>
+        <div class="row"><label>图片和文件 <input id="post-files" type="file" multiple></label><small id="post-file-list"></small><button class="primary" type="submit">发送</button></div>
+      </div>
+    </form>
+  </section>
+  <aside class="panel members" id="details" aria-label="成员与主持人纪要"></aside>
+</main>
+<dialog id="new-dialog">
+  <form id="create">
+    <h2>新增讨论</h2>
+    <div class="grid">
+      <label>标题 <input name="title" required maxlength="120"></label>
+      <label>纪要目录 <input name="conclusionDirectory" placeholder="留空使用指挥中心默认目录"></label>
+      <label>最多轮数 <input name="maxRounds" type="number" required min="1" max="40" value="6"></label>
+      <label>消息上限 <input name="maxMessages" type="number" required min="1" max="300" value="60"></label>
+      <label class="full">原始议题 <textarea name="topic" required maxlength="24000"></textarea></label>
+    </div>
+    <div class="drop row" id="create-drop"><label>图片和文件 <input id="create-files" type="file" multiple></label><small id="create-file-list">支持拖拽和粘贴</small></div>
+    <h3>成员</h3>
+    <div id="members-form"></div>
+    <div class="row"><button id="add-member" type="button">＋ 添加成员</button>
+      <button type="button" data-close="new-dialog">取消</button><button class="primary" type="submit">创建并开始</button></div>
+    <p class="muted" id="create-status" role="status"></p>
+  </form>
+</dialog>
+<dialog id="dispatch-dialog">
+  <form id="dispatch">
+    <h2>派单</h2>
+    <div class="row"><button id="existing-mode" type="button">选择已有会话</button><button id="new-mode" type="button">新建会话</button></div>
+    <section id="existing-session">
+      <div class="row" id="filters"></div>
+      <input id="session-search" type="search" placeholder="搜索标题、工作区或端" aria-label="搜索现有会话">
+      <div id="results"></div>
+    </section>
+    <section id="new-session" class="grid" hidden>
+      <label>目标端 <select id="dispatch-target"></select></label>
+      <label>工作区 <input id="dispatch-workspace" list="dispatch-projects"><datalist id="dispatch-projects"></datalist></label>
+      <label class="full">会话标题 <input id="dispatch-title" maxlength="120"></label>
+    </section>
+    <div class="grid">
+      <label>模型 <input id="dispatch-model" maxlength="128" placeholder="沿用默认"></label>
+      <label>思考强度 <select id="dispatch-thinking"></select></label>
+      <label class="full">派单内容 <textarea id="dispatch-prompt" required maxlength="110000"></textarea></label>
+    </div>
+    <div class="row" id="dispatch-extras">
+      <label><input type="checkbox" id="include-summary">附纪要</label>
+      <label><input type="checkbox" id="include-attachments">附原始附件</label>
+      <label><input type="checkbox" id="return-to-host">完成后回推给主持人</label>
+    </div>
+    <p class="muted" id="dispatch-status" role="status"></p>
+    <div class="row"><button type="button" data-close="dispatch-dialog">取消</button><button class="primary" type="submit">提交派单</button></div>
+  </form>
+</dialog>
+<script type="module">
+const dashboardToken = '';
+const $ = id => document.getElementById(id);
+const roleNames = { host: '主持人', lead: '主力', participant: '参与方', owner: '老板' };
+const roomStates = { running: '讨论中', paused: '已暂停', closing: '正在收尾', finished: '已结束', failed: '收尾失败' };
+const memberStates = { thinking: '思考中', replied: '已回复', waiting: '待 @', failed: '失败' };
+const labels = { 'win-codex': '约翰', '101-codex': '马克', 'win-dsh': 'Windows DSH', '101-dsh': '101 DSH',
+  'cage-claude': '克小姐', 'win-antigravity': '吉米尼' };
+const levels = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+const headers = { 'Content-Type': 'application/json', 'X-Sidecar-Token': dashboardToken };
+const status = (message, id = 'status') => { $(id).textContent = message; };
+let room;
+let activeRoom;
+let renderKey;
+let targets = {};
+let selectedTarget = '';
+let selectedSession;
+let dispatchRoom;
+let usingNew = false;
+let createId;
+let dispatchId;
+let refreshing = false;
+const catalogs = new Map();
+
+function node(tag, text, cls) {
+  const el = document.createElement(tag);
+  if (text !== undefined) el.textContent = text;
+  if (cls) el.className = cls;
+  return el;
+}
+function button(text, click, pressed) {
+  const el = node('button', text);
+  el.type = 'button';
+  if (pressed !== undefined) el.setAttribute('aria-pressed', pressed);
+  el.addEventListener('click', click);
+  return el;
+}
+function option(value, label = value) {
+  const el = node('option', label);
+  el.value = value;
+  return el;
+}
+async function api(url, body) {
+  const res = await fetch(url, body ? { method: 'POST', headers, body: JSON.stringify(body) } : { headers });
+  const result = await res.json();
+  if (!res.ok || result.error) throw new Error(result.message ?? result.error?.message ?? result.error ?? '操作失败');
+  return result;
+}
+const discuss = body => api('/api/discussions', body);
+const configuredTargets = () => Object.keys(targets).filter(target => !targets[target].readOnly);
+async function refreshTargets() { targets = (await api('/api/state?dashboard=1')).targets ?? {}; }
+
+function showAttachments(where, rows = []) {
+  for (const item of rows) {
+    const line = node('small', item.name + ' · ' + item.path);
+    line.style.display = 'block';
+    where.append(line);
+  }
+}
+
+function renderRoom(value) {
+  const key = JSON.stringify(value);
+  room = value;
+  if (key === renderKey) return;
+  renderKey = key;
+  const intro = $('intro');
+  const stream = $('stream');
+  const details = $('details');
+  const stick = stream.scrollHeight - stream.scrollTop - stream.clientHeight < 55;
+  intro.replaceChildren();
+  stream.replaceChildren();
+  details.replaceChildren();
+  $('post').hidden = value?.state !== 'running';
+  if (!value) {
+    intro.append(node('h2', '选择讨论或新增讨论'));
+    return;
+  }
+  intro.append(node('h2', value.title), node('div', roomStates[value.state] + ' · 第 ' + value.round
+    + '/' + value.maxRounds + ' 轮 · ' + value.messages.length + '/' + value.maxMessages + ' 条消息', 'muted'));
+  const topic = node('details');
+  topic.append(node('summary', '原始议题'), node('p', value.topic, 'pre'));
+  topic.open = !value.messages.length;
+  showAttachments(topic, value.attachments);
+  intro.append(topic);
+  const commands = node('div', undefined, 'row');
+  if (['running', 'paused'].includes(value.state)) {
+    const act = value.state === 'paused' ? 'resume' : 'pause';
+    commands.append(button(act === 'pause' ? '暂停' : '继续', () => roomAction(act)),
+      button('结束讨论', () => roomAction('finish')));
+  }
+  if (value.summary) commands.append(button('结论转派单', () => openDispatch(value)));
+  intro.append(commands);
+  let lastRound;
+  for (const message of value.messages) {
+    if (lastRound !== message.round) {
+      lastRound = message.round;
+      stream.append(node('div', lastRound ? '第 ' + lastRound + ' 轮' : '首轮期间的发言', 'round'));
+    }
+    const author = value.members.find(member => member.id === message.author);
+    const bubble = node('article', undefined, 'bubble role-' + (author?.role ?? 'owner'));
+    bubble.append(node('strong', author?.name ?? '老板'), node('p', message.content, 'pre'));
+    if (message.to.length) bubble.append(node('small', message.to.map(id => '@' + value.members.find(member => member.id === id)?.name).join(' ')));
+    showAttachments(bubble, message.attachments);
+    stream.append(bubble);
+  }
+  if (stick) stream.scrollTop = stream.scrollHeight;
+  details.append(node('h2', '成员'));
+  for (const member of value.members) {
+    const row = node('div', undefined, 'bubble role-' + member.role);
+    row.append(node('strong', member.name), node('div', roleNames[member.role] + ' · ' + memberStates[member.status]));
+    row.append(node('small', [member.target, member.model, member.thinking].filter(Boolean).join(' · ')));
+    if (member.error) row.append(node('div', member.error, 'muted'));
+    details.append(row);
+  }
+  details.append(node('h2', '主持人纪要'));
+  const hostId = value.members.find(member => member.role === 'host')?.id;
+  const note = value.summary ?? value.hostNote ?? value.messages.findLast(message => message.author === hostId && message.round > 1)?.content;
+  details.append(node('p', note ?? '暂无纪要', 'pre'));
+  if (value.summaryPath || value.summaryError) details.append(node('small', value.summaryPath ?? value.summaryError, 'pre'));
+}
+
+async function refresh() {
+  if (refreshing) return;
+  refreshing = true;
+  try {
+    const { rooms } = await discuss({ action: 'list' });
+    if (!activeRoom) activeRoom = rooms[0]?.id;
+    const current = activeRoom;
+    const list = $('rooms');
+    list.replaceChildren();
+    for (const item of rooms) {
+      list.append(button(item.title + ' · ' + roomStates[item.state], () => {
+        activeRoom = item.id;
+        void refresh();
+      }, item.id === current));
+    }
+    if (!rooms.length) list.append(node('small', '暂无讨论'));
+    const next = current ? (await discuss({ action: 'read', roomId: current })).room : undefined;
+    if (activeRoom === current) renderRoom(next);
+  } catch (error) { status(error.message); }
+  finally { refreshing = false; }
+}
+async function roomAction(action) {
+  try { renderRoom((await discuss({ action, roomId: room.id })).room); await refresh(); }
+  catch (error) { status(error.message); }
+}
+
+function fileControls(prefix) {
+  let pending = [];
+  const input = $(prefix + '-files');
+  const drop = $(prefix + '-drop');
+  const inform = () => { $(prefix + '-file-list').textContent = pending.map(file => file.name).join('、'); };
+  function add(files) {
+    const incoming = Array.from(files);
+    if (incoming.some(file => file.size > 4 * 1024 * 1024) || pending.length + incoming.length > 8
+        || [...pending, ...incoming].reduce((sum, file) => sum + file.size, 0) > 16 * 1024 * 1024) {
+      status('每次最多 8 个附件，单个 4 MiB，合计 16 MiB。', prefix === 'create' ? 'create-status' : 'status');
+      return;
+    }
+    pending.push(...incoming);
+    inform();
+  }
+  input.addEventListener('change', () => { pending = []; add(input.files); });
+  drop.addEventListener('dragover', event => { event.preventDefault(); drop.dataset.over = ''; });
+  drop.addEventListener('dragleave', () => { delete drop.dataset.over; });
+  drop.addEventListener('drop', event => { event.preventDefault(); delete drop.dataset.over; add(event.dataTransfer.files); });
+  drop.addEventListener('paste', event => { if (event.clipboardData.files.length) { event.preventDefault(); add(event.clipboardData.files); } });
+  return {
+    async value() {
+      return Promise.all(pending.map(async file => {
+        const base64 = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result).split(',', 2)[1] ?? '');
+          reader.onerror = reject;
+          reader.readAsDataURL(file);
+        });
+        return { name: file.name, type: file.type || 'application/octet-stream', base64 };
+      }));
+    },
+    clear() { pending = []; input.value = ''; inform(); }
+  };
+}
+const createFiles = fileControls('create');
+const postFiles = fileControls('post');
+const message = $('message');
+
+message.addEventListener('input', () => {
+  const found = /(?<![a-z0-9._%+-])[@＠]([^\s@＠]*)$/iu.exec(message.value.slice(0, message.selectionStart));
+  const picker = $('mentions');
+  picker.replaceChildren();
+  picker.hidden = !found;
+  if (!found) return;
+  for (const name of ['All', ...room.members.map(member => member.name)].filter(name =>
+    name.toLowerCase().startsWith(found[1].toLowerCase()))) {
+    picker.append(button('@' + name, () => {
+      const end = message.selectionStart;
+      message.setRangeText('@' + name + ' ', end - found[1].length - 1, end, 'end');
+      picker.hidden = true;
+      message.focus();
+    }));
+  }
+});
+$('post').addEventListener('submit', async event => {
+  event.preventDefault();
+  const submit = event.submitter;
+  submit.disabled = true;
+  try {
+    const value = await discuss({ action: 'post', roomId: room.id, message: message.value, attachments: await postFiles.value() });
+    message.value = '';
+    postFiles.clear();
+    $('mentions').hidden = true;
+    renderRoom(value.room);
+    status('');
+  } catch (error) { status(error.message); }
+  finally { submit.disabled = false; }
+});
+
+async function catalog(target) {
+  if (!catalogs.has(target)) {
+    catalogs.set(target, api('/api/projects?target=' + encodeURIComponent(target)).catch(error => {
+      catalogs.delete(target);
+      throw error;
+    }));
+  }
+  return catalogs.get(target);
+}
+function field(tag, name, label) {
+  const wrap = node('label', label);
+  const input = node(tag);
+  input.name = name;
+  wrap.append(input);
+  return [wrap, input];
+}
+
+function addMember(role = 'participant', initialTarget) {
+  const row = node('div', undefined, 'member-row grid');
+  const [nameLabel, name] = field('input', 'name', '成员名');
+  const [roleLabel, roleSelect] = field('select', 'role', '角色');
+  const [targetLabel, target] = field('select', 'target', '目标端');
+  const [projectLabel, project] = field('input', 'workspacePath', '工作区');
+  const [modelLabel, model] = field('input', 'model', '模型');
+  const [thinkingLabel, thinking] = field('select', 'thinking', '思考强度');
+  const projects = node('datalist');
+  projects.id = 'projects-' + crypto.randomUUID();
+  project.setAttribute('list', projects.id);
+  name.required = project.required = true;
+  name.maxLength = 48;
+  model.maxLength = 128;
+  for (const [value, label] of Object.entries(roleNames)) if (value !== 'owner') roleSelect.append(option(value, label));
+  roleSelect.value = role;
+  target.replaceChildren(...configuredTargets().map(value => option(value, value)));
+  if (initialTarget) target.value = initialTarget;
+  thinking.replaceChildren(option('', '沿用默认'), ...levels.map(level => option(level)));
+  const remove = button('移除', () => row.remove());
+  row.append(nameLabel, roleLabel, targetLabel, projectLabel, modelLabel, thinkingLabel, projects, remove);
+  $('members-form').append(row);
+  async function loadDefaults() {
+    const chosen = target.value;
+    const nativeOnly = !chosen.endsWith('-codex');
+    model.disabled = thinking.disabled = nativeOnly;
+    model.value = thinking.value = project.value = '';
+    projects.replaceChildren();
+    name.value = labels[chosen] ?? chosen;
+    const observed = sessions().find(item => item.target === chosen && item.runtime?.model)?.runtime;
+    try {
+      const defaults = await catalog(chosen);
+      if (target.value !== chosen) return;
+      projects.replaceChildren(...defaults.projects.map(item => option(item.path, item.label)));
+      project.value ||= defaults.projects.length === 1 ? defaults.projects[0].path : '';
+      if (!model.value) {
+        model.placeholder = defaults.defaultModel || observed?.model || '沿用原生默认';
+        if (!nativeOnly) model.value = defaults.defaultModel ?? '';
+      }
+      if (!thinking.value && !nativeOnly) thinking.value = defaults.defaultThinking ?? '';
+      thinking.title = nativeOnly ? (observed?.thinking ?? '沿用原生会话设置') : '';
+    } catch (error) { status(error.message, 'create-status'); }
+  }
+  target.addEventListener('change', loadDefaults);
+  void loadDefaults();
+}
+
+$('new').addEventListener('click', async () => {
+  try {
+    await refreshTargets();
+    if (!configuredTargets().length) throw new Error('没有已配置的目标端');
+    $('create').reset();
+    createFiles.clear();
+    $('members-form').replaceChildren();
+    status('', 'create-status');
+    createId = crypto.randomUUID();
+    const configured = configuredTargets();
+    addMember('host', configured[0]);
+    if (configured.length > 1) addMember('participant', configured[1]);
+    $('new-dialog').showModal();
+  } catch (error) { status(error.message); }
+});
+$('add-member').addEventListener('click', () => addMember());
+$('create').addEventListener('submit', async event => {
+  event.preventDefault();
+  event.submitter.disabled = true;
+  try {
+    const members = [...$('members-form').children].map(row => Object.fromEntries([...row.querySelectorAll('input,select')]
+      .filter(field => !field.disabled && field.value).map(field => [field.name, field.value])));
+    const form = new FormData(event.currentTarget);
+    const { room: created } = await discuss({ action: 'create', requestId: createId, title: form.get('title'),
+      topic: form.get('topic'), conclusionDirectory: form.get('conclusionDirectory'), maxRounds: Number(form.get('maxRounds')),
+      maxMessages: Number(form.get('maxMessages')), members, attachments: await createFiles.value() });
+    activeRoom = created.id;
+    $('new-dialog').close();
+    renderRoom(created);
+    await refresh();
+  } catch (error) { status(error.message, 'create-status'); }
+  finally { event.submitter.disabled = false; }
+});
+
+function sessions() {
+  return configuredTargets().flatMap(target => {
+    const state = targets[target];
+    const rows = new Map([...(state.catalog?.sessions ?? []), ...(state.sessions ?? [])].map(row => [row.sessionId, row]));
+    return [...rows.values()].filter(row => row.workspacePath && row.sessionId).map(row => ({ ...row, target }));
+  });
+}
+function updateDispatchOverrides() {
+  const target = usingNew ? $('dispatch-target').value : selectedSession?.target;
+  $('dispatch-model').disabled = $('dispatch-thinking').disabled = !target?.endsWith('-codex');
+}
+function renderSessionChoices() {
+  const choices = sessions();
+  const filters = $('filters');
+  filters.replaceChildren(...['', ...configuredTargets()].map(target =>
+    button((target || '全部') + ' ' + choices.filter(row => !target || row.target === target).length, () => {
+      selectedTarget = target;
+      renderSessionChoices();
+    }, selectedTarget === target)));
+  const terms = $('session-search').value.toLowerCase().split(/\s+/).filter(Boolean);
+  const filtered = choices.filter(row => (!selectedTarget || row.target === selectedTarget)
+    && terms.every(term => [row.target, row.title, row.workspacePath].join(' ').toLowerCase().includes(term)));
+  $('results').replaceChildren(...filtered.map(row => button((row.title || row.sessionId) + ' · ' + row.workspacePath
+    + ' · ' + ({ active: '运行中', idle: '空闲', waiting_approval: '待审批' }[row.state] ?? row.state ?? '状态未知'), () => {
+    selectedSession = row;
+    renderSessionChoices();
+    updateDispatchOverrides();
+  }, row.target === selectedSession?.target && row.sessionId === selectedSession.sessionId)));
+  if (!filtered.length) $('results').append(node('small', '没有匹配的会话'));
+}
+async function loadDispatchProjects() {
+  const target = $('dispatch-target').value;
+  updateDispatchOverrides();
+  $('dispatch-workspace').value = '';
+  try {
+    const data = await catalog(target);
+    if ($('dispatch-target').value !== target) return;
+    $('dispatch-projects').replaceChildren(...data.projects.map(item => option(item.path, item.label)));
+    $('dispatch-workspace').value ||= data.projects.length === 1 ? data.projects[0].path : '';
+  } catch (error) { status(error.message, 'dispatch-status'); }
+}
+function setMode(value) {
+  usingNew = value;
+  $('new-session').hidden = !value;
+  $('existing-session').hidden = value;
+  $('new-mode').setAttribute('aria-pressed', value);
+  $('existing-mode').setAttribute('aria-pressed', !value);
+  updateDispatchOverrides();
+}
+async function openDispatch(value) {
+  try {
+    await refreshTargets();
+    dispatchRoom = value;
+    dispatchId = crypto.randomUUID();
+    selectedTarget = '';
+    selectedSession = undefined;
+    $('dispatch').reset();
+    $('dispatch-target').replaceChildren(...configuredTargets().map(target => option(target)));
+    $('dispatch-thinking').replaceChildren(option('', '沿用默认'), ...levels.map(level => option(level)));
+    $('dispatch-extras').hidden = !value;
+    $('return-to-host').disabled = !value?.members.find(member => member.role === 'host')?.sessionId;
+    $('include-summary').disabled = !value?.summaryPath;
+    $('include-attachments').disabled = !value?.attachments.length;
+    $('dispatch-prompt').value = value?.summary ?? '';
+    $('dispatch-title').value = value ? ('讨论结论 · ' + value.title).slice(0, 120) : '';
+    status('', 'dispatch-status');
+    setMode(false);
+    renderSessionChoices();
+    $('dispatch-dialog').showModal();
+  } catch (error) { status(error.message); }
+}
+$('dispatch-alone').addEventListener('click', () => openDispatch());
+$('existing-mode').addEventListener('click', () => setMode(false));
+$('new-mode').addEventListener('click', () => { setMode(true); void loadDispatchProjects(); });
+$('dispatch-target').addEventListener('change', loadDispatchProjects);
+$('session-search').addEventListener('input', renderSessionChoices);
+$('dispatch').addEventListener('submit', async event => {
+  event.preventDefault();
+  event.submitter.disabled = true;
+  try {
+    if (!usingNew && !selectedSession) throw new Error('请选择一个现有会话');
+    const result = await discuss({ action: 'dispatch', roomId: dispatchRoom?.id, operationId: dispatchId,
+      target: usingNew ? $('dispatch-target').value : selectedSession.target,
+      workspacePath: usingNew ? $('dispatch-workspace').value : selectedSession.workspacePath,
+      sessionId: usingNew ? undefined : selectedSession.sessionId, title: usingNew ? $('dispatch-title').value : undefined,
+      model: $('dispatch-model').disabled ? undefined : $('dispatch-model').value || undefined,
+      thinking: $('dispatch-thinking').disabled ? undefined : $('dispatch-thinking').value || undefined,
+      prompt: $('dispatch-prompt').value, includeSummary: $('include-summary').checked, includeAttachments: $('include-attachments').checked,
+      returnToHost: $('return-to-host').checked });
+    if (!['accepted', 'queued', 'created'].includes(result.result)) throw new Error(result.reason ?? '派单回执未知，请核对目标会话');
+    $('dispatch-dialog').close();
+    status(result.result === 'queued' ? '派单已排队' : '派单已受理');
+  } catch (error) { status(error.message, 'dispatch-status'); }
+  finally { event.submitter.disabled = false; }
+});
+for (const control of document.querySelectorAll('[data-close]')) {
+  control.addEventListener('click', () => $(control.dataset.close).close());
+}
+await refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>

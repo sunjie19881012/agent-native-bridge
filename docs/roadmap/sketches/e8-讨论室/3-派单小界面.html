@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>派单</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;700&amp;display=swap">
+<style>
+body{margin:0}
+a{color:#2F6FB3}a:hover{color:#1F4F85}
+.lb{font-size:12px;color:#4A5160;font-weight:500}
+.in{height:34px;box-sizing:border-box;border:1px solid #D5D9E0;border-radius:7px;padding:0 9px;font:inherit;font-size:13px;background:#fff;color:#1F2430;width:100%}
+.ss{display:grid;grid-template-columns:18px minmax(0,1fr) 190px 64px;gap:10px;align-items:center;padding:9px 10px;border-radius:7px;font-size:13px}
+.tab{height:30px;padding:0 10px;border:1px solid #D5D9E0;border-radius:15px;background:#fff;font:inherit;font-size:12px;color:#4A5160;cursor:pointer}
+.tab.on{background:#1F2430;border-color:#1F2430;color:#fff}
+</style>
+<style>body{background:#E9EBEF}</style>
+</head>
+<body>
+<div style="width:760px;height:1040px;box-sizing:border-box;background:#fff;font-family:'Noto Sans SC',system-ui,sans-serif;color:#1F2430;padding:24px 28px;display:flex;flex-direction:column;gap:16px">
+
+<div>
+<h1 style="margin:0;font-size:18px">派单</h1>
+<div style="font-size:12px;color:#6B7280;margin-top:4px">来自讨论室「参与方会话的生命周期」· 已选结论 2 条</div>
+</div>
+
+<div style="display:flex;flex-direction:column;gap:10px">
+<span class="lb">派给谁</span>
+
+<div style="border:1px solid #E3E6EB;border-radius:10px;padding:12px">
+<label style="display:flex;align-items:center;gap:8px;font-size:14px;font-weight:500"><input type="radio" name="tgt"> 选择现有会话</label>
+<div role="tablist" aria-label="按端过滤" style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px">
+<button class="tab" type="button">全部 9</button>
+<button class="tab on" type="button">win-codex 3</button>
+<button class="tab" type="button">101-codex 2</button>
+<button class="tab" type="button">win-dsh 1</button>
+<button class="tab" type="button">101-dsh 1</button>
+<button class="tab" type="button">win-antigravity 2</button>
+</div>
+<label for="q" style="position:absolute;width:1px;height:1px;overflow:hidden">搜索会话</label>
+<div style="position:relative;margin-top:10px">
+<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#6B7280" stroke-width="2" stroke-linecap="round" style="position:absolute;left:10px;top:9px"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path></svg>
+<input id="q" class="in" placeholder="模糊搜索：会话标题、工作区、端" style="padding-left:34px">
+</div>
+<div style="margin-top:6px;display:flex;flex-direction:column;gap:2px">
+<div class="ss" style="background:#F5F6F8"><span style="width:10px;height:10px;border-radius:5px;background:#2F6FB3"></span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">部署日本 VPS 网络网关</span><span style="font-size:12px;color:#6B7280;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">E:\AI\workSpace\OpenCode</span><span style="font-size:12px;color:#B26A12">忙 · 排队</span></div>
+<div class="ss"><span style="width:10px;height:10px;border-radius:5px;background:#2F6FB3"></span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">关卡编辑器重构</span><span style="font-size:12px;color:#6B7280;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">E:\AI\workSpace\GameDevelopment</span><span style="font-size:12px;color:#3F6E4E">空闲</span></div>
+<div class="ss"><span style="width:10px;height:10px;border-radius:5px;background:#2F6FB3"></span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Super-Cage 桌面壳</span><span style="font-size:12px;color:#6B7280;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">E:\AI\workSpace\OpenCode</span><span style="font-size:12px;color:#3F6E4E">空闲</span></div>
+</div>
+</div>
+
+<div style="border:2px solid #2F6FB3;border-radius:10px;padding:12px;background:#F7FAFE">
+<label style="display:flex;align-items:center;gap:8px;font-size:14px;font-weight:500"><input type="radio" name="tgt" checked> 从某端新开会话</label>
+<div style="margin-top:10px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px">
+<div style="display:flex;flex-direction:column;gap:6px"><label class="lb" for="end">端</label><select id="end" class="in"><option>约翰 · win-codex</option></select></div>
+<div style="display:flex;flex-direction:column;gap:6px"><label class="lb" for="ws">工作区</label><input id="ws" class="in" value="E:\AI\workSpace\OpenCode"></div>
+<div style="display:flex;flex-direction:column;gap:6px;grid-column:span 2"><label class="lb" for="ttl">会话标题</label><input id="ttl" class="in" value="E8 讨论室 · 会话保留期实现"></div>
+</div>
+</div>
+</div>
+
+<div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px">
+<div style="display:flex;flex-direction:column;gap:6px"><label class="lb" for="mdl">模型</label><select id="mdl" class="in"><option>[端默认模型]</option></select></div>
+<div style="display:flex;flex-direction:column;gap:6px"><label class="lb" for="eff">思考强度</label><select id="eff" class="in"><option>high</option></select></div>
+</div>
+
+<div style="display:flex;flex-direction:column;gap:6px">
+<label class="lb" for="task">派单内容（已带入结论，可修改）</label>
+<textarea id="task" rows="6" style="box-sizing:border-box;border:1px solid #D5D9E0;border-radius:8px;padding:10px;font:inherit;font-size:13px;line-height:1.6;resize:none">按讨论室结论实现参与方会话保留期：
+1. 讨论室收尾后，各参与方专用会话不再接收新消息，保留 3 天可回看，到期自动关闭。
+2. 纪要文件记录议题原文和各方最终立场，新会话读纪要即可接续。
+补测试，本地提交。</textarea>
+</div>
+
+<div style="display:flex;flex-direction:column;gap:8px;font-size:13px">
+<label style="display:flex;align-items:center;gap:8px"><input type="checkbox" checked> 附上讨论纪要和原始附件</label>
+<label style="display:flex;align-items:center;gap:8px"><input type="checkbox" checked> 完成后回推给主持人（克小姐）</label>
+</div>
+
+<div style="margin-top:auto;display:flex;justify-content:flex-end;gap:10px;border-top:1px solid #EEF0F3;padding-top:16px">
+<a href="1-讨论室主界面.html" style="height:38px;padding:0 18px;border:1px solid #D5D9E0;border-radius:8px;display:inline-flex;align-items:center;color:#1F2430;text-decoration:none;font-size:14px">取消</a>
+<a href="1-讨论室主界面.html" style="height:38px;padding:0 18px;border-radius:8px;background:#2F6FB3;color:#fff;display:inline-flex;align-items:center;text-decoration:none;font-size:14px">派单</a>
+</div>
+
+</div>
+</body>
+</html>

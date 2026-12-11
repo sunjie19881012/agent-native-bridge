@@ -22,6 +22,7 @@ import { readAntigravityQuota } from './antigravity-quota.mjs';
 import { cageAutoReadSources, createAutoRead, priorCageQuotaError, sendHostMessage } from './auto-read.mjs';
 import { listRunningConversations, readConversationInfo } from './conversation-title.mjs';
 import { createDispatchQueue } from './dispatch-queue.mjs';
+import { createDiscussions } from './discussions.mjs';
 import { gitDispatchSummary, gitRunner } from './git-summary.mjs';
 import { reviewDispatch } from './review-dispatch.mjs';
 import { createHeartbeat } from './heartbeat.mjs';
@@ -110,9 +111,9 @@ export async function startSidecar({
   remove = unlink, listen = server => server.listen({ host: '127.0.0.1', port })
 } = {}) {
   const load = name => read(name, { directory });
-  const [previous, savedPrefs, ui, savedQueue] = await Promise.all([
+  const [previous, savedPrefs, ui, savedQueue, savedDiscussions, discussionUi] = await Promise.all([
     load('state.json'), load('prefs.json').then(value => value ?? load('preferences.json')), readFile(uiPath, 'utf8'),
-    load('dispatch-queue.json')
+    load('dispatch-queue.json'), load('discussions.json'), readFile(new URL('./discussion.html', import.meta.url), 'utf8')
   ]);
   const targets = [...bridgeTargets, ...optionalTargets.filter(target => adapters[target])];
   const cage = adapters['cage-claude'];
@@ -184,6 +185,7 @@ export async function startSidecar({
   const dispatchQueue = createDispatchQueue({ previous: savedQueue,
     save: value => save('dispatch-queue.json', value),
     async deliver(job) {
+      if (job.notice.roomId && discussions.paused(job.notice.roomId)) return { result: 'not_sent', reason: 'queue_waiting_for_idle' };
       const adapter = adapters[job.target];
       const key = job.target + ':' + job.sessionId;
       const previousHead = preference(key).dispatchGitHead;
@@ -203,11 +205,25 @@ export async function startSidecar({
       if (result?.result === 'accepted' && git.head) job.notice.dispatchGitHead = git.head;
       return result;
     },
-    accepted: ({ target, sessionId, result, source, notice }) => rememberDispatch({
+    accepted: ({ target, sessionId, result, source, notice }) => notice.roomId ? undefined : rememberDispatch({
       ...notice, target, sessionId, action: 'send', turnId: result.turnId,
       beforeTurnId: result.beforeTurnId, receipt: result.receipt
     }, source)
   });
+
+  const discussions = createDiscussions({
+    previous: savedDiscussions, directory, config: config.discussion, adapters, clock,
+    save: value => save('discussions.json', value),
+    cancelDispatch: operationId => dispatchQueue.edit(operationId, 'cancel'),
+    dispatch: (member, job, roomId) => enqueueDiscussion(member, job.prompt, job.operationId, { roomId })
+  });
+
+  function enqueueDiscussion(destination, prompt, operationId, notice = {}, source = null) {
+    const { target, sessionId, workspacePath, model, thinking } = destination;
+    return dispatchQueue.enqueue({ target, source,
+      input: { sessionId, expectedWorkspace: workspacePath, operationId, prompt, model, thinking, mode: 'queue' },
+      notice: { operationId, workspacePath, gitSummary: false, ...notice } });
+  }
 
   function markRead({ target, sessionId, turnId }, expectedUnread) {
     const row = state.targets[target];
@@ -273,6 +289,8 @@ export async function startSidecar({
     read: (target, id, options) => adapters[target].read(id, options), markRead,
     sendMessage: (id, message, options) => callHost('send', sendMessage, [id, message, options], true),
     sendCage: cage && (args => cage.send(args)),
+    sendModerator: (source, prompt, operationId) => enqueueDiscussion(
+      { target: source.memberTarget, sessionId: source.sessionId, workspacePath: source.expectedWorkspace }, prompt, operationId),
     approvalPending: event => state.targets[event.target]?.sessions.some(row => row.sessionId === event.sessionId
       && row.state === 'waiting_approval' && (row.activeTurnId ?? row.latestTurn?.id) === event.turnId),
     allowHost: hasHost,
@@ -615,6 +633,49 @@ export async function startSidecar({
     return answer(200, { created: { ...result, ...((started && operationId) && { bound: true }) }, state: view(hostView) });
   }
 
+  async function discussionDispatch(body, answer) {
+    const { target, sessionId, workspacePath, operationId, model, thinking } = body;
+    if (!isTarget(target) || !adapters[target]?.send || !workspaceKey(target, workspacePath)
+        || !validOperationId(operationId) || typeof body.prompt !== 'string' || !body.prompt.trim() || body.prompt.length > 110_000
+        || model !== undefined && !normalizeCodexModel(model) || thinking !== undefined && !thinkingLevels.includes(thinking)) {
+      return answer(400, { error: '请核对目标、工作区、模型与派单内容' });
+    }
+    if (optionalTargets.includes(target) && (model || thinking)) return answer(400, { error: '此端沿用原生模型与思考强度' });
+    const room = body.roomId ? (await discussions.action({ action: 'read', roomId: body.roomId })).room : null;
+    const moderator = room?.members.find(member => member.role === 'host');
+    if (body.returnToHost && (!moderator?.sessionId || target === moderator.target && sessionId === moderator.sessionId)) {
+      return answer(400, { error: '请选择可回推的主持人和其他执行会话' });
+    }
+    const source = body.returnToHost ? { target: 'discussion-moderator', roomId: room.id, memberTarget: moderator.target,
+      sessionId: moderator.sessionId, expectedWorkspace: moderator.workspacePath, title: moderator.name } : null;
+    const tail = [body.includeSummary && room?.summary && (target.startsWith('win-') && room.summaryPath
+      ? '纪要路径：' + room.summaryPath : body.prompt !== room.summary && '纪要内容：\n' + room.summary),
+      body.includeAttachments && room?.attachments.map(item => item.name + '：' + (item.paths?.[target] ?? item.path)).join('\n')]
+      .filter(Boolean).join('\n');
+    if (body.includeAttachments && !target.startsWith('win-') && room?.attachments.some(item => !item.paths?.[target])) {
+      return answer(400, { error: '派单端缺少附件共享路径' });
+    }
+    const prompt = body.prompt + (tail ? '\n\n' + tail : '');
+    if (prompt.length > 128_000) return answer(400, { error: '派单内容与附件说明合计过长' });
+    if (sessionId !== undefined) {
+      if (!isSession(sessionId)) return answer(400, { error: '请选择现有会话' });
+      const result = await enqueueDiscussion({ target, sessionId, workspacePath, model, thinking }, prompt, operationId, {}, source);
+      heartbeat.nudge(target);
+      return answer(200, result);
+    }
+    if (typeof body.title !== 'string' || !body.title.trim() || body.title.length > 120) return answer(400, { error: '请填写新会话标题' });
+    const result = await discussions.dispatchNew(operationId, () => adapters[target].create({ workspacePath,
+      title: body.title.trim(), prompt: '[AGY_BRIDGE_OP:' + operationId + ']\n' + prompt, model, thinking, operationId }),
+    async receipt => {
+      if (receipt.result === 'created' && (receipt.promptDelivery?.result === 'accepted' || receipt.promptDelivery === undefined)) {
+        await rememberDispatch({ target, sessionId: receipt.sessionId, workspacePath, action: 'create', tracking: true, operationId,
+          turnId: receipt.promptDelivery?.turnId, beforeTurnId: receipt.promptDelivery?.beforeTurnId }, source);
+      }
+    });
+    heartbeat.nudge(target);
+    return answer(200, result);
+  }
+
   function mergeCatalog(body) {
     const at = Date.parse(body.sampledAt);
     if (!object(body.targets) || !Number.isFinite(at) || at > clock()) return null;
@@ -647,6 +708,12 @@ export async function startSidecar({
       const dashboardPage = dashboard || url.searchParams.get('dashboard') === '1';
       if (request.headers.origin && (dashboardPage || (!uiToken && !relayed)) && !isLoopbackOrigin(request.headers.origin)) {
         return answer(403, { error: 'invalid_origin' });
+      }
+      if (request.method === 'GET' && url.pathname === '/discussion.html' && dashboardPage) {
+        response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "frame-ancestors 'self'" });
+        return response.end(discussionUi.replace("const dashboardToken = '';",
+          'const dashboardToken = ' + JSON.stringify(dashboardToken) + ';'));
       }
       if (request.method === 'GET' && ['/', '/ui.html'].includes(url.pathname)) {
         response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
@@ -683,7 +750,7 @@ export async function startSidecar({
       }
       const queueViaUi = url.pathname === '/api/dispatch-queue' && !request.headers['x-bridge-token']
         && (fromDashboard || relayed || (uiToken && tokenMatches(request.headers['x-sidecar-token'], uiToken)));
-      const internal = !queueViaUi && ['/api/nudge', '/api/catalog', '/api/origin-dispatch', '/api/dispatch-queue', '/api/origin-answer', '/api/acp'].includes(url.pathname);
+      const internal = !queueViaUi && ['/api/nudge', '/api/catalog', '/api/origin-dispatch', '/api/dispatch-queue', '/api/origin-answer', '/api/acp', '/api/discussion-mcp'].includes(url.pathname);
       if (internal && !tokenMatches(request.headers['x-bridge-token'], nudgeToken)) return answer(401, { error: 'invalid_token' });
       if (!internal && !fromDashboard && !relayed && (dashboardListener || independent
           || (uiToken && !tokenMatches(request.headers['x-sidecar-token'], uiToken)))) {
@@ -726,8 +793,24 @@ export async function startSidecar({
         return answer(200, { messages, truncated: page.pageTruncated });
       }
       if (request.method !== 'POST') return answer(404, { error: 'not_found' });
-      const body = await bodyJson(request, ['/api/dispatch-queue', '/api/acp'].includes(url.pathname) ? 800 * 1024 : undefined);
+      const bodyLimit = url.pathname === '/api/discussions' ? 24 * 1024 * 1024
+        : ['/api/dispatch-queue', '/api/acp'].includes(url.pathname) ? 800 * 1024 : undefined;
+      const body = await bodyJson(request, bodyLimit);
       if (!object(body)) return answer(400, { error: 'invalid_json' });
+      if (['/api/discussions', '/api/discussion-mcp'].includes(url.pathname)) {
+        const viaMcp = url.pathname === '/api/discussion-mcp';
+        if (!viaMcp && !fromDashboard) return answer(401, { error: 'invalid_token' });
+        const origin = viaMcp && await verifyOrigin(body.proof);
+        if (viaMcp && !origin) return answer(200, { error: '当前 Cage 会话的发起凭证不可用' });
+        if (viaMcp && !['create', 'read', 'post', 'list'].includes(body.action)) return answer(200, { error: '讨论室操作不可用' });
+        try {
+          if (!viaMcp && body.action === 'dispatch') return await discussionDispatch(body, answer);
+          return answer(200, await discussions.action(body, origin ? { target: 'cage-claude', sessionId: origin.sessionId } : null));
+        } catch (error) {
+          if (!error.status) throw error;
+          return answer(viaMcp ? 200 : error.status, { error: error.message });
+        }
+      }
       if (url.pathname === '/api/acp') {
         const target = antigravityCatalogTarget;
         const adapter = adapters[target];
@@ -963,14 +1046,17 @@ export async function startSidecar({
   primary?.setHandler(handle);
   refreshDshUsage();
   heartbeat.start();
+  const discussionTimer = timers.setInterval?.(() => { void discussions.tick().catch(() => {}); }, 4000);
+  discussionTimer?.unref?.();
   function close() {
     return closePromise ??= (async () => {
       closing = true;
+      if (discussionTimer !== undefined) timers.clearInterval(discussionTimer);
       const deliveries = autoRead.stop();
       const stopped = heartbeat.stop();
       const httpClosed = [server, browserServer].filter(Boolean).map(listener =>
         new Promise(resolve => listener.close(resolve)));
-      await Promise.allSettled([stopped, ...httpClosed, deliveries, dispatchQueue.close()]);
+      await Promise.allSettled([stopped, ...httpClosed, deliveries, dispatchQueue.close(), discussions.close()]);
       await Promise.allSettled(Object.values(adapters).map(adapter => adapter.close?.()));
       await writes.catch(() => {});
       const runtime = await load(runtimeName);

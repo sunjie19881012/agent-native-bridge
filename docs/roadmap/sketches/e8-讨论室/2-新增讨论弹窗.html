@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>新增讨论</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;700&amp;display=swap">
+<style>
+body{margin:0}
+a{color:#2F6FB3}a:hover{color:#1F4F85}
+.lb{font-size:12px;color:#4A5160;font-weight:500}
+.in{height:34px;box-sizing:border-box;border:1px solid #D5D9E0;border-radius:7px;padding:0 9px;font:inherit;font-size:13px;background:#fff;color:#1F2430}
+.seg{display:flex;border:1px solid #D5D9E0;border-radius:7px;overflow:hidden}
+.seg button{flex:1;height:32px;padding:0;border:0;background:#fff;font:inherit;font-size:12px;color:#4A5160;cursor:pointer}
+.seg button.on{background:#1F2430;color:#fff}
+.x{width:30px;height:30px;border:0;background:none;color:#6B7280;font-size:16px;cursor:pointer}
+.row{display:grid;grid-template-columns:150px 110px 170px 100px 200px 30px;gap:10px;align-items:center;padding:7px 0;border-bottom:1px solid #EEF0F3;font-size:13px}
+</style>
+<style>body{background:#E9EBEF}</style>
+</head>
+<body>
+<div style="width:960px;height:1080px;box-sizing:border-box;background:rgba(31,36,48,.45);font-family:'Noto Sans SC',system-ui,sans-serif;color:#1F2430;display:flex;justify-content:center;padding-top:36px">
+<div role="dialog" aria-label="新增讨论" style="width:880px;height:fit-content;background:#fff;border-radius:14px;box-shadow:0 20px 50px rgba(20,24,32,.25);padding:24px 28px;box-sizing:border-box;display:flex;flex-direction:column;gap:18px">
+
+<div style="display:flex;align-items:center">
+<h1 style="margin:0;font-size:18px">新增讨论</h1>
+<span style="flex:1"></span>
+<button class="x" type="button" aria-label="关闭">✕</button>
+</div>
+
+<div style="display:flex;flex-direction:column;gap:6px">
+<label class="lb" for="topic">议题标题</label>
+<input id="topic" class="in" value="参与方会话的生命周期">
+</div>
+
+<div>
+<div style="display:flex;align-items:baseline;gap:10px;margin-bottom:4px">
+<span class="lb">成员</span>
+<span style="font-size:12px;color:#6B7280">每位成员创建时新开专用会话，按这里的模型和思考强度运行</span>
+</div>
+<div class="row" style="font-size:11px;color:#6B7280;padding:6px 0">
+<span>成员</span><span>端</span><span>模型</span><span>思考强度</span><span>角色</span><span></span>
+</div>
+<div class="row">
+<span style="display:flex;align-items:center;gap:8px"><span style="width:10px;height:10px;border-radius:5px;background:#3F8F5E"></span>克小姐</span>
+<span style="color:#6B7280;font-size:12px">cage-claude</span>
+<select class="in" aria-label="克小姐的模型"><option>Opus 5.5</option></select>
+<select class="in" aria-label="克小姐的思考强度"><option>high</option></select>
+<span class="seg"><button class="on" type="button">主持人</button><button type="button">主力</button><button type="button">参与方</button></span>
+<button class="x" type="button" aria-label="移除克小姐">✕</button>
+</div>
+<div class="row">
+<span style="display:flex;align-items:center;gap:8px"><span style="width:10px;height:10px;border-radius:5px;background:#C9771F"></span>吉米尼</span>
+<span style="color:#6B7280;font-size:12px">win-antigravity</span>
+<select class="in" aria-label="吉米尼的模型"><option>[端默认模型]</option></select>
+<select class="in" aria-label="吉米尼的思考强度"><option>high</option></select>
+<span class="seg"><button type="button">主持人</button><button class="on" type="button">主力</button><button type="button">参与方</button></span>
+<button class="x" type="button" aria-label="移除吉米尼">✕</button>
+</div>
+<div class="row">
+<span style="display:flex;align-items:center;gap:8px"><span style="width:10px;height:10px;border-radius:5px;background:#2F6FB3"></span>约翰</span>
+<span style="color:#6B7280;font-size:12px">win-codex</span>
+<select class="in" aria-label="约翰的模型"><option>[端默认模型]</option></select>
+<select class="in" aria-label="约翰的思考强度"><option>high</option></select>
+<span class="seg"><button type="button">主持人</button><button type="button">主力</button><button class="on" type="button">参与方</button></span>
+<button class="x" type="button" aria-label="移除约翰">✕</button>
+</div>
+<div class="row">
+<span style="display:flex;align-items:center;gap:8px"><span style="width:10px;height:10px;border-radius:5px;background:#23807A"></span>马克</span>
+<span style="color:#6B7280;font-size:12px">101-codex</span>
+<select class="in" aria-label="马克的模型"><option>[端默认模型]</option></select>
+<select class="in" aria-label="马克的思考强度"><option>medium</option></select>
+<span class="seg"><button type="button">主持人</button><button type="button">主力</button><button class="on" type="button">参与方</button></span>
+<button class="x" type="button" aria-label="移除马克">✕</button>
+</div>
+<div class="row">
+<span style="display:flex;align-items:center;gap:8px"><span style="width:10px;height:10px;border-radius:5px;background:#6B5FA8"></span>大肥鱼</span>
+<span style="color:#6B7280;font-size:12px">win-dsh</span>
+<select class="in" aria-label="大肥鱼的模型"><option>[端默认模型]</option></select>
+<select class="in" aria-label="大肥鱼的思考强度"><option>medium</option></select>
+<span class="seg"><button type="button">主持人</button><button type="button">主力</button><button class="on" type="button">参与方</button></span>
+<button class="x" type="button" aria-label="移除大肥鱼">✕</button>
+</div>
+<div style="display:flex;align-items:center;gap:12px;margin-top:10px">
+<button type="button" style="height:34px;padding:0 14px;border:1px dashed #AEB4BF;border-radius:7px;background:#fff;font:inherit;font-size:13px;color:#2F6FB3;cursor:pointer">＋ 添加成员</button>
+<span style="font-size:12px;color:#6B7280">主持人只能一位，可写，负责落盘结论；主力可多位，全程旁听、必要时发言；其余为参与方，默认只读</span>
+</div>
+</div>
+
+<div style="display:flex;gap:16px">
+<div style="display:flex;flex-direction:column;gap:6px"><label class="lb" for="rounds">最多轮数</label><input id="rounds" class="in" value="3" style="width:110px"></div>
+<div style="display:flex;flex-direction:column;gap:6px"><label class="lb" for="msgs">消息上限</label><input id="msgs" class="in" value="40" style="width:110px"></div>
+<div style="display:flex;flex-direction:column;gap:6px"><label class="lb" for="budget">额度预算</label><select id="budget" class="in" style="width:170px"><option>每人最多用 20%</option></select></div>
+<div style="display:flex;flex-direction:column;gap:6px"><label class="lb" for="note">结论落盘到</label><input id="note" class="in" value="docs/discussions/" style="width:260px"></div>
+</div>
+
+<div style="display:flex;flex-direction:column;gap:6px">
+<label class="lb" for="body">讨论内容</label>
+<div style="border:1px solid #D5D9E0;border-radius:9px;padding:10px">
+<textarea id="body" rows="4" style="width:100%;box-sizing:border-box;border:0;resize:none;font:inherit;font-size:13px;line-height:1.6;outline:none">讨论室收尾后，各参与方新开的专用会话怎么处理：保留、归档还是关闭？请结合额度占用、误投递风险和日后回看的需要给出建议。</textarea>
+<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
+<span style="display:inline-flex;align-items:center;gap:8px;height:52px;padding:0 10px 0 4px;border:1px solid #E3E6EB;border-radius:8px;font-size:12px"><span style="width:44px;height:44px;border-radius:6px;background:#E6ECF4;display:flex;align-items:center;justify-content:center;color:#5A6B82;font-size:10px">图片</span>看板截图.png<button class="x" type="button" aria-label="移除看板截图">✕</button></span>
+<span style="display:inline-flex;align-items:center;gap:8px;height:52px;padding:0 10px;border:1px solid #E3E6EB;border-radius:8px;font-size:12px"><span style="font-size:10px;color:#fff;background:#4A5160;border-radius:4px;padding:2px 5px">MD</span>2026-12-11-指挥中心增强方案.md<button class="x" type="button" aria-label="移除方案文件">✕</button></span>
+</div>
+<div style="display:flex;gap:8px;align-items:center;margin-top:8px;border-top:1px solid #EEF0F3;padding-top:8px">
+<button type="button" style="height:30px;padding:0 10px;border:1px solid #D5D9E0;border-radius:6px;background:#fff;font:inherit;font-size:12px">添加图片</button>
+<button type="button" style="height:30px;padding:0 10px;border:1px solid #D5D9E0;border-radius:6px;background:#fff;font:inherit;font-size:12px">添加文件</button>
+<span style="font-size:11px;color:#6B7280">支持拖拽和粘贴；附件存到各方都能读到的位置，看不了图的成员会收到附件说明</span>
+</div>
+</div>
+</div>
+
+<div style="display:flex;justify-content:flex-end;gap:10px;border-top:1px solid #EEF0F3;padding-top:16px">
+<a href="1-讨论室主界面.html" style="height:38px;padding:0 18px;border:1px solid #D5D9E0;border-radius:8px;display:inline-flex;align-items:center;color:#1F2430;text-decoration:none;font-size:14px">取消</a>
+<a href="1-讨论室主界面.html" style="height:38px;padding:0 18px;border-radius:8px;background:#2F6FB3;color:#fff;display:inline-flex;align-items:center;text-decoration:none;font-size:14px">创建并开始</a>
+</div>
+
+</div>
+</div>
+</body>
+</html>

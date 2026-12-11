@@ -1,0 +1,413 @@
+import { randomUUID } from 'node:crypto';
+import { mkdir, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { thinkingLevels } from '../shared/creation.mjs';
+import { workspaceKey } from '../shared/state.mjs';
+import { hasDispatchedTurn } from '../shared/conversation.mjs';
+
+const roles = ['host', 'lead', 'participant'];
+const liveStates = ['active', 'waiting_approval', 'running'];
+const doneStates = ['completed', 'failed', 'interrupted', 'cancelled'];
+const sizeLimit = 4 * 1024 * 1024;
+const resultDeadlineMs = 24 * 60 * 60_000;
+const clean = (value, limit) => typeof value === 'string' && value.trim() && value.length <= limit ? value.trim() : '';
+const integer = (value, fallback, upper) => value === undefined ? fallback
+  : Number.isSafeInteger(value) && value >= 1 && value <= upper ? value : 0;
+const bad = message => Object.assign(new Error(message), { status: 400 });
+const conflict = message => Object.assign(new Error(message), { status: 409 });
+const sameSource = (member, source) => member.target === source?.target && member.sessionId === source?.sessionId;
+
+export function mentionedMembers(text, members, author) {
+  const order = [...members].sort((a, b) => b.name.length - a.name.length);
+  const tokens = new Set();
+  for (const match of text.matchAll(/(?<![a-z0-9._%+-])[@＠]([^\s，。；、：！？」）),;:!?]+)/giu)) {
+    const name = match[1].replace(/[.]+$/, '');
+    if (name.toLowerCase() === 'all') for (const member of order) tokens.add(member.id);
+    else {
+      const member = order.find(row => row.name === name || row.target === name);
+      if (member) tokens.add(member.id);
+    }
+  }
+  tokens.delete(author);
+  return [...tokens];
+}
+
+function publicRoom(room, viewer, full = false) {
+  const owner = !viewer || sameSource(room.owner ?? {}, viewer);
+  const member = viewer && room.members.find(row => sameSource(row, viewer));
+  if (!owner && !member) return null;
+  const { messages, members, ...rest } = room;
+  const visible = !member || owner ? messages : messages.filter(message =>
+    message.author === member.id || (message.round !== 1 || room.round > 1)
+      && (full || member.role !== 'participant' || message.to.includes(member.id)));
+  return { id: rest.id, title: rest.title, topic: rest.topic, state: rest.state, round: rest.round,
+    maxRounds: rest.maxRounds, maxMessages: rest.maxMessages, summary: room.summary, summaryPath: room.summaryPath,
+    summaryError: room.summaryError, hostNote: room.hostNote, attachments: room.attachments, conclusionDirectory: room.conclusionDirectory,
+    members: members.map(({ id, name, role, target, model, thinking, workspacePath, sessionId, status, error }) =>
+      ({ id, name, role, target, model, thinking, workspacePath, ...(owner && { sessionId }), status, error })),
+    messages: visible };
+}
+
+export function createDiscussions({ previous, save, directory, config = {}, adapters, dispatch, cancelDispatch, clock = Date.now }) {
+  const rooms = Array.isArray(previous?.rooms) ? previous.rooms : [];
+  for (const room of rooms) {
+    for (const member of room.members) {
+      if (member.job?.kind === 'initial' && member.job.stage === 'starting') {
+        member.job = null;
+        member.status = 'failed';
+        member.error = '会话创建时服务断开，请核对目标端。该次创建回执未知。';
+      }
+    }
+  }
+  const active = new Set();
+  const newDispatches = previous?.newDispatches ?? {};
+  let timerTask;
+  let stopped = false;
+  const persist = () => save(structuredClone({ rooms, newDispatches }));
+  const touch = room => { room.updatedAt = clock(); };
+  const host = room => room.members.find(member => member.role === 'host');
+  const locate = id => rooms.find(room => room.id === id);
+  const op = () => 'e8-' + randomUUID();
+  const attachmentsText = (rows, target) => rows.map(row => '- ' + row.name + '（' + row.type + '）：' + (row.paths?.[target] ?? row.path)).join('\n');
+  const canManage = (room, viewer) => !viewer || sameSource(room.owner ?? {}, viewer);
+  const pending = room => room.members.some(member => member.job);
+
+  function append(room, author, content, attachments = [], { event = true, round = room.round, summary = false } = {}) {
+    const to = mentionedMembers(content, room.members, author);
+    const message = { id: randomUUID(), at: clock(), author, content, attachments, to, round, sequence: ++room.sequence };
+    room.messages.push(message);
+    touch(room);
+    if (event && room.state === 'running' && !summary && room.round > 1) {
+      for (const id of to) {
+        const member = room.members.find(row => row.id === id);
+        if (member?.role === 'participant' && member.sessionId) member.trigger = true;
+      }
+      const hostId = host(room).id;
+      if (author === 'owner' || to.includes(hostId) || room.lastHostMessage > 0
+          && room.messages.find(row => row.sequence === room.lastHostMessage)?.to.includes(author)
+          || room.sequence - room.eventSequence >= 3) observers(room, author);
+    }
+    if (author === host(room).id) {
+      room.lastHostMessage = message.sequence;
+      if (room.round > 1 && content) room.hostNote = content;
+    }
+    return message;
+  }
+
+  function observers(room, author) {
+    room.eventSequence = room.sequence;
+    for (const member of room.members) {
+      if (member.id !== author && member.role !== 'participant' && member.sessionId) member.trigger = true;
+    }
+  }
+
+  function startClosing(room) {
+    room.state = 'closing';
+    for (const member of room.members) member.trigger = false;
+    touch(room);
+  }
+
+  function storeTurn(room, member, job, text) {
+    member.job = null;
+    member.status = 'replied';
+    member.seen = job.through;
+    member.error = null;
+    if (text.trim() === '[无需补充]') return;
+    if (job.kind === 'summary') {
+      room.summary = text;
+      return;
+    }
+    if (room.messages.length < room.maxMessages) {
+      append(room, member.id, text, [], { round: job.round, event: job.kind !== 'initial' });
+    }
+  }
+
+  function fail(member, error) {
+    member.job = null;
+    member.status = 'failed';
+    member.error = error;
+  }
+
+  function promptFor(room, member, job) {
+    const identity = '讨论「' + room.title + '」，你是「' + member.name + '」。';
+    const bounds = member.role === 'host'
+      ? '你是主持人。协调讨论并按需用 @成员名 追问。当前只讨论议题。纪要由讨论室保存。'
+      : '以只读身份参与讨论。只阅读与分析，不修改文件、不派单。只有有实质补充时才回复，或仅回复 [无需补充]。';
+    const original = '议题原文：\n' + room.topic + '\n附件路径及类型（客户端无法查看时可按描述说明）：\n' + attachmentsText(room.attachments, member.target);
+    if (job.kind === 'initial') return [identity, bounds, original, '这是第 1 轮，请独立给出你的初步判断。'].join('\n\n');
+    const rows = job.kind === 'summary' ? room.messages : room.messages.filter(row =>
+      row.sequence > member.seen && row.sequence <= job.through || row.to.includes(member.id) && row.sequence > member.seen);
+    const transcript = rows.map(row => (room.members.find(item => item.id === row.author)?.name ?? '老板')
+      + '：' + row.content + (row.attachments.length ? '\n' + attachmentsText(row.attachments, member.target) : '')).join('\n\n').slice(-85_000);
+    if (job.kind === 'summary') {
+      const positions = room.members.map(member => member.name + '：'
+        + (room.messages.findLast(row => row.author === member.id)?.content.slice(0, 1600) ?? '未取得答复')).join('\n');
+      return [identity, original, '各方最后一次发言：\n' + positions, transcript.slice(-64_000),
+        '讨论已收尾。请用 Markdown 给出议题原文、共识、分歧、各方最终立场和待老板决定的事项。'].join('\n\n');
+    }
+    return [identity, bounds, '第 ' + job.round + ' 轮。主持人纪要：\n' + (room.hostNote ?? '暂无'),
+      '增量消息及发给你的提及：\n' + (transcript || '暂无'), '还需全文时可从讨论室读取。'].join('\n\n');
+  }
+
+  async function runMember(room, member) {
+    const job = member.job;
+    if (!job || active.has(member) || stopped) return;
+    if (clock() >= (job.deadline ?? Infinity)) {
+      fail(member, '未取得本轮回执，请在原会话核对');
+      await persist();
+      return;
+    }
+    const adapter = adapters[member.target];
+    active.add(member);
+    try {
+      if (job.stage === 'ready' && job.kind === 'initial') {
+        job.stage = 'starting';
+        member.status = 'thinking';
+        await persist();
+        const result = await adapter.create({ workspacePath: member.workspacePath, title: room.title + ' · ' + member.name,
+          model: member.model, thinking: member.thinking, operationId: job.operationId,
+          prompt: '[AGY_BRIDGE_OP:' + job.operationId + ']\n' + job.prompt });
+        if (result.result !== 'created' || !result.sessionId) {
+          fail(member, result.reason ?? '新建专用会话失败');
+        } else {
+          member.sessionId = result.sessionId;
+          const receipt = result.promptDelivery;
+          if (receipt?.result === 'not_sent') fail(member, receipt.reason ?? '首轮发送失败');
+          else {
+            job.turnId = receipt?.turnId;
+            job.opMarker = receipt?.operationId ?? job.operationId;
+            job.stage = 'observe';
+          }
+        }
+        await persist();
+        return;
+      }
+      if (job.stage === 'ready' || job.stage === 'queue') {
+        job.stage = 'queue';
+        member.status = 'thinking';
+        await persist();
+        const result = await dispatch(member, job, room.id);
+        if (member.job !== job || result.result === 'queued') return;
+        if (result.result !== 'accepted') fail(member, result.reason ?? '发送回执未知');
+        else {
+          job.stage = 'observe';
+          job.turnId = result.turnId;
+          job.opMarker = job.operationId;
+        }
+        await persist();
+        return;
+      }
+      const session = await adapter.status(member.sessionId);
+      if (member.job !== job) return;
+      if (!session || workspaceKey(member.target, session.workspacePath) !== workspaceKey(member.target, member.workspacePath)
+          || liveStates.includes(session.state)) return;
+      const latest = session.latestTurn;
+      if (!latest?.id || job.turnId && latest.id !== job.turnId || !doneStates.includes(latest.status ?? latest.state)) return;
+      const page = await adapter.read(member.sessionId, { limit: 20, maxChars: 24_000, turnId: latest.id });
+      if (member.job !== job) return;
+      if (!job.turnId && !hasDispatchedTurn(page.messages, latest.id, job.opMarker)) return;
+      const answers = page.messages.filter(msg => msg.turnId === latest.id && msg.role === 'assistant' && msg.phase !== 'commentary');
+      const answer = answers.map(msg => msg.text).join('\n\n').trim();
+      if (!answer && (latest.status ?? latest.state) === 'completed' && (job.missingAnswer = (job.missingAnswer ?? 0) + 1) < 3) return;
+      if (answer && (latest.status ?? latest.state) === 'completed') storeTurn(room, member, job, answer);
+      else fail(member, '本轮结束，未取得公开答复');
+      await persist();
+    } catch (error) {
+      if (job.stage === 'starting') {
+        fail(member, error?.code ?? '新建会话回执未知');
+        await persist();
+      }
+    } finally {
+      active.delete(member);
+    }
+  }
+
+  function prepare(room, member, kind) {
+    const job = { kind, stage: 'ready', round: room.round, through: room.sequence, operationId: op(), deadline: clock() + resultDeadlineMs };
+    job.prompt = promptFor(room, member, job).slice(0, 121_000);
+    member.job = job;
+    member.trigger = false;
+    member.status = 'thinking';
+  }
+
+  async function tick() {
+    for (const room of rooms) {
+      if (!['running', 'closing'].includes(room.state)) continue;
+      if (room.round === 1 && !pending(room) && room.state === 'running') {
+        if (room.maxRounds === 1 || room.messages.length >= room.maxMessages) startClosing(room);
+        else { room.round = 2; observers(room); }
+      }
+      if (room.messages.length >= room.maxMessages && room.state === 'running') startClosing(room);
+
+      if (room.state === 'closing' && !pending(room)) {
+        const moderator = host(room);
+        if (room.summary) await finish(room);
+        else if (room.summaryRequested || !moderator.sessionId) {
+          room.state = 'failed';
+          room.summaryError = moderator.error ?? '主持人未提供纪要';
+          await persist();
+        } else {
+          room.summaryRequested = true;
+          prepare(room, moderator, 'summary');
+          await persist();
+        }
+      }
+      if (room.state === 'running' && room.round > 1) {
+        const roundReady = !pending(room);
+        if (roundReady && room.sentRound === room.round) {
+          if (room.round >= room.maxRounds) startClosing(room);
+          else if (room.members.some(member => member.trigger)) room.round++;
+        }
+        const chosen = room.state === 'running' ? room.members.filter(member => member.trigger && !member.job && member.sessionId) : [];
+        if (chosen.length) {
+          room.sentRound = room.round;
+          for (const member of chosen) prepare(room, member, 'followup');
+          await persist();
+        }
+      }
+    }
+    await Promise.allSettled(rooms.filter(room => ['running', 'closing'].includes(room.state))
+      .flatMap(room => room.members.map(member => runMember(room, member))));
+  }
+
+  async function finish(room) {
+    const where = room.conclusionDirectory;
+    const filename = path.join(where, '讨论纪要-' + room.id + '.md');
+    try {
+      await mkdir(where, { recursive: true });
+      await writeFile(filename, '# ' + room.title + '\n\n## 议题原文\n\n' + room.topic + '\n\n' + room.summary + '\n', { flag: 'wx' });
+      room.summaryPath = filename;
+    } catch (error) {
+      if (error.code === 'EEXIST') room.summaryPath = filename;
+      else room.summaryError = '纪要已保存在讨论室。写入所选目录失败：' + (error.code ?? '写入失败');
+    }
+    room.state = 'finished';
+    touch(room);
+    await persist();
+  }
+
+  async function upload(room, rows, targets, viewer) {
+    if (rows === undefined || Array.isArray(rows) && !rows.length) return [];
+    if (viewer) throw bad('请在讨论室界面上传附件');
+    if (!Array.isArray(rows) || rows.length > 8) throw bad('每次最多上传 8 个附件');
+    const shared = config.attachmentDirectory;
+    const routes = config.attachmentPaths ?? {};
+    if (targets.some(target => !target.startsWith('win-') && !clean(routes[target], 4096))) {
+      throw bad('请先配置所有成员都能读取的 discussion.attachmentDirectory 和 discussion.attachmentPaths');
+    }
+    const storage = path.join(shared || path.join(directory, 'discussion-attachments'), room.id);
+    const data = rows.map(row => {
+      const name = clean(row?.name, 180)?.replace(/[\x00-\x1f<>:"/\\|?*]/g, '_');
+      const type = clean(row?.type, 100) || 'application/octet-stream';
+      if (!name || typeof row?.base64 !== 'string' || row.base64.length > Math.ceil(sizeLimit * 4 / 3) + 4
+          || !/^[A-Za-z0-9+/]*={0,2}$/.test(row.base64)) throw bad('附件格式无效，单个附件最多 4 MiB');
+      const bytes = Buffer.from(row.base64, 'base64');
+      if (bytes.length > sizeLimit) throw bad('单个附件最多 4 MiB');
+      return { name, type, bytes, filename: randomUUID() + '-' + name };
+    });
+    if (data.reduce((sum, row) => sum + row.bytes.length, 0) > 16 * 1024 * 1024) throw bad('本次上传合计最多 16 MiB');
+    await mkdir(storage, { recursive: true });
+    return Promise.all(data.map(async ({ name, type, bytes, filename }) => {
+      const file = path.join(storage, filename);
+      await writeFile(file, bytes, { flag: 'wx' });
+      return { name, type, path: file, paths: Object.fromEntries(targets.filter(target => routes[target])
+        .map(target => [target, routes[target].replace(/[\\/]+$/, '') + '/' + room.id + '/' + filename])) };
+    }));
+  }
+
+  return {
+    paused: id => locate(id)?.state === 'paused',
+    async dispatchNew(id, create, accepted) {
+      if (Object.hasOwn(newDispatches, id)) return newDispatches[id];
+      newDispatches[id] = { result: 'unknown', reason: 'creation_receipt_unavailable' };
+      await persist();
+      const result = await create();
+      await accepted(result);
+      newDispatches[id] = result;
+      await persist();
+      return result;
+    },
+    async action(body, viewer) {
+      if (stopped) throw conflict('讨论室正在停止');
+      if (body.action === 'list') {
+        return { rooms: rooms.map(room => publicRoom(room, viewer)).filter(Boolean)
+          .map(({ id, title, state, round }) => ({ id, title, state, round })).reverse() };
+      }
+      if (body.action === 'create') {
+        const prior = body.requestId && rooms.find(room => room.requestId === body.requestId && canManage(room, viewer));
+        if (prior) return { room: publicRoom(prior, viewer) };
+        const title = clean(body.title, 120);
+        const topic = clean(body.topic, 24_000);
+        const maxRounds = integer(body.maxRounds, 6, 40);
+        const maxMessages = integer(body.maxMessages, 60, 300);
+        if (!title || !topic || !maxRounds || !maxMessages || !Array.isArray(body.members)
+            || body.members.length < 1 || body.members.length > 12 || maxMessages < body.members.length) throw bad('检查议题、上限和成员数量');
+        const members = body.members.map((raw, index) => {
+          const { name, target, role, workspacePath, model, thinking } = raw ?? {};
+          if (!clean(name, 48) || /[\s@＠，。；、：！？,;:!?]/u.test(name) || name.toLowerCase() === 'all'
+              || typeof target !== 'string' || !Object.hasOwn(adapters, target) || !adapters[target]?.create
+              || !roles.includes(role) || !clean(workspacePath, 4096) || !workspaceKey(target, workspacePath)
+              || model !== undefined && !clean(model, 128) || thinking !== undefined && !thinkingLevels.includes(thinking)) {
+            throw bad('检查成员名称、身份、端、工作区、模型和思考强度');
+          }
+          if ((target === 'cage-claude' || target.includes('-dsh') || target === 'win-antigravity') && (model || thinking)) {
+            throw bad(target + ' 沿用原生会话的模型和思考强度');
+          }
+          return { id: 'member-' + (index + 1), name, target, role, workspacePath, model, thinking, status: 'waiting', seen: 0 };
+        });
+        if (members.filter(member => member.role === 'host').length !== 1
+            || new Set(members.map(member => member.name.toLowerCase())).size !== members.length) throw bad('需要一位主持人，并为每位成员使用不同名称');
+        const specified = clean(body.conclusionDirectory, 4096);
+        if (body.conclusionDirectory && (viewer || !specified || !path.isAbsolute(specified))) throw bad('纪要目录须由老板在看板配置为本机绝对路径');
+        const conclusionDirectory = specified || config.conclusionDirectory || path.join(directory, 'discussion-minutes');
+        const room = { id: randomUUID(), title, topic, state: 'running', round: 1, sequence: 0, eventSequence: 0, members,
+          messages: [], owner: viewer ?? null, maxRounds, maxMessages, conclusionDirectory, updatedAt: clock(),
+          requestId: clean(body.requestId, 120) };
+        room.attachments = await upload(room, body.attachments, [...new Set(members.map(member => member.target))], viewer);
+        const retry = room.requestId && rooms.find(item => item.requestId === room.requestId && canManage(item, viewer));
+        if (retry) return { room: publicRoom(retry, viewer) };
+        for (const member of members) prepare(room, member, 'initial');
+        rooms.push(room);
+        await persist();
+        return { room: publicRoom(room, viewer) };
+      }
+      const room = locate(body.roomId);
+      const projection = room && publicRoom(room, viewer, body.full === true);
+      if (!projection) throw Object.assign(new Error('讨论不存在或当前会话没有权限'), { status: 404 });
+      if (body.action === 'read') return { room: projection };
+      if (body.action === 'post') {
+        const author = canManage(room, viewer) ? 'owner' : room.members.find(member => sameSource(member, viewer)).id;
+        if (room.state !== 'running' || room.messages.length >= room.maxMessages) throw conflict('讨论当前不接收新消息');
+        if (author !== 'owner' && (room.round === 1 || room.members.find(row => row.id === author).role !== 'host')) {
+          throw conflict('首轮独立作答，随后仅主持人可主动通过 MCP 发言');
+        }
+        const message = clean(body.message, 24_000);
+        const attachments = await upload(room, body.attachments, [...new Set(room.members.map(member => member.target))], viewer);
+        if (!message && !attachments.length) throw bad('请输入发言或添加附件');
+        if (room.state !== 'running' || room.messages.length >= room.maxMessages) throw conflict('讨论当前不接收新消息');
+        append(room, author, message, attachments, { round: room.round === 1 ? 0 : room.round });
+      } else if (canManage(room, viewer) && body.action === 'pause' && room.state === 'running') room.state = 'paused';
+      else if (canManage(room, viewer) && body.action === 'resume' && room.state === 'paused') room.state = 'running';
+      else if (canManage(room, viewer) && body.action === 'finish' && ['running', 'paused'].includes(room.state)) {
+        const cancelling = [];
+        for (const member of room.members) {
+          if (member.job?.stage === 'queue') cancelling.push(member.job.operationId);
+          if (['ready', 'queue'].includes(member.job?.stage)) {
+            member.job = null;
+            member.status = 'waiting';
+          }
+        }
+        startClosing(room);
+        await Promise.all(cancelling.map(id => cancelDispatch?.(id)));
+      } else throw conflict('当前状态不支持这项操作');
+      touch(room);
+      await persist();
+      return { room: publicRoom(room, viewer) };
+    },
+    async tick() {
+      if (stopped) return;
+      return timerTask ??= tick().finally(() => { timerTask = undefined; });
+    },
+    async close() { stopped = true; await timerTask; await persist(); }
+  };
+}

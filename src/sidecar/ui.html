@@ -248,6 +248,7 @@
         <div class="toolbar-main">
           <button id="refresh" type="button" class="primary"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 10a7 7 0 0 0-12-4L4 9m0-5v5h5m-4 5a7 7 0 0 0 12 4l3-3m0 5v-5h-5"/></svg>刷新</button>
           <button id="new-session" type="button">+ 新建</button>
+          <button id="open-discussions" type="button" hidden>讨论室</button>
           <button id="pause" type="button" aria-pressed="false">暂停心跳</button>
           <button id="reset-cage-quota" type="button" title="重置本机共用的 Cage 5 小时派单与回推额度" hidden>重置 Cage 限额</button>
           <button id="notifications" type="button" class="icon-button" title="桌面通知" aria-label="桌面通知" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 10a6 6 0 0 1 12 0v4l1.5 2H4.5L6 14zm4 9a2 2 0 0 0 4 0"/></svg></button>
@@ -289,6 +290,11 @@
   };
   const byId = id => document.getElementById(id);
   const dashboardToken = '';
+  const discussionButton = byId('open-discussions');
+  if (dashboardToken && discussionButton) {
+    discussionButton.hidden = false;
+    discussionButton.addEventListener('click', () => location.assign('/discussion.html?dashboard=1'));
+  }
   let token = dashboardToken || new URLSearchParams(location.search).get('token') || window.sidecar?.token || '';
   let dashboardReconnect;
   const summaries = new Map();

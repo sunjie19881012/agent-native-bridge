@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>讨论室主界面</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;700&amp;display=swap">
+<style>
+body{margin:0}
+a{color:#2F6FB3}a:hover{color:#1F4F85}
+.chip{display:inline-flex;align-items:center;height:20px;padding:0 7px;border-radius:10px;background:#EEF0F3;color:#4A5160;font-size:11px;white-space:nowrap}
+.av{flex:none;width:34px;height:34px;border-radius:17px;display:flex;align-items:center;justify-content:center;color:#fff;font-size:14px;font-weight:700}
+.at{color:#2F6FB3;font-weight:500}
+.btn{height:36px;padding:0 14px;border-radius:8px;border:1px solid #D5D9E0;background:#fff;color:#1F2430;font:inherit;font-size:13px;cursor:pointer}
+.round{display:flex;align-items:center;gap:10px;color:#6B7280;font-size:12px}
+.round::before,.round::after{content:"";flex:1;height:1px;background:#E3E6EB}
+</style>
+<style>body{background:#E9EBEF}</style>
+</head>
+<body>
+<div style="width:1440px;height:960px;box-sizing:border-box;background:#F5F6F8;font-family:'Noto Sans SC',system-ui,sans-serif;color:#1F2430;display:flex;flex-direction:column">
+
+<header style="height:56px;flex:none;display:flex;align-items:center;gap:24px;padding:0 20px;background:#fff;border-bottom:1px solid #E3E6EB">
+<strong style="font-size:16px">Agent 指挥中心</strong>
+<nav style="display:flex;gap:4px;font-size:14px">
+<a href="#" style="padding:8px 12px;color:#4A5160;text-decoration:none">会话看板</a>
+<a href="#" style="padding:8px 12px;color:#1F2430;text-decoration:none;font-weight:700;border-bottom:2px solid #2F6FB3">讨论室</a>
+</nav>
+<span style="flex:1"></span>
+<a href="2-新增讨论弹窗.html" style="height:36px;padding:0 16px;border-radius:8px;background:#2F6FB3;color:#fff;display:inline-flex;align-items:center;gap:6px;font-size:14px;text-decoration:none">＋ 新增讨论</a>
+</header>
+
+<div style="flex:1;min-height:0;display:flex">
+
+<aside style="width:250px;flex:none;background:#fff;border-right:1px solid #E3E6EB;padding:16px 12px;box-sizing:border-box;display:flex;flex-direction:column;gap:6px">
+<div style="font-size:12px;color:#6B7280;padding:0 8px 6px">讨论室</div>
+<div style="padding:10px;border-radius:8px;background:#EAF3EC">
+<div style="font-size:14px;font-weight:500">参与方会话的生命周期</div>
+<div style="font-size:12px;color:#3F6E4E;margin-top:4px">进行中 · 第 2 轮 · 5 人</div>
+</div>
+<div style="padding:10px;border-radius:8px">
+<div style="font-size:14px">看板额度环形图要不要做</div>
+<div style="font-size:12px;color:#6B7280;margin-top:4px">已收尾 · 结论已落盘</div>
+</div>
+<div style="padding:10px;border-radius:8px">
+<div style="font-size:14px">吉米尼审批走侧栏还是原窗口</div>
+<div style="font-size:12px;color:#B26A12;margin-top:4px">待老板拍板</div>
+</div>
+</aside>
+
+<main style="flex:1;min-width:0;display:flex;flex-direction:column">
+<div style="padding:14px 24px;background:#fff;border-bottom:1px solid #E3E6EB;display:flex;align-items:center;gap:12px">
+<div style="flex:1;min-width:0">
+<div style="font-size:16px;font-weight:700">参与方会话的生命周期</div>
+<div style="font-size:12px;color:#6B7280;margin-top:3px">讨论结束后，各参与方的专用会话保留、归档还是关闭？</div>
+</div>
+<span class="chip">第 2 / 3 轮</span><span class="chip">消息 9 / 40</span><span class="chip">额度预算 余 62%</span>
+<button class="btn" type="button">暂停</button>
+</div>
+
+<div style="flex:1;min-height:0;overflow:hidden;padding:18px 24px;display:flex;flex-direction:column;gap:14px">
+<div class="round">第 1 轮 · 各自独立作答（互不可见）</div>
+
+<div style="display:flex;gap:10px">
+<div class="av" style="background:#2F6FB3">约</div>
+<div style="flex:1;min-width:0;background:#fff;border:1px solid #E3E6EB;border-radius:10px;padding:10px 14px">
+<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap"><strong style="font-size:13px">约翰</strong><span class="chip">参与方</span><span class="chip">[端默认模型] · high</span><span class="chip">3.1k tok</span><span style="margin-left:auto;font-size:11px;color:#6B7280">10:02</span></div>
+<p style="margin:6px 0 0;font-size:13px;line-height:1.6">建议收尾后默认归档：会话保留 7 天可回看，不再接新消息，到期自动关闭。需要延续的结论由主持人转派单。</p>
+</div>
+</div>
+
+<div style="display:flex;gap:10px">
+<div class="av" style="background:#C9771F">吉</div>
+<div style="flex:1;min-width:0;background:#fff;border:1px solid #E3E6EB;border-radius:10px;padding:10px 14px">
+<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap"><strong style="font-size:13px">吉米尼</strong><span class="chip" style="background:#FBEBD6;color:#8A4E0C">主力</span><span class="chip">[端默认模型] · high</span><span class="chip">2.4k tok</span><span style="margin-left:auto;font-size:11px;color:#6B7280">10:02</span></div>
+<p style="margin:6px 0 0;font-size:13px;line-height:1.6">倾向直接关闭，靠纪要文件回看即可；保留会话占额度，也容易被误投递。</p>
+</div>
+</div>
+
+<div class="round">第 2 轮 · 主持人对齐</div>
+
+<div style="display:flex;gap:10px">
+<div class="av" style="background:#3F8F5E">克</div>
+<div style="flex:1;min-width:0;background:#EEF6F0;border:1px solid #CFE5D6;border-radius:10px;padding:10px 14px">
+<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap"><strong style="font-size:13px">克小姐</strong><span class="chip" style="background:#D6EBDD;color:#2C6141">主持人</span><span class="chip">Opus 5.5 · high</span><span style="margin-left:auto;font-size:11px;color:#6B7280">10:05</span></div>
+<p style="margin:6px 0 0;font-size:13px;line-height:1.6">分歧在「保留 7 天」与「直接关闭」。<span class="at">@约翰</span> 保留期间如何防止误投递？<span class="at">@马克</span> 101 端会话关闭后能否从纪要恢复上下文？</p>
+</div>
+</div>
+
+<div style="display:flex;gap:10px">
+<div class="av" style="background:#23807A">马</div>
+<div style="flex:1;min-width:0;background:#fff;border:1px solid #E3E6EB;border-radius:10px;padding:10px 14px">
+<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap"><strong style="font-size:13px">马克</strong><span class="chip">参与方</span><span class="chip">回复 @克小姐</span><span style="margin-left:auto;font-size:11px;color:#6B7280">10:07</span></div>
+<p style="margin:6px 0 0;font-size:13px;line-height:1.6">可以。纪要加上议题原文和各方最终立场，新会话读纪要就能接上。</p>
+</div>
+</div>
+
+<div style="display:flex;gap:10px;flex-direction:row-reverse">
+<div class="av" style="background:#1F2430">板</div>
+<div style="max-width:70%;background:#1F2430;color:#fff;border-radius:10px;padding:10px 14px">
+<div style="display:flex;gap:6px;align-items:center"><strong style="font-size:13px">老板</strong><span style="margin-left:auto;font-size:11px;color:#B8BEC9">10:08</span></div>
+<p style="margin:6px 0 0;font-size:13px;line-height:1.6"><span style="color:#9CC3F0">@All</span> 我倾向保留 3 天，折中一下，大家看有没有问题。</p>
+</div>
+</div>
+
+<div style="display:flex;gap:10px;align-items:center;color:#6B7280;font-size:12px;padding-left:44px">
+<span style="width:8px;height:8px;border-radius:4px;background:#2F6FB3"></span>约翰 正在读取被 @ 的消息与增量…
+</div>
+</div>
+
+<div style="position:relative;padding:12px 24px 16px;background:#fff;border-top:1px solid #E3E6EB">
+<div style="position:absolute;left:24px;bottom:118px;width:260px;background:#fff;border:1px solid #D5D9E0;border-radius:10px;box-shadow:0 8px 24px rgba(20,24,32,.12);padding:6px;font-size:13px">
+<div style="padding:4px 8px;font-size:11px;color:#6B7280">提及成员</div>
+<div style="padding:7px 8px;border-radius:6px;background:#EEF3FA;display:flex;gap:8px;align-items:center"><strong>@All</strong><span style="color:#6B7280;font-size:12px">全部成员</span></div>
+<div style="padding:7px 8px;display:flex;gap:8px;align-items:center"><span style="width:10px;height:10px;border-radius:5px;background:#3F8F5E"></span>克小姐<span style="margin-left:auto;font-size:11px;color:#6B7280">主持人</span></div>
+<div style="padding:7px 8px;display:flex;gap:8px;align-items:center"><span style="width:10px;height:10px;border-radius:5px;background:#C9771F"></span>吉米尼<span style="margin-left:auto;font-size:11px;color:#6B7280">主力</span></div>
+<div style="padding:7px 8px;display:flex;gap:8px;align-items:center"><span style="width:10px;height:10px;border-radius:5px;background:#2F6FB3"></span>约翰</div>
+<div style="padding:7px 8px;display:flex;gap:8px;align-items:center"><span style="width:10px;height:10px;border-radius:5px;background:#23807A"></span>马克</div>
+<div style="padding:7px 8px;display:flex;gap:8px;align-items:center"><span style="width:10px;height:10px;border-radius:5px;background:#6B5FA8"></span>大肥鱼</div>
+</div>
+<label for="say" style="font-size:12px;color:#6B7280">发言（输入 @ 选择成员）</label>
+<div style="display:flex;gap:10px;align-items:flex-end;margin-top:6px">
+<textarea id="say" rows="2" style="flex:1;resize:none;border:1px solid #D5D9E0;border-radius:8px;padding:8px 10px;font:inherit;font-size:13px">@</textarea>
+<button class="btn" type="button" aria-label="添加图片">图片</button>
+<button class="btn" type="button" aria-label="添加文件">文件</button>
+<button type="button" style="height:36px;padding:0 18px;border-radius:8px;border:0;background:#2F6FB3;color:#fff;font:inherit;font-size:13px">发送</button>
+</div>
+</div>
+</main>
+
+<aside style="width:330px;flex:none;background:#fff;border-left:1px solid #E3E6EB;padding:16px;box-sizing:border-box;display:flex;flex-direction:column;gap:16px;overflow:hidden">
+<section>
+<div style="font-size:13px;font-weight:700;margin-bottom:8px">成员 · 各自专用会话</div>
+<div style="display:flex;flex-direction:column;gap:8px;font-size:12px">
+<div style="display:flex;align-items:center;gap:8px"><span style="width:10px;height:10px;border-radius:5px;background:#3F8F5E"></span><strong style="font-size:13px">克小姐</strong><span class="chip" style="background:#D6EBDD;color:#2C6141">主持人 · 可写</span><span style="margin-left:auto;color:#3F6E4E">盯全程</span></div>
+<div style="display:flex;align-items:center;gap:8px"><span style="width:10px;height:10px;border-radius:5px;background:#C9771F"></span><strong style="font-size:13px">吉米尼</strong><span class="chip" style="background:#FBEBD6;color:#8A4E0C">主力</span><span style="margin-left:auto;color:#6B7280">旁听中</span></div>
+<div style="display:flex;align-items:center;gap:8px"><span style="width:10px;height:10px;border-radius:5px;background:#2F6FB3"></span><strong style="font-size:13px">约翰</strong><span class="chip">参与方</span><span style="margin-left:auto;color:#2F6FB3">思考中</span></div>
+<div style="display:flex;align-items:center;gap:8px"><span style="width:10px;height:10px;border-radius:5px;background:#23807A"></span><strong style="font-size:13px">马克</strong><span class="chip">参与方</span><span style="margin-left:auto;color:#6B7280">已回复</span></div>
+<div style="display:flex;align-items:center;gap:8px"><span style="width:10px;height:10px;border-radius:5px;background:#6B5FA8"></span><strong style="font-size:13px">大肥鱼</strong><span class="chip">参与方</span><span style="margin-left:auto;color:#6B7280">待 @</span></div>
+</div>
+</section>
+
+<section style="border-top:1px solid #E3E6EB;padding-top:14px">
+<div style="font-size:13px;font-weight:700;margin-bottom:8px">主持人纪要 <span style="font-weight:400;color:#6B7280;font-size:11px">10:05 更新</span></div>
+<div style="font-size:12px;color:#3F6E4E;font-weight:500">共识</div>
+<p style="margin:3px 0 10px;font-size:12px;line-height:1.6">收尾后不再接新消息；结论统一落盘到纪要文件。</p>
+<div style="font-size:12px;color:#B26A12;font-weight:500">分歧</div>
+<p style="margin:3px 0 10px;font-size:12px;line-height:1.6">保留 7 天（约翰）／直接关闭（吉米尼）／老板提议 3 天。</p>
+<div style="font-size:12px;color:#2F6FB3;font-weight:500">待老板拍板</div>
+<p style="margin:3px 0 0;font-size:12px;line-height:1.6">保留期长度；到期是否自动关闭。</p>
+</section>
+
+<section style="margin-top:auto;border-top:1px solid #E3E6EB;padding-top:14px;display:flex;flex-direction:column;gap:8px">
+<button class="btn" type="button" style="width:100%">让主持人收尾并落盘结论</button>
+<a href="3-派单小界面.html" style="height:36px;border-radius:8px;background:#2F6FB3;color:#fff;display:flex;align-items:center;justify-content:center;font-size:13px;text-decoration:none">结论转派单</a>
+<div style="font-size:11px;color:#6B7280">纪要：docs/discussions/2026-12-11-会话生命周期.md</div>
+</section>
+</aside>
+
+</div>
+</div>
+</body>
+</html>

@@ -105,7 +105,7 @@ function readPublicTurn(page, event) {
 const deliveredTags = preference => Array.isArray(preference.returnHistory) ? preference.returnHistory : [];
 
 export function createAutoRead({
-  getPreference, updatePreference, read, sendMessage, sendCage, allowHost, approvalPending,
+  getPreference, updatePreference, read, sendMessage, sendCage, sendModerator, allowHost, approvalPending,
   markRead, complete, clock, timers, paused
 }) {
   const jobs = new Map();
@@ -166,7 +166,13 @@ export function createAutoRead({
     if (stopped || (approval && event.kind === 'waiting_approval' && approvalPending && !approvalPending(event))) return;
     if (paused()) return;
     const prompt = approval ? approvalMessage(event) : terminalMessage(event, messages);
-    if (source.target === 'antigravity') {
+    if (source.target === 'discussion-moderator') {
+      const id = 'e8-return-' + createHash('sha256').update(job.key).digest('hex');
+      const result = await sendModerator(source, prompt.slice(0, 128_000), id);
+      if (result?.result === 'queued') return retry(job, '主持人正在处理其他消息');
+      if (result?.result !== 'accepted') return record(job, '主持人回推失败，请核对原会话');
+      await record(job, null);
+    } else if (source.target === 'antigravity') {
       if (allowHost && !allowHost()) return retry(job, '吉米尼暂时离线');
       if (!validHostId(source.sessionId)) return record(job, '发起对话无法接收回推，请在原会话查看');
       // The host API does not accept idempotency keys. Save the attempt before
@@ -226,7 +232,8 @@ export function createAutoRead({
         const { source } = event;
         if (!source?.returnEnabled || !event.turnId || !event.workspacePath) continue;
         if (source.target === 'cage-claude' && (!sendCage || !cageAutoReadSources.includes(event.target))) continue;
-        if (source.target !== 'cage-claude' && source.target !== 'antigravity') continue;
+        if (!['cage-claude', 'antigravity', 'discussion-moderator'].includes(source.target)
+            || source.target === 'discussion-moderator' && !sendModerator) continue;
         const sessionKey = event.target + ':' + event.sessionId;
         const approval = event.kind === 'waiting_approval' || event.kind === 'approval_timeout';
         const key = JSON.stringify([sessionKey, source.dispatchId, event.turnId, approval ? event.kind : 'terminal']);

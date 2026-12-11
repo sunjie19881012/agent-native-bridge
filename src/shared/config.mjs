@@ -139,7 +139,15 @@ export function validateConfig(value, env = process.env) {
       throw new BridgeError('INVALID_CONFIG', 'workspaces 需要按目标端填写会话与绝对工作区路径。');
     }
   }
-  return { win, remote, dsh: dshEndpoints(value.dsh === undefined ? {} : value.dsh),
+  const discussion = value.discussion ?? {};
+  if (!object(discussion) || ['attachmentDirectory', 'conclusionDirectory'].some(key =>
+      discussion[key] !== undefined && (typeof discussion[key] !== 'string' || !path.isAbsolute(discussion[key])))
+      || discussion.attachmentPaths !== undefined && (!object(discussion.attachmentPaths)
+        || !discussion.attachmentDirectory || Object.entries(discussion.attachmentPaths).some(([target, entry]) =>
+          !toolTargets.includes(target) || typeof entry !== 'string' || !path.posix.isAbsolute(entry) && !path.win32.isAbsolute(entry)))) {
+    throw new BridgeError('INVALID_CONFIG', '请为 discussion 的纪要和附件目录填写绝对路径。');
+  }
+  return { win, remote, ...(value.discussion !== undefined && { discussion }), dsh: dshEndpoints(value.dsh === undefined ? {} : value.dsh),
     cage: cageEndpoints(value.cage === undefined ? {} : value.cage), workspaces, sidecar };
 }
 
