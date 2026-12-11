@@ -78,6 +78,14 @@ export class AntigravityAcp {
         row.reply = (row.reply + update.content.text).slice(0, 128_000);
       }
       if (update.sessionUpdate === 'tool_call') row.runtime.stage = redact(String(update.title ?? '调用工具')).slice(0, 120);
+      if (['tool_call', 'tool_call_update'].includes(update.sessionUpdate) && typeof update.toolCallId === 'string') {
+        const prior = row.toolCalls.get(update.toolCallId);
+        row.toolCalls.set(update.toolCallId, {
+          title: update.title ? redact(String(update.title)).slice(0, 120) : prior?.title ?? '工具调用',
+          status: ['pending', 'in_progress', 'completed', 'failed'].includes(update.status) ? update.status : prior?.status ?? 'pending'
+        });
+        if (row.toolCalls.size > 30) row.toolCalls.delete(row.toolCalls.keys().next().value);
+      }
       const usage = update.usage;
       if (Number.isFinite(usage?.totalTokens)) row.runtime.tokens = usage.totalTokens;
       return;
@@ -106,7 +114,12 @@ export class AntigravityAcp {
   projection(row) {
     const { target, sessionId, workspacePath, title, state, updatedAt, latestTurn, runtime, question } = row;
     const pending = question && { id: question.id, kind: question.kind, options: question.options, summary: question.summary };
-    const cli = row.cli ?? this.cli?.summary(sessionId)?.cli;
+    const disk = row.cli ?? this.cli?.summary(sessionId)?.cli;
+    const owned = Boolean(this.client && row.loading);
+    const cli = (disk || row.createdInCli) && { ...disk, connected: owned,
+      canContinue: owned && state === 'idle' && !row.prompt && Boolean(workspacePath),
+      canStop: owned && Boolean(row.prompt && !row.prompt.finished && !row.prompt.cancelRequested),
+      stopping: Boolean(row.prompt?.cancelRequested && !row.prompt.finished) };
     return { target, sessionId, workspacePath, title, state, updatedAt, ...(latestTurn && { latestTurn }), ...(cli && { cli }),
       ...(runtime && { runtime }), ...(pending && { question: pending }),
       ...(['pending_start', 'active', 'waiting_approval'].includes(state) && latestTurn && { activeTurnId: latestTurn.id }) };
@@ -127,7 +140,8 @@ export class AntigravityAcp {
       const persisted = this.cli.summary(id);
       if (persisted) {
         const disk = this.cli.inspect(id, { operationId: row.latestTurn?.id });
-        if (disk.latestTurn) row = { ...row, cli: persisted.cli, state: persisted.state, latestTurn: disk.latestTurn };
+        const confirmed = ['completed', 'interrupted'].includes(row.latestTurn?.status);
+        if (disk.latestTurn && !confirmed) row = { ...row, cli: persisted.cli, state: persisted.state, latestTurn: disk.latestTurn };
       }
     }
     return this.projection(row);
@@ -147,7 +161,7 @@ export class AntigravityAcp {
   }
 
   newRow(sessionId, workspacePath, title) {
-    const row = { target, sessionId, workspacePath, title, state: 'idle', messages: [], updatedAt: new Date(this.clock()).toISOString() };
+    const row = { target, sessionId, workspacePath, title, state: 'idle', messages: [], toolCalls: new Map(), updatedAt: new Date(this.clock()).toISOString() };
     this.rows.set(sessionId, row);
     return row;
   }
@@ -189,12 +203,20 @@ export class AntigravityAcp {
     }
     if (typeof reply?.sessionId !== 'string') throw new BridgeError('INVALID_NATIVE_RESPONSE', 'Antigravity 未返回会话编号。');
     const row = this.newRow(reply.sessionId, workspacePath, title);
+    row.createdInCli = true;
     row.loading = Promise.resolve();
     row.options = reply.configOptions;
     const applied = await this.applyOptions(client, row, model, thinking);
     return { result: 'created', sessionId: row.sessionId, workspacePath, title, ...(prompt && {
       promptDelivery: applied ? this.startPrompt(client, row, prompt, operationId) : notSent('model_unsupported')
     }) };
+  }
+
+  async continueCli({ sessionId, expectedWorkspace, prompt }) {
+    const row = this.rows.get(sessionId);
+    if (!row || !this.projection(row).cli?.connected) return notSent('antigravity_cli_owner_required');
+    if (!this.projection(row).cli.canContinue) return notSent('queue_waiting_for_idle');
+    return this.send({ sessionId, expectedWorkspace, prompt, operationId: randomUUID(), mode: 'queue' });
   }
 
   async send({ sessionId, expectedWorkspace, prompt, operationId, mode, model, thinking, recall }) {
@@ -237,7 +259,8 @@ export class AntigravityAcp {
     this.operations.add(operationId);
     const id = operationId;
     const text = '[AGY_BRIDGE_OP:' + operationId + ']\n' + prompt;
-    const user = publicMessage({ turnId: id, item: { id: id + '-user', type: 'userMessage', content: [{ type: 'text', text }] } });
+    const user = publicMessage({ turnId: id, item: { id: id + '-user', clientId: id, type: 'userMessage',
+      content: [{ type: 'text', text: prompt.replace(/^\[AGY_BRIDGE_OP:[A-Za-z0-9_.:-]+\]\r?\n/, '') }] } });
     if (user) row.messages.push(user);
     row.latestTurn = { id, status: 'queued' };
     const model = this.sessionOption(row, 'model')?.currentValue;
@@ -247,6 +270,7 @@ export class AntigravityAcp {
     row.state = 'pending_start';
     row.updatedAt = new Date(this.clock()).toISOString();
     row.reply = '';
+    row.toolCalls.clear();
     const pending = row.prompt = { client, started: false, finished: false,
       beforeCount: this.cli?.inspect(row.sessionId).count ?? 0 };
     this.watchStart(row, pending, this.startTimeoutMs);
@@ -272,7 +296,9 @@ export class AntigravityAcp {
     if (disk.matched && (disk.progressed || disk.latestTurn?.status === 'inProgress')) {
       this.started(row);
       if (disk.row?.updatedAt > row.updatedAt) row.updatedAt = disk.row.updatedAt;
-      if (['completed', 'interrupted'].includes(disk.latestTurn?.status)) this.finish(row, pending, disk.latestTurn.status);
+      if (disk.latestTurn?.status === 'interrupted' || !pending.cancelRequested && disk.latestTurn?.status === 'completed') {
+        this.finish(row, pending, disk.latestTurn.status);
+      }
     }
     pending.diskUnverified = disk.evidence === 'unknown' || disk.generated || !disk.matched && disk.count > pending.beforeCount;
   }
@@ -322,9 +348,12 @@ export class AntigravityAcp {
     if (!row?.prompt || row.latestTurn?.id !== expectedTurnId) return notSent('target_execution_changed');
     this.observeDisk(row, row.prompt, this.cli?.inspect(sessionId, { operationId: expectedTurnId }));
     if (row.prompt.finished) return notSent('target_execution_changed');
-    if (!row.prompt.finished && row.state === 'pending_start' && !row.prompt.diskUnverified) this.finish(row, row.prompt, 'interrupted');
+    if (row.prompt.cancelRequested) return { result: 'accepted', sessionId, turnId: expectedTurnId, nativeCancellation: 'requested' };
     const nativeCancellation = this.cancelPrompt(row, row.prompt);
     if (nativeCancellation === 'unconfirmed') return notSent('antigravity_cancel_not_sent');
+    row.prompt.cancelRequested = true;
+    this.timers.clearTimeout(row.prompt.timer);
+    row.runtime.stage = '等待中断确认';
     return { result: 'accepted', sessionId, turnId: expectedTurnId, nativeCancellation };
   }
 
@@ -358,7 +387,9 @@ export class AntigravityAcp {
     }
     const page = formatConversation({ target, sessionId, workspacePath: descriptor?.workspacePath ?? disk?.row?.workspacePath,
       messages: messages.slice(-limit).reverse() }, maxChars);
-    return { ...page, ...(disk?.steps && { steps: disk.steps, cli: { ...disk.row?.cli, stepCount: disk.count } }) };
+    const toolCalls = row?.latestTurn?.id && (!turnId || turnId === row.latestTurn.id) ? [...row.toolCalls.values()] : [];
+    return { ...page, ...(toolCalls.length && { toolCalls }),
+      ...(disk?.steps && { steps: disk.steps, cli: { ...disk.row?.cli, stepCount: disk.count } }) };
   }
 
   async close() { const client = await this.client?.catch(() => null); client?.close(); }

@@ -8,7 +8,7 @@ import { findSidecar, runtimeName, runtimeUrl, validPort } from './runtime.mjs';
 
 const pages = new Set(['/', '/ui.html']);
 const reads = new Set(['/api/health', '/api/state', '/api/summary', '/api/projects']);
-const writes = new Set(['/api/refresh', '/api/prefs', '/api/create']);
+const writes = new Set(['/api/refresh', '/api/prefs', '/api/create', '/api/agy-cli']);
 const hostHeaders = ['content-type', 'x-agy-conversation-id', 'x-agy-project-id', 'x-agy-background-poll', 'x-agy-draft-batch'];
 const responseHeaders = ['content-type', 'cache-control', 'x-content-type-options', 'x-frame-options'];
 

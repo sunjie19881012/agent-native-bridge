@@ -42,6 +42,7 @@ test('CLI records expose steps and public answers without exposing internal payl
     expectedTurnId: 'fixture-operation' })).reason, 'antigravity_cli_owner_required');
   const read = await adapter.read(id);
   assert.deepEqual(read.messages.map(message => message.text), ['Question', 'Public answer']);
+  assert.equal(read.messages[0].operationId, 'fixture-operation');
   assert.equal(read.steps[1].label, '工具执行');
   assert.equal(read.cli.stepCount, 3);
   assert.match(read.cli.directory, /\.system_generated[/\\]steps$/);

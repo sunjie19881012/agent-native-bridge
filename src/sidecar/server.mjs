@@ -865,17 +865,38 @@ export async function startSidecar({
         const selected = row.sessions.find(matches) ?? row.catalog?.sessions?.find(matches);
         if (!selected) return answer(404, { error: 'session_not_found' });
         const event = selected.unread;
-        const page = await adapters[target].read(id, { limit: 6, maxChars: 1600 });
-        const turnId = selected.latestTurn?.id ?? page.messages.at(-1)?.turnId;
+        const page = await adapters[target].read(id, selected.cli ? { limit: 20, maxChars: 12_000 } : { limit: 6, maxChars: 1600 });
+        const turnId = selected.cli ? page.messages.at(-1)?.turnId ?? selected.latestTurn?.id
+          : selected.latestTurn?.id ?? page.messages.at(-1)?.turnId;
         const messages = page.messages.filter(message => message.turnId === turnId);
         if (event && messages.length) await markRead({ target, sessionId: id, turnId }, event);
-        return answer(200, { messages, truncated: page.pageTruncated, ...(page.steps && { steps: page.steps, cli: page.cli }) });
+        return answer(200, { messages, truncated: page.pageTruncated, ...(selected.cli && { turnId }),
+          ...(page.steps && { steps: page.steps, cli: page.cli }),
+          ...(page.toolCalls && { toolCalls: page.toolCalls }) });
       }
       if (request.method !== 'POST') return answer(404, { error: 'not_found' });
       const bodyLimit = url.pathname === '/api/discussions' ? 24 * 1024 * 1024
         : ['/api/dispatch-queue', '/api/acp'].includes(url.pathname) ? 800 * 1024 : undefined;
       const body = await bodyJson(request, bodyLimit);
       if (!object(body)) return answer(400, { error: 'invalid_json' });
+      if (url.pathname === '/api/agy-cli') {
+        const target = antigravityCatalogTarget;
+        const adapter = adapters[target];
+        if (!adapter?.continueCli || !isSession(body.sessionId) || !workspaceKey(target, body.expectedWorkspace)) {
+          return answer(400, { error: 'invalid_cli_action', message: '缺少有效的后台会话工作区。' });
+        }
+        const args = { sessionId: body.sessionId, expectedWorkspace: body.expectedWorkspace };
+        const current = await adapter.status(args.sessionId);
+        if (!current?.cli?.connected) return answer(409, { error: 'antigravity_cli_owner_required', message: '控制权已断开。' });
+        const result = body.action === 'stop' && isSession(body.expectedTurnId)
+          ? await adapter.interrupt({ ...args, expectedTurnId: body.expectedTurnId })
+          : body.action === 'continue' && typeof body.prompt === 'string' && body.prompt.trim() && body.prompt.length <= 24_000
+            ? await adapter.continueCli({ ...args, prompt: body.prompt.trim() }) : null;
+        if (!result) return answer(400, { error: 'invalid_cli_action', message: '请选择后台会话操作或填写消息。' });
+        if (result.result !== 'accepted') return answer(409, { error: result.reason, message: '会话状态已变化，请刷新后再试。' });
+        heartbeat.nudge(target);
+        return answer(200, result);
+      }
       if (['/api/discussions', '/api/discussion-mcp'].includes(url.pathname)) {
         const viaMcp = url.pathname === '/api/discussion-mcp';
         if (!viaMcp && !fromDashboard) return answer(401, { error: 'invalid_token' });

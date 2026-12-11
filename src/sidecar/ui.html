@@ -314,6 +314,7 @@
   let selectedTarget = null;
   let shownTarget = 'all';
   let quotaMinute;
+  const cliDrafts = new Map();
   let projectRequest = 0;
   let creating = false;
   let theme = 'auto';
@@ -578,7 +579,8 @@
     if (antigravity) for (const row of [...antigravity.sessions ?? [], ...antigravity.catalog?.sessions ?? []]) {
       const box = summaries.get(row.target + ':' + row.sessionId);
       if (box && !box.pending && !box.updating && row.cli &&
-          now - box.checkedAt >= 5000 && (box.cli?.stepCount !== row.cli.stepCount || row.state === 'active')) {
+          now - box.checkedAt >= 5000 && (box.cli?.stepCount !== row.cli.stepCount || row.state === 'active'
+            || row.latestTurn?.id && box.turnId !== row.latestTurn.id)) {
         void refreshCliSummary(row, box);
       }
     }
@@ -751,13 +753,55 @@
     if (meta.children.length) node.append(meta);
     if (row.cli) {
       const cli = el('div', 'actions');
-      cli.append(el('span', 'workspace', '后台 CLI 会话' + (Number.isFinite(row.cli.stepCount) ? ' · ' + row.cli.stepCount + ' 步' : '')));
+      const stepCount = Math.max(summaries.get(key)?.cli?.stepCount ?? 0, row.cli.stepCount ?? 0);
+      cli.append(el('span', 'workspace', '后台 CLI 会话' + (stepCount ? ' · ' + stepCount + ' 步' : '')));
+      if (!row.cli.connected) cli.append(el('span', 'muted', '控制权已断开'));
+      if (row.cli.stopping) cli.append(el('span', 'muted', '等待中断确认'));
+      cli.append(button('打开记录', () => toggleSummary(row, key)));
       if (row.cli.directory) {
-        const location = button('复制步骤位置', () => copyText(row.cli.directory, '已复制 CLI 步骤目录'));
+        const location = button('复制记录路径', () => copyText(row.cli.directory, '已复制 CLI 记录路径'));
         location.title = row.cli.directory;
         cli.append(location);
       }
+      const control = async (action, fields = {}) => {
+        try {
+          await request('/api/agy-cli', { action, sessionId: row.sessionId, expectedWorkspace: row.workspacePath, ...fields });
+          if (action === 'continue') cliDrafts.delete(key);
+          feedback(action === 'stop' ? '已请求停止，等待 Antigravity 确认' : '消息已提交，等待 Antigravity 接收');
+          await refresh();
+        } catch (error) { feedback(error.message); }
+      };
+      const stop = button('停止', () => control('stop', { expectedTurnId: row.latestTurn?.id }));
+      stop.disabled = !row.cli.canStop;
+      const continuation = button('继续对话', () => {
+        if (cliDrafts.has(key)) cliDrafts.delete(key);
+        else cliDrafts.set(key, '');
+        render();
+      });
+      continuation.disabled = !row.cli.canContinue;
+      cli.append(stop, continuation);
       node.append(cli);
+      if (cliDrafts.has(key)) {
+        const form = el('form', 'actions');
+        const input = el('textarea', 'grow');
+        input.placeholder = '输入后续消息';
+        input.setAttribute('aria-label', '后续消息');
+        input.maxLength = 24000;
+        input.value = cliDrafts.get(key);
+        input.oninput = () => cliDrafts.set(key, input.value);
+        const submit = el('button', '', '发送');
+        submit.type = 'submit';
+        submit.disabled = !row.cli.canContinue;
+        form.append(input, submit);
+        form.onsubmit = async event => {
+          event.preventDefault();
+          if (!input.value.trim()) return;
+          submit.disabled = true;
+          await control('continue', { prompt: input.value });
+          submit.disabled = !row.cli.canContinue;
+        };
+        node.append(form);
+      }
     }
     if (pref.reviewNotice) node.append(el('p', 'workspace', pref.reviewNotice));
     if (pref.reviewOf) node.append(el('p', 'workspace', '交叉审查 · 第 ' + pref.reviewRound + ' 轮'));
@@ -916,6 +960,16 @@
         for (const step of result.steps) list.append(el('li', '', '第 ' + (step.index + 1) + ' 步 · ' + step.label + ' · ' + step.status));
         steps.append(list);
         detail.append(steps);
+      }
+      if (result.toolCalls?.length) {
+        const tools = el('details');
+        tools.open = true;
+        tools.append(el('summary', '', '工具调用'));
+        const list = el('ul');
+        const stages = { pending: '等待', in_progress: '执行中', completed: '完成', failed: '失败' };
+        for (const tool of result.toolCalls) list.append(el('li', '', tool.title + ' · ' + (stages[tool.status] ?? '待确认')));
+        tools.append(list);
+        detail.append(tools);
       }
       if (result.pending || result.failed || !result.messages?.length) {
         detail.append(el('p', 'muted', result.pending ? '读取中…' : result.failed ? '读取失败，收起后可重试' : '本轮暂无公开问答'));
@@ -1228,10 +1282,15 @@
       if (shownTarget !== 'all' && shownTarget !== target) return [];
       const info = state.targets[target];
       const pref = row => prefs.sessions[target + ':' + row.sessionId] || {};
-      const grouped = groupSessions(info, pref, searchQuery, currentId, effectiveOnlyCurrent);
-      if (effectiveOnlyCurrent && !grouped.total) return [];
-      const current = grouped.visible.some(row => isCurrentSession(pref(row), currentId));
-      return [{ target, info, grouped, current }];
+      const groupsForTarget = target === 'win-antigravity' ? [false, true] : [false];
+      return groupsForTarget.flatMap(isCli => {
+        const scoped = target === 'win-antigravity' ? { ...info, sessions: info.sessions.filter(row => Boolean(row.cli) === isCli),
+          catalog: info.catalog && { ...info.catalog, sessions: info.catalog.sessions.filter(row => Boolean(row.cli) === isCli) } } : info;
+        const grouped = groupSessions(scoped, pref, searchQuery, currentId, effectiveOnlyCurrent);
+        if ((effectiveOnlyCurrent || isCli) && !grouped.total) return [];
+        const current = grouped.visible.some(row => isCurrentSession(pref(row), currentId));
+        return [{ target, info: scoped, grouped, current, isCli }];
+      });
     }).sort((a, b) => Number(b.current) - Number(a.current));
     if (narrowed && !groups.some(group => group.grouped.matched > 0)) {
       const empty = el('div', 'empty-scope');
@@ -1240,13 +1299,14 @@
       root.append(empty);
       return;
     }
-    for (const { target, info, grouped } of groups) {
+    for (const { target, info, grouped, isCli } of groups) {
       const { total, matched, monitored, visible, recent, hidden } = grouped;
       const group = el('section', 'group');
       const heading = el('div', 'group-head');
       const countText = !info.reachable ? (info.error?.code === 'CAGE_LOCKED' ? '待解锁' : info.sampledAt ? '离线' : '待同步')
         : narrowed ? '匹配 ' + matched + ' / ' + total : total + ' 个会话';
-      heading.append(el('h2', '', targetNames[target] ?? target), el('span', 'count', countText));
+      const groupKey = target + (isCli ? ':cli' : '');
+      heading.append(el('h2', '', isCli ? '吉米尼 · 后台 CLI' : targetNames[target] ?? target), el('span', 'count', countText));
       group.append(heading);
       if (target === 'cage-claude') {
         group.append(el('p', 'catalog-scope muted', '此处显示桥接托管或已授权绑定的会话。个人会话可在 Cage 工作台查看。'));
@@ -1254,16 +1314,17 @@
         group.append(el('p', 'catalog-scope muted', 'Antigravity 本机主会话 · 只读索引'));
       }
       const full = row => card(row, info.reachable, prefs.sessions, monitored.has(row.sessionId));
-      const compact = row => compactSession(row, info.reachable, prefs.sessions, monitored.has(row.sessionId), info.readOnly);
+      const compact = row => isCli && !info.readOnly ? full(row)
+        : compactSession(row, info.reachable, prefs.sessions, monitored.has(row.sessionId), info.readOnly);
       visible.forEach(row => group.append((info.readOnly ? compact : full)(row)));
       if (!total) group.append(el('p', 'empty', info.error?.message || '暂无会话'));
       else if (narrowed && !matched) group.append(el('p', 'empty', '未找到匹配会话'));
       recent.slice(0, 8).forEach(row => group.append(compact(row)));
       if (recent.length > 8) {
-        group.append(sessionDrawer(target + ':more-recent', '更多近期会话 · ' + (recent.length - 8), recent.slice(8), compact));
+        group.append(sessionDrawer(groupKey + ':more-recent', '更多近期会话 · ' + (recent.length - 8), recent.slice(8), compact));
       }
       if (hidden.length) {
-        group.append(sessionDrawer(target + ':hidden', '已隐藏 · ' + hidden.length, hidden, full));
+        group.append(sessionDrawer(groupKey + ':hidden', '已隐藏 · ' + hidden.length, hidden, full));
       }
       root.append(group);
     }

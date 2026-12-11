@@ -113,7 +113,9 @@ export function createAntigravityCliStore({ env = process.env, clock = Date.now 
         `).all(userStep).map(row => {
           const text = stepText(row, 19, 2);
           const match = marker.exec(text);
-          return { idx: row.idx, text: match ? text.slice(match[0].length) : text, id: match?.[1] ?? 'cli-step-' + row.idx };
+          const operationId = match?.[1];
+          return { idx: row.idx, text: match ? text.slice(match[0].length) : text,
+            id: operationId ?? 'cli-step-' + row.idx, operationId };
         });
         const prompt = turnId || operationId ? prompts.find(row => row.id === (turnId ?? operationId)) : prompts[0];
         const evidence = { count, last, evidence: 'read', row: indexed && summary(id) };
@@ -140,7 +142,8 @@ export function createAntigravityCliStore({ env = process.env, clock = Date.now 
         const messages = [];
         const message = (idx, role, text) => publicMessage({ turnId: prompt.id,
           item: { id: 'cli-step-' + idx, type: role === 'user' ? 'userMessage' : 'agentMessage',
-            ...(role === 'user' ? { content: [{ type: 'text', text }] } : { text, phase: 'final_answer' }) } });
+            ...(role === 'user' ? { clientId: prompt.operationId, content: [{ type: 'text', text }] }
+              : { text, phase: 'final_answer' }) } });
         const first = message(prompt.idx, 'user', prompt.text);
         if (first) messages.push(first);
         for (const row of replies) {

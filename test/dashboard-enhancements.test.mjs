@@ -100,8 +100,11 @@ test('ACP 只按执行事件开始，超时和中断都清掉等待状态，迟�
   const interrupted = await adapter.interrupt({ sessionId: second.sessionId, expectedWorkspace: cwd,
     expectedTurnId: second.promptDelivery.turnId });
   assert.equal(interrupted.nativeCancellation, 'requested');
-  assert.equal((await adapter.status(second.sessionId)).latestTurn.status, 'interrupted');
+  assert.equal((await adapter.status(second.sessionId)).latestTurn.status, 'queued');
+  assert.equal((await adapter.status(second.sessionId)).cli.stopping, true);
   finish({ stopReason: 'cancelled' });
+  await Promise.resolve();
+  assert.equal((await adapter.status(second.sessionId)).latestTurn.status, 'interrupted');
 });
 
 test('quota values and runtime counters preserve their native meanings', () => {
