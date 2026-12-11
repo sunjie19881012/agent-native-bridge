@@ -230,7 +230,8 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         job.stage = 'starting';
         member.status = 'thinking';
         await persist();
-        const result = await adapter.create({ workspacePath: member.workspacePath, title: room.title + ' · ' + member.name,
+        const create = adapter.createDiscussion ?? adapter.create;
+        const result = await create.call(adapter, { workspacePath: member.workspacePath, title: room.title + ' · ' + member.name,
           model: member.model, thinking: member.thinking, operationId: job.operationId,
           prompt: '[AGY_BRIDGE_OP:' + job.operationId + ']\n' + job.prompt });
         if (result.result !== 'created' || !result.sessionId) {

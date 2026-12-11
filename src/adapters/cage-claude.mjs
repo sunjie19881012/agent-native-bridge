@@ -343,7 +343,7 @@ export class CageClaude {
     const result = this.returnQueue.then(async () => {
       for (const backoff of [0, 1500, 3000, 6000]) {
         if (backoff) await this.sleep(backoff);
-        const reply = await this.send(args, true);
+        const reply = await this.send(args, { isReturn: true });
         if (reply.result !== 'unknown') return reply;
       }
       await this.sleep(1500);
@@ -372,7 +372,12 @@ export class CageClaude {
     return unknown(operationId, id);
   }
 
-  async send({ sessionId, expectedWorkspace, prompt, mode = 'queue', operationId = randomUUID(), model, thinking }, isReturn = false) {
+  sendDiscussion(args) { return this.send(args, { isDiscussion: true }); }
+
+  createDiscussion(args) { return this.create(args, { isDiscussion: true }); }
+
+  async send({ sessionId, expectedWorkspace, prompt, mode = 'queue', operationId = randomUUID(), model, thinking },
+    { isReturn = false, isDiscussion = false } = {}) {
     this.workspace(expectedWorkspace);
     if (mode !== 'queue' || model !== undefined || thinking !== undefined) return notSent('delivery_mode_unsupported');
     if (typeof prompt !== 'string' || !prompt.trim()) return notSent('invalid_prompt');
@@ -396,7 +401,7 @@ export class CageClaude {
       const time = Date.parse(view.updated_at);
       const coversAttempt = view.history_truncated !== true || view.turns?.some(turn => turn.id === attempt.before_turn)
         || Number.isFinite(time) && time < attempt.at_ms;
-      if (!isReturn || !attempt.is_return || !Array.isArray(view.turns) || !coversAttempt
+      if (!isReturn || attempt.is_return !== 1 || !Array.isArray(view.turns) || !coversAttempt
           || state.state !== 'idle' || !state.canSend || view.connection_waiting) return unknown(operationId, id);
       await this.ledger.release(sessionId, id);
     }
@@ -404,7 +409,7 @@ export class CageClaude {
     if (state.state === 'active') return notSent('queue_waiting_for_idle');
     if (!state.canSend) return notSent('bridge_not_ready');
     const reservation = await this.ledger.reserve({ session: sessionId, request: id, operation: operationId,
-      limit: this.config.maxSendsPer5h, now: this.clock(), isReturn, beforeTurn: state.latestTurn?.id ?? null });
+      limit: this.config.maxSendsPer5h, now: this.clock(), isReturn, isDiscussion, beforeTurn: state.latestTurn?.id ?? null });
     if (reservation === 'limited') return { ...notSent('cage_rate_limit_exceeded'),
       retryAtMs: await this.ledger.nextAvailableAt(this.clock(), this.config.maxSendsPer5h) };
     if (reservation === 'duplicate') return unknown(operationId, id);
@@ -434,12 +439,12 @@ export class CageClaude {
     }
   }
 
-  async create({ workspacePath, title, prompt, model, thinking, operationId = randomUUID() }) {
+  async create({ workspacePath, title, prompt, model, thinking, operationId = randomUUID() }, { isDiscussion = false } = {}) {
     this.workspace(workspacePath);
     if (model !== undefined && !/^[a-z0-9][a-z0-9._:@/-]{0,127}$/i.test(model)
         || thinking !== undefined && !['low', 'medium', 'high', 'xhigh', 'max'].includes(thinking)) return notSent('model_unsupported');
     await this.checkSwitch();
-    if (!await this.ledger.available(this.clock(), this.config.maxSendsPer5h)) return notSent('cage_rate_limit_exceeded');
+    if (!isDiscussion && !await this.ledger.available(this.clock(), this.config.maxSendsPer5h)) return notSent('cage_rate_limit_exceeded');
     const id = requestId('create:' + workspacePath, operationId);
     let view;
     try {
@@ -465,7 +470,7 @@ export class CageClaude {
         await this.sleep(500);
         view = await this.detail(id, workspacePath);
       }
-      const delivery = await this.send({ sessionId: id, expectedWorkspace: workspacePath, prompt, operationId });
+      const delivery = await this.send({ sessionId: id, expectedWorkspace: workspacePath, prompt, operationId }, { isDiscussion });
       return { ...result, promptDelivery: delivery };
     } catch (error) {
       return { ...result, promptDelivery: notSent('cage_preflight_failed', errorDetails(error).code) };

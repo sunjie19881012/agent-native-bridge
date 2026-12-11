@@ -206,7 +206,8 @@ export async function startSidecar({
           git = await gitDispatchSummary(job.input.expectedWorkspace, previousHead, runner);
         }
       }
-      const result = await adapter.send({ ...job.input, ...(job.recallAttempt && { recall: true }), ...(git.summary && {
+      const send = job.notice.roomId && typeof adapter.sendDiscussion === 'function' ? adapter.sendDiscussion : adapter.send;
+      const result = await send.call(adapter, { ...job.input, ...(job.recallAttempt && { recall: true }), ...(git.summary && {
         prompt: job.input.prompt.slice(0, 124_000) + '\n\n[接续时的本地 Git 摘要]\n' + git.summary
       }) });
       if (result?.result === 'accepted' && git.head) job.notice.dispatchGitHead = git.head;
@@ -223,7 +224,8 @@ export async function startSidecar({
     save: value => save('discussions.json', value),
     cancelDispatch: operationId => dispatchQueue.edit(operationId, 'cancel'),
     dispatch: (member, job, roomId) => enqueueDiscussion(member.target === 'cage-claude' ? { ...member, model: undefined, thinking: undefined } : member,
-      job.prompt, job.operationId, { roomId, existingModerator: member.existing === true, deadline: job.deadline }, null, job.retryDelivery ? job.recallAttempt : undefined)
+      job.prompt, job.operationId, { roomId, existingModerator: member.existing === true, deadline: job.deadline },
+      null, job.retryDelivery ? job.recallAttempt : undefined)
   });
 
   function enqueueDiscussion(destination, prompt, operationId, notice = {}, source = null, recallAttempt) {

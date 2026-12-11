@@ -69,6 +69,36 @@ async function fixture(t, reply, settings = {}) {
 
 const returnArgs = (operationId, sessionId = session) => ({ sessionId, expectedWorkspace: workspace, operationId, prompt: '回执' });
 
+test('讨论室的 Cage 建会话和超过十条消息都不占已满的主动派单限额', async t => {
+  const posts = [];
+  const f = await fixture(t, ({ method, route, body }) => {
+    if (method === 'GET') return detail(route.split('/').at(-1));
+    if (route === api) return detail(body.id);
+    posts.push(body.request_id);
+    return detail(route.split('/').at(-2), { acknowledged_request_id: body.request_id });
+  }, { maxSendsPer5h: 10 });
+  const cage = f.make();
+  for (let i = 0; i < 10; i++) assert.equal((await cage.send(returnArgs('dispatch-' + i))).result, 'accepted');
+  assert.equal((await cage.send(returnArgs('ordinary-before'))).reason, 'cage_rate_limit_exceeded');
+  const args = { workspacePath: workspace, title: '测试讨论', prompt: '请确认就绪', operationId: 'room-create' };
+  assert.equal((await cage.create(args)).reason, 'cage_rate_limit_exceeded');
+  const created = await cage.createDiscussion(args);
+  assert.equal(created.promptDelivery.result, 'accepted');
+  for (let i = 0; i < 12; i++) {
+    assert.equal((await cage.sendDiscussion(returnArgs('room-turn-' + i, created.sessionId))).result, 'accepted');
+  }
+  assert.equal((await cage.sendDiscussion(returnArgs('room-turn-11', created.sessionId))).result, 'unknown');
+  assert.equal(new Set(posts).size, 23);
+  assert.equal(posts.length, 23);
+  assert.equal((await cage.send(returnArgs('ordinary-after'))).reason, 'cage_rate_limit_exceeded');
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(path.join(f.directory, 'cage-dispatch.sqlite'), { readOnly: true });
+  try {
+    assert.equal(db.prepare('SELECT COUNT(*) AS count FROM sends WHERE is_return=0').get().count, 10);
+    assert.equal(db.prepare('SELECT COUNT(*) AS count FROM sends WHERE is_return=2').get().count, 13);
+  } finally { db.close(); }
+});
+
 test('Cage 收信进程拒绝未就绪会话时保留原请求编号，允许就绪后重试', async t => {
   const requests = [];
   const f = await fixture(t, ({ method, body }) => {
