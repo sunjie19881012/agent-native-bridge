@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { AntigravityAcp } from '../src/adapters/antigravity-acp.mjs';
 import { sessionView } from '../src/shared/state.mjs';
-import { antigravityQuota } from '../src/sidecar/antigravity-quota.mjs';
+import { antigravityQuota, readAntigravityQuota } from '../src/sidecar/antigravity-quota.mjs';
 import { gitDispatchSummary } from '../src/sidecar/git-summary.mjs';
 import { reviewDispatch } from '../src/sidecar/review-dispatch.mjs';
 
@@ -113,6 +113,25 @@ test('quota values and runtime counters preserve their native meanings', () => {
   const row = sessionView('win-codex', { id: 'fixture', model: 'gpt', status: 'waiting_approval' },
     { startedAt: 1, usage: { totalTokens: 42 }, reasoningEffort: 'high' });
   assert.deepEqual(row.runtime, { model: 'gpt', thinking: 'high', tokens: 42, stage: '等确认', startedAt: 1000 });
+});
+
+test('AGY 旧版额度走原生内置命令，识别停用窗口和真实零余额', async () => {
+  const calls = [];
+  const result = await readAntigravityQuota({ env: {}, now: 1000, async exec(_, args, options) {
+    calls.push(args);
+    assert.ok(options.timeout > 20_000);
+    if (args[0] === 'usage') throw Object.assign(new Error('unsupported'), { stderr: 'Error: unexpected argument "usage".' });
+    return { stdout: JSON.stringify({ command: { name: 'usage', data: { groups: [{ buckets: [
+      { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0, reset_time: '2026-12-13T02:47:27Z' },
+      { id: 'gemini-5h', window: '5h', remaining_fraction: 0.84, disabled: true },
+      { id: '3p-5h', window: '5h', remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' }
+    ] }] } } }) };
+  } });
+  assert.deepEqual(calls, [['usage', '--json'], ['-p', '/usage', '--output-format', 'json']]);
+  assert.deepEqual(result.windows, { 'gemini 7d': { remainingPercent: 0, resetsAt: Date.parse('2026-12-13T02:47:27Z') },
+    'claude-gpt 5h': { remainingPercent: 100, resetsAt: null } });
+  assert.deepEqual(await readAntigravityQuota({ env: {}, now: 1000, async exec() { throw Object.assign(new Error('timeout'), { killed: true }); } }),
+    { error: 'agy 读取超时' });
 });
 
 test('Git context is relative to last dispatch, read only and bounded', async () => {

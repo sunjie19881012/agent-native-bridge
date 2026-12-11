@@ -22,7 +22,7 @@ const tokenFrom = html => html.match(/const dashboardToken = "([a-f0-9]{64})"/)?
 const hosted = (directory, port, options = {}) => runSidecar({
   AGENT_NATIVE_BRIDGE_HOME: directory, AGENT_NATIVE_BRIDGE_PORT: String(port),
   ANTIGRAVITY_SIDECAR_UI_TOKEN: 'fixture-ui-token'
-}, { config: {}, adapters: mockAdapters(), ...options });
+}, { config: {}, adapters: mockAdapters(), readAgyQuota: async () => null, warn: () => {}, ...options });
 
 test('桌面看板可以在服务重启后重新获取回环会话', async t => {
   const directory = await mkdtemp(path.join(tmpdir(), 'bridge-dashboard-reconnect-'));
@@ -57,16 +57,21 @@ test('吉米尼只读索引在两个入口共用，不能用会话读写 API 操
   const source = { target: 'win-antigravity', sessionId: 'fixture', title: 'index title', state: 'idle' };
   const catalog = { readOnly: true, reachable: true, sessions: [], catalog: { sessions: [source] } };
   const fixed = await unusedPort();
-  const app = await hosted(directory, fixed, { readAntigravity: () => catalog });
+  const app = await hosted(directory, fixed, { readAntigravity: () => catalog, readAgyQuota: async () => ({ error: 'agy 读取超时' }) });
   t.after(() => app.close());
   const browser = baseUrl(app.dashboardPort);
   const html = await fetch(dashboardUrlFor(app.dashboardPort)).then(response => response.text());
   const headers = { 'X-Sidecar-Token': tokenFrom(html), 'Content-Type': 'application/json' };
   const visible = await fetch(browser + '/api/state', { headers }).then(response => response.json());
-  assert.deepEqual(visible.targets['win-antigravity'], catalog);
+  const { rateLimits, quotaError, ...actualCatalog } = visible.targets['win-antigravity'];
+  assert.deepEqual(actualCatalog, catalog);
+  assert.equal(rateLimits, null);
+  assert.ok(['正在读取 AGY 额度', 'agy 读取超时'].includes(quotaError));
   const host = await fetch(baseUrl(app.port) + '/api/state', { headers: { 'X-Sidecar-Token': 'fixture-ui-token' } })
     .then(response => response.json());
-  assert.deepEqual(host.targets['win-antigravity'], catalog);
+  const { quotaError: hostQuotaError, ...hostCatalog } = host.targets['win-antigravity'];
+  assert.deepEqual(hostCatalog, { ...catalog, rateLimits: null });
+  assert.equal(hostQuotaError, 'agy 读取超时');
   assert.equal((await fetch(browser + '/api/summary?target=win-antigravity&sessionId=fixture', { headers })).status, 404);
   assert.equal((await fetch(browser + '/api/create', { method: 'POST', headers, body: JSON.stringify({
     target: 'win-antigravity', workspacePath: 'C:\\fixture', prompt: 'ignored'

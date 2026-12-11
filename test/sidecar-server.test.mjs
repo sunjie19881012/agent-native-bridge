@@ -1397,6 +1397,17 @@ test('顶栏跟随目标显示有效 Codex 窗口和重置时间，DSH 按余额
   assert.deepEqual(quota().map(node => node.textContent), ['Codex —']);
 });
 
+test('额度为空时 Claude 和 AGY 格保留独立的悬停原因', async () => {
+  const snapshot = { prefs: { sessions: {} }, targets: {
+    'cage-claude': { ...panelTarget([]), quotaError: 'Cage 额度快照已过期' },
+    'win-antigravity': { ...panelTarget([]), quotaError: 'agy 读取超时' }
+  } };
+  const panel = await panelFixture(snapshot);
+  assert.deepEqual(panel.get('usage').children.map(({ textContent, title }) => [textContent, title]), [
+    ['Claude —', 'Cage 额度快照已过期'], ['AGY —', 'agy 读取超时']
+  ]);
+});
+
 test('新建面板联动模型和思考强度，可手动输入，默认值省略且失败保留选择', async () => {
   const target = '101-codex';
   const dsh = '101-dsh';

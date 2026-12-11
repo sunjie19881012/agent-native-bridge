@@ -14,7 +14,7 @@ export function initialSnapshot(value, targets = bridgeTargets) {
   };
 }
 
-function quotaSummary(value, sampledAt) {
+export function quotaSummary(value, sampledAt) {
   const bucket = value?.rateLimitsByLimitId?.codex ?? value?.rateLimits;
   if (!bucket) return null;
   const windows = {};
@@ -23,7 +23,8 @@ function quotaSummary(value, sampledAt) {
     const name = { 300: '5h', 10080: '7d' }[row.windowDurationMins];
     if (name) windows[name] = {
       remainingPercent: Math.max(0, Math.min(100, 100 - row.usedPercent)),
-      resetsAt: Number.isFinite(row.resetsAt) ? row.resetsAt : null
+      resetsAt: Number.isFinite(row.resetsAt) ? row.resetsAt : null,
+      ...(row.observedAt && { observedAt: row.observedAt })
     };
   }
   return Object.keys(windows).length ? { sampledAt: value.observedAt ?? sampledAt, windows } : null;

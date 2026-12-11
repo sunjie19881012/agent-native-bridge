@@ -121,7 +121,9 @@ function normalizeTurns(rawTurns) {
 
 function window(row, minutes) {
   if (!Number.isFinite(row?.used_percentage)) return null;
+  const observed = new Date(row.observed_at < 1e12 ? row.observed_at * 1000 : row.observed_at);
   return { usedPercent: Math.min(100, Math.max(0, row.used_percentage)), windowDurationMins: minutes,
+    ...(row.observed_at > 0 && Number.isFinite(observed.getTime()) && { observedAt: observed.toISOString() }),
     resetsAt: Number.isFinite(row.resets_at) && row.resets_at > 0 ? row.resets_at : null };
 }
 

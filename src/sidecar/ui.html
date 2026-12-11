@@ -1163,7 +1163,15 @@
     for (const id of endpoints) {
       if (!state.targets[id]) continue;
       const periods = Object.entries(state.targets[id].rateLimits?.windows ?? {});
-      if (!periods.length) quota.append(el('span', 'quota-pill', names[id] + ' —'));
+      const reason = state.targets[id].quotaError;
+      if (!periods.length) {
+        const placeholder = el('span', 'quota-pill', names[id] + ' —');
+        if (reason) {
+          placeholder.title = reason;
+          placeholder.setAttribute('aria-label', names[id] + ' · ' + reason);
+        }
+        quota.append(placeholder);
+      }
       for (const [period, { remainingPercent, resetsAt }] of periods) {
         if (!Number.isFinite(remainingPercent)) continue;
         const label = names[id] + ' ' + period + ' ' + Math.round(remainingPercent) + '%';
@@ -1172,7 +1180,7 @@
         item.append(el('span', 'quota-label', label));
         if (reset) item.append(el('span', 'quota-reset', reset + '重置'));
         item.style.setProperty('--fill', remainingPercent + '%');
-        item.title = label + ' 剩余' + (reset ? ' · ' + reset + '重置' : '');
+        item.title = label + ' 剩余' + (reset ? ' · ' + reset + '重置' : '') + (reason ? ' · ' + reason : '');
         quota.append(item);
       }
     }

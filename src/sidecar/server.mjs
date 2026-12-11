@@ -29,7 +29,7 @@ import { createHeartbeat } from './heartbeat.mjs';
 import { startHostProxy } from './host-proxy.mjs';
 import { bodyJson, isLoopbackHost, isLoopbackOrigin, listenLoopback, sendJson, tokenMatches } from './http.mjs';
 import { dashboardUrlFor, defaultDashboardPort, runtimeName, runtimeUrl, startOwnedSidecar, validPort } from './runtime.mjs';
-import { applySamples, initialSnapshot, latestQuota, originTrackingMs, recordDispatch, returnRoutes, watchIds } from './snapshot.mjs';
+import { applySamples, initialSnapshot, latestQuota, originTrackingMs, quotaSummary, recordDispatch, returnRoutes, watchIds } from './snapshot.mjs';
 
 const uiPath = new URL('./ui.html', import.meta.url);
 const activeConversationMs = 10 * 60_000;
@@ -136,7 +136,13 @@ export async function startSidecar({
   let usageInFlight;
   let usageCheckedAt = -Infinity;
   let agyQuotaCheckedAt = -Infinity;
+  let agyQuotaInFlight;
+  let agyQuotaError;
   let agyQuota = null;
+  let cageQuotaCheckedAt = -Infinity;
+  let cageQuotaInFlight;
+  let cageQuotaError;
+  let cageQuota = state.targets['cage-claude']?.rateLimits;
   let dshUsage = { balance: null, todayUsage: null, todayCalls: null, currency: 'CNY', source: 'local' };
 
   async function callHost(action, local, args, required = false) {
@@ -171,9 +177,39 @@ export async function startSidecar({
   }
 
   function refreshAgyQuota(now) {
-    if (closing || now - agyQuotaCheckedAt < quotaPeriodMs) return;
+    if (closing || agyQuotaInFlight || now - agyQuotaCheckedAt < quotaPeriodMs) return;
     agyQuotaCheckedAt = now;
-    void Promise.resolve().then(() => readAgyQuota({ now })).then(value => { agyQuota = value; }).catch(() => {});
+    agyQuotaInFlight = Promise.resolve().then(() => readAgyQuota({ now })).then(value => {
+      const error = value?.windows ? null : value?.error ?? 'agy 未提供额度';
+      if (error && agyQuotaError !== error) warn('[quota] ' + error);
+      agyQuotaError = error;
+      if (value?.windows) agyQuota = value;
+    }).catch(() => { agyQuotaError = 'agy 额度查询失败'; })
+      .finally(() => { agyQuotaInFlight = undefined; });
+  }
+
+  function refreshCageQuota(now) {
+    if (!cage?.rateLimits || closing || cageQuotaInFlight || now - cageQuotaCheckedAt < quotaPeriodMs) return;
+    cageQuotaCheckedAt = now;
+    cageQuotaInFlight = Promise.resolve().then(() => cage.rateLimits()).then(value => {
+      cageQuota = quotaSummary(value, new Date(now).toISOString());
+      cageQuotaError = cageQuota ? null : 'Cage 未提供额度';
+    }).catch(error => {
+      cageQuotaError = error.nativeCode === 'CLI_TIMEOUT' ? 'Cage 读取超时' : error.code === 'CAGE_LOCKED' ? 'Cage 尚未解锁'
+        : error.code === 'CAGE_AUTH_FAILED' || error.code === 'CAGE_FORBIDDEN' ? 'Cage 额度凭据无权访问' : 'Cage 额度查询失败';
+    }).finally(() => { cageQuotaInFlight = undefined; });
+  }
+
+  function cageQuotaView(now) {
+    const entries = Object.entries(cageQuota?.windows ?? {});
+    const windows = Object.fromEntries(entries.filter(([, window]) => {
+      const sampled = Date.parse(window.observedAt ?? cageQuota.sampledAt);
+      const reset = window.resetsAt && (window.resetsAt < 1e12 ? window.resetsAt * 1000 : window.resetsAt);
+      return sampled <= now && now - sampled <= 15 * 60_000 && (!reset || reset > now);
+    }));
+    return { rateLimits: Object.keys(windows).length ? { ...cageQuota, windows } : null,
+      quotaError: cageQuotaError ?? (Object.keys(windows).length < entries.length ? 'Cage 额度快照已过期'
+        : cageQuotaInFlight && !entries.length ? '正在读取 Cage 额度' : !entries.length ? 'Cage 未提供额度' : null) };
   }
 
   function save(name, value) {
@@ -496,11 +532,12 @@ export async function startSidecar({
     async probe({ reason, target: forcedTarget }) {
       refreshDshUsage();
       const now = clock();
-      if (readAntigravity()) refreshAgyQuota(now);
+      if (adapters[antigravityCatalogTarget] || readAntigravity()) refreshAgyQuota(now);
+      refreshCageQuota(now);
       const snapshots = await Promise.all(targets.map(async target => {
         const row = state.targets[target];
         if (row.retryAt > now && reason !== 'manual' && !(reason === 'action' && target === forcedTarget)) return null;
-        const includeQuota = !Number.isFinite(row.quotaCheckedAt) || now - row.quotaCheckedAt >= quotaPeriodMs;
+        const includeQuota = target !== 'cage-claude' && (!Number.isFinite(row.quotaCheckedAt) || now - row.quotaCheckedAt >= quotaPeriodMs);
         try {
           const sample = await adapters[target].heartbeat({
             sessionIds: watchIds(row, config.workspaces?.[target], { target, preferences: prefs.sessions }), includeQuota,
@@ -564,11 +601,19 @@ export async function startSidecar({
       target, { ...state.targets[target], rateLimits: latestQuota(state, target, now) }
     ]));
     const localCatalog = readAntigravity({ fresh: refreshCatalog });
+    if (cage?.rateLimits) {
+      refreshCageQuota(now);
+      Object.assign(visibleTargets['cage-claude'], cageQuotaView(now));
+    }
     if (localCatalog || visibleTargets[antigravityCatalogTarget]) {
+      refreshAgyQuota(now);
       const acp = visibleTargets[antigravityCatalogTarget];
+      const currentQuota = agyQuota && now - Date.parse(agyQuota.sampledAt) < quotaPeriodMs * 2 ? agyQuota : null;
       visibleTargets[antigravityCatalogTarget] = { ...localCatalog, ...acp, readOnly: !acp,
         catalog: acp?.catalog ?? localCatalog?.catalog,
-        ...(agyQuota && now - Date.parse(agyQuota.sampledAt) < quotaPeriodMs * 2 && { rateLimits: agyQuota }) };
+        rateLimits: currentQuota,
+        quotaError: agyQuotaError ?? (currentQuota ? null : agyQuota ? 'AGY 额度快照已过期'
+          : agyQuotaInFlight ? '正在读取 AGY 额度' : 'agy 未提供额度') };
     }
     const currentInitiator = Object.values(prefs.sessions).reduce((latest, row) => row?.mainSession
       && (!latest || compareDispatch(dispatchRank(row.mainSession), dispatchRank(latest)) > 0) ? row.mainSession : latest, null);
