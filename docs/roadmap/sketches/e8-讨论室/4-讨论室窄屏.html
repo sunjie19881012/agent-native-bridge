@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>讨论室 · 窄屏（≤1100px）</title>
+<style>
+body{margin:0;background:#E9EBEF}
+*{box-sizing:border-box}
+.page{width:1025px;height:1180px;background:#F5F6F8;font-family:'Noto Sans CJK SC','Noto Sans SC',system-ui,sans-serif;color:#1F2430;display:flex;flex-direction:column;font-size:13px}
+.chip{display:inline-flex;align-items:center;height:22px;padding:0 8px;border-radius:11px;background:#EEF0F3;color:#4A5160;font-size:12px;white-space:nowrap}
+.btn{height:34px;padding:0 14px;border-radius:8px;border:1px solid #D5D9E0;background:#fff;color:#1F2430;font:inherit;font-size:13px;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.btn.pri{background:#2F6FB3;border-color:#2F6FB3;color:#fff}
+.btn.ghost{border-color:transparent;background:transparent;color:#4A5160}
+.btn.sm{height:28px;padding:0 10px;font-size:12px}
+.dot{width:8px;height:8px;border-radius:4px;flex:none}
+.av{flex:none;width:32px;height:32px;border-radius:16px;display:flex;align-items:center;justify-content:center;color:#fff;font-size:13px;font-weight:700}
+.st{display:inline-flex;align-items:center;gap:4px;height:20px;padding:0 7px;border-radius:10px;font-size:11px;white-space:nowrap}
+.st.wait{background:#EEF0F3;color:#4A5160}
+.st.warn{background:#FCEFD9;color:#8A4E0C}
+.st.err{background:#FBE3E1;color:#9B2C22}
+.st.ok{background:#DDEFE3;color:#2C6141}
+.mono{font-family:'JetBrains Mono',ui-monospace,monospace;font-size:12px;background:#F1F3F6;border-radius:6px;padding:2px 6px;color:#4A5160}
+.note{position:absolute;font-size:12px;color:#B23A48;background:#FFF5F6;border:1px dashed #E4A1AA;border-radius:6px;padding:4px 8px;line-height:1.5}
+</style>
+</head>
+<body>
+<div class="page" style="position:relative">
+
+<!-- 顶栏：讨论室列表收进下拉，不再单占一列 -->
+<header style="height:52px;flex:none;display:flex;align-items:center;gap:10px;padding:0 16px;background:#fff;border-bottom:1px solid #E3E6EB">
+  <a style="color:#4A5160;text-decoration:none;font-size:13px">‹ 指挥中心</a>
+  <span style="color:#C5CAD3">/</span>
+  <button class="btn ghost" style="font-weight:700;color:#1F2430;font-size:14px;padding:0 6px">100服务器疑似内存问题 <span style="color:#6B7280;font-weight:400">▾</span></button>
+  <span class="chip" style="background:#E7F0FA;color:#245A93">讨论室 3</span>
+  <span style="flex:1"></span>
+  <button class="btn">派单</button>
+  <button class="btn pri">＋ 新增讨论</button>
+</header>
+
+<!-- 房间头：阶段 + 计数 + 次要操作收进 ⋯ -->
+<div style="flex:none;padding:12px 16px;background:#fff;border-bottom:1px solid #E3E6EB;display:flex;align-items:center;gap:8px">
+  <span class="st warn" style="height:24px;font-size:12px;padding:0 10px">● 就绪确认中</span>
+  <span class="chip">第 1 / 10 轮</span>
+  <span class="chip">消息 0 / 60</span>
+  <span style="flex:1"></span>
+  <button class="btn sm">纪要 · 暂无</button>
+  <button class="btn sm">暂停</button>
+  <button class="btn sm ghost" style="font-size:16px">⋯</button>
+</div>
+
+<!-- 成员条：一行紧凑卡，状态用人话，错误码不直接露出 -->
+<div style="flex:none;padding:10px 16px;background:#FAFBFC;border-bottom:1px solid #E3E6EB;display:flex;gap:8px;align-items:stretch">
+  <div style="flex:1;min-width:0;background:#fff;border:1px solid #CFE5D6;border-radius:10px;padding:8px 10px;display:flex;align-items:center;gap:8px">
+    <div class="av" style="background:#3F8F5E;width:28px;height:28px;font-size:12px">克</div>
+    <div style="min-width:0;flex:1">
+      <div style="display:flex;gap:6px;align-items:center"><strong>克小姐</strong><span style="font-size:11px;color:#2C6141">主持人</span></div>
+      <div style="font-size:11px;color:#6B7280;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Cage · Opus 5.5 · 沿用现有会话</div>
+    </div>
+    <span class="st warn">已发出，未确认送达</span>
+  </div>
+  <div style="flex:1;min-width:0;background:#fff;border:2px solid #2F6FB3;border-radius:10px;padding:7px 9px;display:flex;align-items:center;gap:8px;box-shadow:0 2px 10px rgba(47,111,179,.15)">
+    <div class="av" style="background:#2F6FB3;width:28px;height:28px;font-size:12px">约</div>
+    <div style="min-width:0;flex:1">
+      <div style="display:flex;gap:6px;align-items:center"><strong>约翰</strong><span style="font-size:11px;color:#8A4E0C">主力</span></div>
+      <div style="font-size:11px;color:#6B7280;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">win-codex · gpt-6.2-sol · xhigh</div>
+    </div>
+    <span class="st wait">未回应</span>
+  </div>
+  <div style="flex:1;min-width:0;background:#fff;border:1px solid #E3E6EB;border-radius:10px;padding:8px 10px;display:flex;align-items:center;gap:8px">
+    <div class="av" style="background:#7A5BB5;width:28px;height:28px;font-size:12px">鱼</div>
+    <div style="min-width:0;flex:1">
+      <div style="display:flex;gap:6px;align-items:center"><strong>大肥鱼</strong><span style="font-size:11px;color:#6B7280">参与方</span></div>
+      <div style="font-size:11px;color:#6B7280;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">win-dsh · 端默认模型</div>
+    </div>
+    <span class="st err">回复未收录</span>
+  </div>
+  <button class="btn" style="height:auto;flex:none;border-style:dashed;color:#4A5160">＋ 邀请</button>
+</div>
+
+<!-- 成员卡点开后的浮层：操作集中在这里，不再平铺成一堆按钮 -->
+<div style="position:absolute;left:345px;top:178px;width:330px;background:#fff;border:1px solid #D5D9E0;border-radius:12px;box-shadow:0 10px 30px rgba(20,30,50,.16);padding:14px;z-index:5">
+  <div style="display:flex;align-items:center;gap:8px"><strong>约翰</strong><span style="font-size:12px;color:#8A4E0C">主力</span><span class="st wait" style="margin-left:auto">未回应 · 已等 3 分钟</span></div>
+  <div style="font-size:12px;color:#6B7280;margin-top:6px;line-height:1.6">已把议题发到他的专用会话，还没收到 READY。可以先召回一次；会话坏了就换新会话。</div>
+  <div style="margin-top:10px;display:grid;grid-template-columns:1fr 1fr;gap:8px">
+    <label style="font-size:11px;color:#6B7280">模型<div style="margin-top:3px;height:30px;border:1px solid #D5D9E0;border-radius:6px;padding:0 8px;display:flex;align-items:center;color:#1F2430;font-size:12px">gpt-6.2-sol ▾</div></label>
+    <label style="font-size:11px;color:#6B7280">思考强度<div style="margin-top:3px;height:30px;border:1px solid #D5D9E0;border-radius:6px;padding:0 8px;display:flex;align-items:center;color:#1F2430;font-size:12px">xhigh ▾</div></label>
+  </div>
+  <div style="margin-top:12px;display:flex;gap:8px">
+    <button class="btn sm pri">召回</button>
+    <button class="btn sm">换新会话并邀请</button>
+    <span style="flex:1"></span>
+    <button class="btn sm ghost">查看原会话 ↗</button>
+  </div>
+</div>
+
+<!-- 消息流：议题作为第一条气泡；当前阶段用卡片占位，不留大块空白 -->
+<div style="flex:1;min-height:0;overflow:hidden;padding:16px 16px 8px;display:flex;flex-direction:column;gap:14px">
+
+  <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:130px">
+    <div style="max-width:78%;background:#1F2430;color:#fff;border-radius:12px;padding:10px 14px">
+      <div style="display:flex;gap:8px;align-items:center;font-size:12px;color:#B9C0CC"><strong style="color:#fff">老板</strong>议题原文<span style="margin-left:auto">23:49</span></div>
+      <p style="margin:6px 0 0;line-height:1.7">会诊一下，我们100服务器到底啥问题？究竟是硬件问题还是软件问题？怎么定位？</p>
+      <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">
+        <span class="mono" style="background:#2E3442;color:#C9D1DD">📎 吉米尼会话 3e2990c4 · win-antigravity</span>
+      </div>
+    </div>
+    <div class="av" style="background:#1F2430">板</div>
+  </div>
+
+  <div style="display:flex;align-items:center;gap:10px;color:#6B7280;font-size:12px"><span style="flex:1;height:1px;background:#E3E6EB"></span>就绪确认 · 各方回复 READY 后由您确认模型<span style="flex:1;height:1px;background:#E3E6EB"></span></div>
+
+  <div style="background:#fff;border:1px solid #E3E6EB;border-radius:12px;padding:14px 16px">
+    <div style="display:flex;align-items:center;gap:8px"><strong style="font-size:14px">就绪确认</strong><span style="font-size:12px;color:#6B7280">0 / 3 已就绪</span><span style="flex:1"></span><button class="btn sm" disabled style="opacity:.5">确认模型并开始第一轮</button></div>
+    <table style="width:100%;margin-top:10px;border-collapse:collapse;font-size:13px">
+      <tr style="color:#6B7280;font-size:12px;text-align:left"><th style="padding:6px 0;font-weight:400">成员</th><th style="font-weight:400">实际模型 / 思考强度</th><th style="font-weight:400">状态</th><th></th></tr>
+      <tr style="border-top:1px solid #EEF0F3"><td style="padding:9px 0"><span class="dot" style="display:inline-block;background:#3F8F5E;margin-right:6px"></span>克小姐 · 主持人</td><td style="color:#6B7280">待回报</td><td><span class="st warn">已发出，未确认送达</span></td><td style="text-align:right"><button class="btn sm">重新核对</button></td></tr>
+      <tr style="border-top:1px solid #EEF0F3"><td style="padding:9px 0"><span class="dot" style="display:inline-block;background:#2F6FB3;margin-right:6px"></span>约翰 · 主力</td><td>gpt-6.2-sol · xhigh</td><td><span class="st wait">未回应</span></td><td style="text-align:right"><button class="btn sm">召回</button></td></tr>
+      <tr style="border-top:1px solid #EEF0F3"><td style="padding:9px 0"><span class="dot" style="display:inline-block;background:#7A5BB5;margin-right:6px"></span>大肥鱼 · 参与方</td><td style="color:#6B7280">待回报</td><td><span class="st err">回复未收录</span></td><td style="text-align:right"><button class="btn sm">换新会话并邀请</button></td></tr>
+    </table>
+  </div>
+
+</div>
+
+<!-- 输入区：固定在底部；附件用图标按钮，不用浏览器原生文件框 -->
+<div style="flex:none;padding:10px 16px 14px;background:#fff;border-top:1px solid #E3E6EB">
+  <div style="border:1px solid #D5D9E0;border-radius:10px;padding:10px 12px;min-height:64px;color:#9AA1AD">输入发言，键入 @ 选择成员（@All 发给全部）</div>
+  <div style="margin-top:8px;display:flex;align-items:center;gap:8px">
+    <button class="btn sm">🖼 图片</button>
+    <button class="btn sm">📎 文件</button>
+    <span style="font-size:12px;color:#9AA1AD">不 @ 时默认发给主持人</span>
+    <span style="flex:1"></span>
+    <button class="btn pri">发送</button>
+  </div>
+</div>
+
+<!-- 标注 -->
+<div class="note" style="left:700px;top:6px;width:310px">① 宽度 ≤1100px：讨论室列表收进标题下拉，不再单占一列</div>
+<div class="note" style="left:690px;top:188px;width:320px">② 成员横排紧凑卡，状态用人话：<br>cage_receipt_unavailable → 已发出，未确认送达<br>native_response_lost → 回复未收录<br>操作收进点开后的浮层</div>
+<div class="note" style="left:16px;top:340px;width:300px">③ 议题作为老板的第一条消息；JSON 引用渲染成附件标签</div>
+<div class="note" style="left:16px;top:690px;width:440px">④ 当前阶段（就绪确认）给一张卡片：谁就绪、实际模型、下一步按钮。消息区不留大块空白</div>
+<div class="note" style="left:560px;top:1000px;width:450px">⑤ 输入区固定在底部；附件用按钮，不用原生文件框；纪要放进顶部「纪要」按钮里的抽屉</div>
+
+</div>
+</body>
+</html>
