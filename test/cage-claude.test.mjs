@@ -34,6 +34,7 @@ async function fixture(t, reply, settings = {}) {
   const directory = await mkdtemp(path.join(tmpdir(), 'cage-claude-test-'));
   const config = validateConfig({ cage: { [target]: { credentialPath, workspacePath: workspace, ...settings } } }).cage[target];
   const calls = [];
+  const warnings = [];
   const ledgers = [];
   let clock = now;
   function exec(file, args, options, callback) {
@@ -46,26 +47,105 @@ async function fixture(t, reply, settings = {}) {
         const call = { file, args, options, method, route,
           ...(chunks.length && { body: JSON.parse(Buffer.concat(chunks).toString()) }) };
         calls.push(call);
-        try {
-          const result = reply(call);
+        Promise.resolve().then(() => reply(call)).then(result => {
           callback(result?.error ?? null, result?.packet ? JSON.stringify(result.packet)
             : result?.error ? '' : JSON.stringify(envelope(result)));
-        } catch (error) { callback(error, ''); }
-        done();
+        }, error => callback(error, '')).finally(done);
       }
     }) };
   }
   function make(overrides = {}) {
     const ledger = cageDispatchLedger(directory);
     ledgers.push(ledger);
-    return new CageClaude({ ...config, ...overrides }, { directory, exec, sleep: async () => {}, clock: () => clock, ledger });
+    return new CageClaude({ ...config, ...overrides }, { directory, exec, sleep: async () => {}, clock: () => clock, ledger,
+      log: (...args) => warnings.push(args) });
   }
   t.after(async () => {
     await Promise.all(ledgers.map(ledger => ledger.close()));
     await rm(directory, { recursive: true, force: true });
   });
-  return { make, calls, directory, clock: value => { clock = value; } };
+  return { make, calls, warnings, directory, clock: value => { clock = value; } };
 }
+
+const returnArgs = (operationId, sessionId = session) => ({ sessionId, expectedWorkspace: workspace, operationId, prompt: '回执' });
+
+test('Cage 回推超时后核对未送达，复用原请求编号重试并记录错误', async t => {
+  const posts = [];
+  const f = await fixture(t, ({ method, body }) => {
+    if (method === 'GET') return detail();
+    posts.push(body.request_id);
+    return posts.length === 1 ? { error: { killed: true, signal: 'SIGTERM' } }
+      : detail(session, { acknowledged_request_id: body.request_id });
+  });
+  const result = await f.make().sendReturn(returnArgs('test-timeout'));
+  assert.equal(result.result, 'accepted');
+  assert.deepEqual(f.calls.map(call => call.method), ['GET', 'POST', 'GET', 'POST']);
+  assert.deepEqual(posts, [result.requestId, result.requestId]);
+  assert.equal(f.warnings[0][1].code, 'CLI_TIMEOUT');
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(path.join(f.directory, 'cage-dispatch.sqlite'), { readOnly: true });
+  try {
+    assert.equal(db.prepare('SELECT code FROM receipt_events WHERE request = ?').get(result.requestId).code, 'CLI_TIMEOUT');
+  } finally { db.close(); }
+});
+
+test('Cage 回推丢回执时先查请求编号，历史不足时保留未知', async t => {
+  for (const found of [true, false]) {
+    let sent;
+    const f = await fixture(t, ({ method, body }) => {
+      if (method === 'POST') { sent = body.request_id; return { error: { killed: true } }; }
+      return detail(session, !sent ? {} : found
+        ? { turns: [{ id: sent, status: 'queued' }] }
+        : { turns: [], history_truncated: true, updated_at: new Date(now + 1).toISOString() });
+    });
+    assert.equal((await f.make().sendReturn(returnArgs('test-uncertain'))).result, found ? 'accepted' : 'unknown');
+    assert.equal(f.calls.filter(call => call.method === 'POST').length, 1);
+  }
+});
+
+test('不同 Cage 会话的并发回推串行投递，且不占主动派单限额', async t => {
+  let firstStarted, releaseFirst;
+  const started = new Promise(resolve => { firstStarted = resolve; });
+  const gate = new Promise(resolve => { releaseFirst = resolve; });
+  const posted = [];
+  const f = await fixture(t, async ({ method, route, body }) => {
+    const id = route.slice(api.length + 1).split('/')[0];
+    if (method === 'GET') return detail(id);
+    if (body.text.endsWith('回执')) {
+      posted.push(id);
+      if (id === session) { firstStarted(); await gate; }
+    }
+    return detail(id, { acknowledged_request_id: body.request_id });
+  }, { maxSendsPer5h: 1 });
+  const adapter = f.make();
+  const first = adapter.sendReturn(returnArgs('return-one'));
+  const second = adapter.sendReturn(returnArgs('return-two', other));
+  await started;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(posted, [session]);
+  releaseFirst();
+  assert.deepEqual((await Promise.all([first, second])).map(reply => reply.result), ['accepted', 'accepted']);
+  assert.deepEqual(posted, [session, other]);
+  assert.equal((await adapter.send({ ...returnArgs('dispatch-one'), prompt: '派单一' })).result, 'accepted');
+  assert.equal((await adapter.send({ ...returnArgs('dispatch-two'), prompt: '派单二' })).reason, 'cage_rate_limit_exceeded');
+  assert.equal((await adapter.sendReturn(returnArgs('return-three', other))).result, 'accepted');
+});
+
+test('既有 Cage 账本迁移保留回执去重且只统计主动派单', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const f = await fixture(t, () => detail());
+  const db = new DatabaseSync(path.join(f.directory, 'cage-dispatch.sqlite'));
+  db.exec('CREATE TABLE sends (session TEXT, request TEXT, operation TEXT, at_ms INTEGER, PRIMARY KEY (session, request))');
+  const insert = db.prepare('INSERT INTO sends VALUES (?, ?, ?, ?)');
+  insert.run(session, 'old-dispatch', 'dispatch', now);
+  insert.run(session, 'old-return', 'autoread:win-codex:' + 'a'.repeat(64), now);
+  db.close();
+  const { ledger } = f.make();
+  assert.equal(await ledger.available(now, 2), true);
+  assert.equal(await ledger.available(now, 1), false);
+  assert.equal((await ledger.attempt(session, 'old-return')).is_return, 1);
+  assert.equal((await ledger.operations(session)).size, 2);
+});
 
 test('可选 Cage 目标、严格配置和新旧状态目录优先级', async () => {
   const home = path.resolve('test', 'cage-home');

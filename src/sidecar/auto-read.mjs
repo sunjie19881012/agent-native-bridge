@@ -9,6 +9,8 @@ export { validHostId };
 
 const cooldownMs = 30_000;
 export const priorCageQuotaError = '已达到 Cage 的 5 小时派单上限，请核对原会话';
+export const cageUnknownPrefix = 'Cage 回推回执未知，请按 ';
+export const cageReturnOperation = (target, key) => 'autoread:' + target + ':' + createHash('sha256').update(key).digest('hex');
 const cageRetryReasons = new Set(['queue_waiting_for_idle', 'waiting_approval', 'bridge_not_ready', 'CAGE_LOCKED', 'CAGE_UNAVAILABLE']);
 const cageErrors = {
   queue_waiting_for_idle: '克小姐正在处理其他任务',
@@ -112,11 +114,17 @@ export function createAutoRead({
   let stopped = false;
   let quotaRevision = 0;
 
-  async function record(job, notice) {
-    await updatePreference(job.sessionKey, preference => ({
-      ...preference, returnError: notice,
-      returnHistory: [...deliveredTags(preference).slice(-127), job.key]
-    }));
+  async function record(job, notice, unknown = false) {
+    await updatePreference(job.sessionKey, preference => {
+      const unknownReturns = { ...preference.unknownReturns };
+      delete unknownReturns[job.key];
+      if (unknown) unknownReturns[job.key] = job.event;
+      return {
+        ...preference, returnError: notice,
+        returnHistory: unknown ? deliveredTags(preference) : [...deliveredTags(preference).slice(-127), job.key],
+        unknownReturns: Object.fromEntries(Object.entries(unknownReturns).slice(-128))
+      };
+    });
     if (!job.approval) await complete?.(job.event);
   }
 
@@ -183,7 +191,7 @@ export function createAutoRead({
       catch { return; }
       await report(job, null);
     } else {
-      const operationId = 'autoread:' + event.target + ':' + createHash('sha256').update(job.key).digest('hex');
+      const operationId = cageReturnOperation(event.target, job.key);
       const startingQuotaRevision = quotaRevision;
       let result;
       try { result = await sendCage({ sessionId: source.sessionId, expectedWorkspace: source.expectedWorkspace,
@@ -201,9 +209,9 @@ export function createAutoRead({
           return scheduleRetry(job, 'Cage 5 小时额度已用完，回推等待额度恢复', delay, true);
         }
         if (cageRetryReasons.has(result?.reason)) return retry(job, cageErrors[result.reason]);
-        return record(job, result?.result === 'unknown'
-          ? 'Cage 回推回执未知，请按 ' + operationId + ' 核对，已停止重试'
-          : (cageErrors[result?.reason] ?? cageErrors[result?.code] ?? 'Cage 未接收回推') + '，请核对原会话');
+        if (result?.result === 'unknown') return record(job,
+          cageUnknownPrefix + operationId + ' 核对，也可刷新后再次核对', true);
+        return record(job, (cageErrors[result?.reason] ?? cageErrors[result?.code] ?? 'Cage 未接收回推') + '，请核对原会话');
       }
       await record(job, null);
     }
@@ -227,7 +235,7 @@ export function createAutoRead({
   }
 
   return {
-    offer(events) {
+    offer(events, retryUnknown = false) {
       for (const event of events) {
         const { source } = event;
         if (!source?.returnEnabled || !event.turnId || !event.workspacePath) continue;
@@ -238,6 +246,7 @@ export function createAutoRead({
         const approval = event.kind === 'waiting_approval' || event.kind === 'approval_timeout';
         const key = JSON.stringify([sessionKey, source.dispatchId, event.turnId, approval ? event.kind : 'terminal']);
         if (jobs.has(key)) continue;
+        if (!retryUnknown && getPreference(sessionKey).unknownReturns?.[key]) continue;
         if (deliveredTags(getPreference(sessionKey)).includes(key)) {
           if (!approval) void Promise.resolve().then(() => complete?.(event)).catch(() => {});
           continue;

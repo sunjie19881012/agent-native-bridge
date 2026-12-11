@@ -103,8 +103,9 @@ Windows 需要能通过 WSL 访问已更新并解锁的 Super-Cage。`cage.cage-
 
 - `wslDistro` 可指定发行版。省略时使用 WSL 默认发行版。
 - `cageBin` 默认 `/home/jay/.claude-cage-wsl/bin/cage`。单次请求超时默认 20 秒。
-- `maxSendsPer5h` 默认 10 次，可设置 1 至 200。限频和发送编号保存在本机状态目录的 `cage-dispatch.sqlite`。
-- 指挥中心工具栏的「重置 Cage 限额」会立即释放本机共享的 5 小时额度，并唤醒仍在等待额度的回推。发送编号继续用于去重。回推也会在滚动窗口释放名额后重试。
+- `maxSendsPer5h` 限制主动派单，默认 10 次，可设置 1 至 200。自动回推单独排队，发送编号仍保存在本机状态目录的 `cage-dispatch.sqlite` 中用于去重。
+- 回执丢失后，指挥中心先用原请求编号核对投递状态。确认未送达时按退避时间重试，仍无法确认时在卡片上保留提示。「刷新」和「重置 Cage 限额」都可以再次核对，「重置 Cage 限额」同时清空主动派单的 5 小时计数。
+- 未知回执的底层错误码和请求编号写入 Sidecar 日志，并在同一 SQLite 文件的 `receipt_events` 表保留最近 256 条。
 - `killSwitchPath` 可指向 Windows 或 WSL 的绝对路径。文件存在时阻止桥接写操作。
 - `approvalTimeoutMs` 默认 15 分钟。超时提醒一次并停止该轮的高频详情轮询和自动跟进。
 

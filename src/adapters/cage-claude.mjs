@@ -69,6 +69,12 @@ function execute(exec, args, timeout, input) {
 }
 
 function responseError(code, method, native, processError) {
+  const error = publicResponseError(code, method, native, processError);
+  error.nativeCode = code ?? (processError?.killed ? 'CLI_TIMEOUT' : processError?.code ?? 'INVALID_CLI_RESPONSE');
+  return error;
+}
+
+function publicResponseError(code, method, native, processError) {
   if (responses[code]) return new BridgeError(...responses[code]);
   if (processError?.code === 'ENOENT' || native?.http_status === 503) return new BridgeError(...responses.service_unavailable);
   // The two normal send races are explicit pre-admission rejections.
@@ -119,9 +125,10 @@ function window(row, minutes) {
 
 export class CageClaude {
   constructor(config, { env = process.env, directory = stateDirectory(env), exec = execFile,
-    clock = Date.now, sleep = delay, io = { lstat }, ledger = cageDispatchLedger(directory) } = {}) {
+    clock = Date.now, sleep = delay, io = { lstat }, ledger = cageDispatchLedger(directory), log = console.warn } = {}) {
     if (!config) throw cageNotConfigured();
-    Object.assign(this, { config, exec, clock, sleep, io, ledger });
+    Object.assign(this, { config, exec, clock, sleep, io, ledger, log });
+    this.returnQueue = Promise.resolve();
     this.workspaces = new Map(Object.entries(config.workspaces ?? { [config.workspacePath]: config.credentialPath }));
     this.defaultWorkspace = this.workspaces.keys().next().value;
   }
@@ -330,7 +337,40 @@ export class CageClaude {
 
   resetDispatchWindow() { return this.ledger.resetWindow(); }
 
-  async send({ sessionId, expectedWorkspace, prompt, mode = 'queue', operationId = randomUUID(), model, thinking }) {
+  sendReturn(args) {
+    const result = this.returnQueue.then(async () => {
+      for (const backoff of [0, 1500, 3000, 6000]) {
+        if (backoff) await this.sleep(backoff);
+        const reply = await this.send(args, true);
+        if (reply.result !== 'unknown') return reply;
+      }
+      await this.sleep(1500);
+      return this.confirmReturn(args);
+    });
+    this.returnQueue = result.catch(() => {});
+    return result;
+  }
+
+  async warnUnknown(operationId, id, code) {
+    const safeCode = /^[a-z0-9_-]{1,80}$/i.test(String(code)) ? String(code) : 'UNRECOGNIZED_ERROR';
+    this.log('[cage-send] unknown receipt', { operationId, requestId: id, code: safeCode });
+    try { await this.ledger.recordUnknown(this.clock(), operationId, id, safeCode); }
+    catch { this.log('[cage-send] receipt diagnostic write failed', { operationId, requestId: id }); }
+  }
+
+  async confirmReturn({ sessionId, expectedWorkspace, operationId }) {
+    const id = requestId(sessionId, operationId);
+    try {
+      const view = await this.detail(sessionId, expectedWorkspace);
+      const matched = view.turns?.find(turn => turn.id === id);
+      if (matched || view.acknowledged_request_id === id) {
+        return { ...receipt('accepted', operationId, id), turnId: id, receipt: phase(matched) ?? 'accepted' };
+      }
+    } catch (error) { await this.warnUnknown(operationId, id, error.nativeCode ?? error.code); }
+    return unknown(operationId, id);
+  }
+
+  async send({ sessionId, expectedWorkspace, prompt, mode = 'queue', operationId = randomUUID(), model, thinking }, isReturn = false) {
     this.workspace(expectedWorkspace);
     if (mode !== 'queue' || model !== undefined || thinking !== undefined) return notSent('delivery_mode_unsupported');
     if (typeof prompt !== 'string' || !prompt.trim()) return notSent('invalid_prompt');
@@ -338,35 +378,56 @@ export class CageClaude {
     if (Buffer.byteLength(text) > 32 << 10) return notSent('prompt_too_large');
     await this.checkSwitch();
     const id = requestId(sessionId, operationId);
-    const view = await this.detail(sessionId, expectedWorkspace);
+    const attempt = await this.ledger.attempt(sessionId, id);
+    let view;
+    try { view = await this.detail(sessionId, expectedWorkspace); }
+    catch (error) {
+      if (!isReturn || !attempt) throw error;
+      await this.warnUnknown(operationId, id, error.nativeCode ?? error.code);
+      return unknown(operationId, id);
+    }
     const previous = view.turns?.find(turn => turn.id === id);
-    if (previous) return { ...receipt('accepted', operationId, id), turnId: id, receipt: phase(previous) ?? 'accepted' };
-    if (await this.ledger.attempted(sessionId, id)) return unknown(operationId, id);
+    if (previous || view.acknowledged_request_id === id)
+      return { ...receipt('accepted', operationId, id), turnId: id, receipt: phase(previous) ?? 'accepted' };
     const state = this.summary(view, true);
+    if (attempt) {
+      const time = Date.parse(view.updated_at);
+      const coversAttempt = view.history_truncated !== true || view.turns?.some(turn => turn.id === attempt.before_turn)
+        || Number.isFinite(time) && time < attempt.at_ms;
+      if (!isReturn || !attempt.is_return || !Array.isArray(view.turns) || !coversAttempt
+          || state.state !== 'idle' || !state.canSend || view.connection_waiting) return unknown(operationId, id);
+      await this.ledger.release(sessionId, id);
+    }
     if (state.state === 'waiting_approval') return notSent('waiting_approval');
     if (state.state === 'active') return notSent('queue_waiting_for_idle');
     if (!state.canSend) return notSent('bridge_not_ready');
     const reservation = await this.ledger.reserve({ session: sessionId, request: id, operation: operationId,
-      limit: this.config.maxSendsPer5h, now: this.clock() });
+      limit: this.config.maxSendsPer5h, now: this.clock(), isReturn, beforeTurn: state.latestTurn?.id ?? null });
     if (reservation === 'limited') return { ...notSent('cage_rate_limit_exceeded'),
       retryAtMs: await this.ledger.nextAvailableAt(this.clock(), this.config.maxSendsPer5h) };
     if (reservation === 'duplicate') return unknown(operationId, id);
     try { await this.checkSwitch(); }
     catch (error) { await this.ledger.release(sessionId, id); throw error; }
+    let response;
     try {
-      const result = this.verify(await this.request('POST', sessionPath(sessionId) + '/messages',
-        { request_id: id, text }, expectedWorkspace), sessionId, expectedWorkspace);
+      response = await this.request('POST', sessionPath(sessionId) + '/messages',
+        { request_id: id, text }, expectedWorkspace);
+      const result = this.verify(response, sessionId, expectedWorkspace);
       const matched = result.turns?.find(turn => turn.id === id);
-      if (!matched && result.acknowledged_request_id !== id) return unknown(operationId, id);
+      if (!matched && result.acknowledged_request_id !== id) {
+        await this.warnUnknown(operationId, id, 'MISSING_ACKNOWLEDGEMENT');
+        return unknown(operationId, id);
+      }
       return { ...receipt('accepted', operationId, id), turnId: id,
         beforeTurnId: state.latestTurn?.id ?? null, receipt: phase(matched) ?? 'accepted' };
     } catch (error) {
-      if (['CAGE_LOCKED', 'CAGE_FORBIDDEN', 'CAGE_AUTH_FAILED', 'CAGE_BUSY', 'CAGE_NOT_READY'].includes(error.code)) {
+      if (!response && ['CAGE_LOCKED', 'CAGE_FORBIDDEN', 'CAGE_AUTH_FAILED', 'CAGE_BUSY', 'CAGE_NOT_READY'].includes(error.code)) {
         await this.ledger.release(sessionId, id);
         if (error.code === 'CAGE_BUSY') return notSent('queue_waiting_for_idle', error.code);
         if (error.code === 'CAGE_NOT_READY') return notSent('bridge_not_ready', error.code);
         return notSent('cage_rejected', error.code);
       }
+      await this.warnUnknown(operationId, id, response ? 'INVALID_RESPONSE_IDENTITY' : error.nativeCode ?? error.code);
       return unknown(operationId, id);
     }
   }

@@ -7,7 +7,7 @@ import path from 'node:path';
 import { setImmediate as flush } from 'node:timers/promises';
 import test from 'node:test';
 import { BridgeError } from '../src/shared/errors.mjs';
-import { sendHostMessage } from '../src/sidecar/auto-read.mjs';
+import { cageReturnOperation, sendHostMessage } from '../src/sidecar/auto-read.mjs';
 import { listRunningConversations, readConversationInfo, readConversationTitle } from '../src/sidecar/conversation-title.mjs';
 import { recentUnreadMs } from '../src/sidecar/heartbeat.mjs';
 import { startSidecar } from '../src/sidecar/server.mjs';
@@ -1849,7 +1849,7 @@ test('目标 Cage 忙碌或未就绪时保留轮次，冷却后复用同一请�
 test('Cage 回推遇到停用开关与未知回执时不会自动重发', async t => {
   for (const [result, message] of [
     [new BridgeError('CAGE_KILL_SWITCH_ACTIVE', 'paused'), /停用开关/],
-    [{ result: 'unknown' }, /autoread:101-codex:.*停止重试/]
+    [{ result: 'unknown' }, /autoread:101-codex:.*刷新后再次核对/]
   ]) {
     let attempts = 0;
     const f = await fixture(t, {}, 'cage-claude', { mode: 'standalone',
@@ -1870,6 +1870,36 @@ test('Cage 回推遇到停用开关与未知回执时不会自动重发', async 
     await flush();
     assert.equal(attempts, 1);
     assert.equal(f.files.get('state.json').targets[target].sessions[0].unread.turnId, lastTurn);
+    await f.app.close();
+  }
+});
+
+test('手动刷新和重置都能核对暂存的 Cage 回执并复用编号', async t => {
+  for (const endpoint of ['/api/refresh', '/api/cage-quota/reset']) {
+    const operations = [];
+    const f = await fixture(t, {}, 'cage-claude', { mode: 'standalone',
+      adapterMethods: { 'cage-claude': {
+        verifyOrigin: async () => ({ sessionId: cageRecipient.sessionId, expectedWorkspace: cageRecipient.workspacePath }),
+        resetDispatchWindow: async () => {},
+        sendReturn: async args => {
+          operations.push(args.operationId);
+          return { result: operations.length === 1 ? 'unknown' : 'accepted' };
+        }
+      } } });
+    f.extraSessions.push(cageRecipient);
+    await probe(f);
+    await acceptCageDispatch(f);
+    f.conclude();
+    await probe(f);
+    await flush();
+    assert.equal(operations.length, 1);
+    assert.equal(Object.keys(autoReadPref(f).unknownReturns).length, 1);
+    assert.equal((await f.request('POST', endpoint, {})).status, 200);
+    await flush();
+    await flush();
+    assert.deepEqual(operations, [operations[0], operations[0]]);
+    assert.equal(autoReadPref(f).returnError, null);
+    assert.equal(Object.keys(autoReadPref(f).unknownReturns).length, 0);
     await f.app.close();
   }
 });
@@ -2029,6 +2059,40 @@ test('旧版限额红字只补投可精确核对的原轮次', async t => {
   assert.equal((await f.request('POST', endpoint, {})).status, 200);
   await flush();
   assert.equal(sends.length, 1);
+});
+
+test('刷新恢复旧版未知回执时校验原始回推编号', async t => {
+  const original = await fixture(t, {}, 'cage-claude', { mode: 'standalone',
+    adapterMethods: { 'cage-claude': { verifyOrigin: async () => ({
+      sessionId: cageRecipient.sessionId, expectedWorkspace: cageRecipient.workspacePath
+    }) } }
+  });
+  original.extraSessions.push(cageRecipient);
+  await probe(original);
+  await acceptCageDispatch(original);
+  const prev = Object.fromEntries(original.files);
+  await original.app.close();
+  const key = target + ':' + id;
+  const saved = prev['prefs.json'].sessions[key];
+  const route = prev['state.json'].targets[target].sessions.find(row => row.sessionId === id);
+  route.pendingReturns = [];
+  route.latestTurn = { id: lastTurn, status: 'completed' };
+  const marker = JSON.stringify([key, saved.mainSession.dispatchId, lastTurn, 'terminal']);
+  saved.returnHistory = [marker];
+  const operationId = cageReturnOperation(target, marker);
+  saved.returnError = 'Cage 回推回执未知，请按 ' + operationId + ' 核对，已停止重试';
+  const received = [];
+  const f = await fixture(t, prev, 'cage-claude', { mode: 'standalone',
+    adapterMethods: {
+      [target]: { status: async () => route },
+      'cage-claude': { sendReturn: async args => { received.push(args); return { result: 'accepted' }; } }
+    }
+  });
+  assert.equal((await f.request('POST', '/api/refresh', {})).status, 200);
+  await flush();
+  await flush();
+  assert.deepEqual(received.map(({ operationId, sessionId }) => [operationId, sessionId]), [[operationId, cageRecipient.sessionId]]);
+  assert.equal(autoReadPref(f).returnError, null);
 });
 
 test('旧轮次自动转发返回后保留更新轮次的未读回复', async t => {
