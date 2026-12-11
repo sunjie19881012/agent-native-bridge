@@ -661,6 +661,15 @@
     return node;
   }
 
+  function discussionFromSession(row) {
+    const query = new URLSearchParams({ dashboard: '1', hostTarget: row.target, hostSession: row.sessionId });
+    location.assign('/discussion.html?' + query);
+  }
+
+  function canHostDiscussion(row) {
+    return dashboardMode() && row.workspacePath && !state?.targets?.[row.target]?.readOnly;
+  }
+
   function copyButton(row, label) {
     const copy = button(label, () => copyReference(row));
     copy.title = '左键复制引用 JSON；右键复制可续写提示词';
@@ -834,6 +843,7 @@
     const change = values => setPrefs({ target: row.target, sessionId: row.sessionId, ...values });
     primary.append(button(summaries.has(key) ? '收起内容' : '读会话', () => toggleSummary(row, key), summaries.has(key)),
       copyButton(row, '引用'));
+    if (canHostDiscussion(row)) primary.append(button('拉讨论组', () => discussionFromSession(row)));
     const star = button(pref.starred ? '★' : '☆', () => change({ starred: !pref.starred }), !!pref.starred);
     star.className = 'icon-button star-button';
     star.title = pref.starred ? '取消星标' : '星标';
@@ -1016,7 +1026,9 @@
     }
     if (row.returnExpiredAt) main.append(el('span', 'compact-sub', '回推已过期，请在原会话查看'));
     const actions = el('div', 'compact-actions');
-    actions.append(copyButton(row, '引用'), button('展开', () => {
+    actions.append(copyButton(row, '引用'));
+    if (canHostDiscussion(row)) actions.append(button('拉讨论组', () => discussionFromSession(row)));
+    actions.append(button('展开', () => {
       expandedCompact.add(key);
       render();
     }));

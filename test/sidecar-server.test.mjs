@@ -736,15 +736,15 @@ test('ListConversations 只读查询仅保留运行中的对话，脱敏，并�
 
 function cardFixture() {
   const html = readFileSync(new URL('../src/sidecar/ui.html', import.meta.url), 'utf8');
-  const code = html.slice(html.indexOf('  function copyButton('), html.indexOf('  function sessionDrawer('));
+  const code = html.slice(html.indexOf('  function discussionFromSession('), html.indexOf('  function sessionDrawer('));
   const labelsCode = html.slice(html.indexOf('  const labels ='), html.indexOf('  const byId ='));
   const el = (tag, className, text) => ({
     tag, className, text, children: [], append(...nodes) { this.children.push(...nodes); }, setAttribute() {}, addEventListener() {}
   });
   let current = 'antigravity:chat_a';
   const { card, groupSessions } = new Function('el', 'currentConversation', 'button', 'createOption', 'summaries',
-    'drawers', 'draftPairs', 'hostConversation', 'state', labelsCode + code + '\nreturn { card, groupSessions };')(
-    el, () => current, () => el('button'), () => el('option'), new Map(), new Set(), new Map(), () => current, {}
+    'drawers', 'draftPairs', 'hostConversation', 'state', 'dashboardMode', labelsCode + code + '\nreturn { card, groupSessions };')(
+    el, () => current, () => el('button'), () => el('option'), new Map(), new Set(), new Map(), () => current, {}, () => false
   );
   return { html, card, groupSessions, current: () => current, switchConversation: id => { current = 'antigravity:' + id; } };
 }

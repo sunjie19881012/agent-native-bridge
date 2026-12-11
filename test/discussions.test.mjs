@@ -3,6 +3,7 @@ import { readFile, mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createToolInvoker } from '../src/mcp/server.mjs';
 import { createDiscussions, mentionedMembers } from '../src/sidecar/discussions.mjs';
 import { startSidecar } from '../src/sidecar/server.mjs';
@@ -151,7 +152,8 @@ test('isolated HTTP dashboard exposes authenticated discussion actions and Cage 
   assert.match(html, /创建并开始/);
   assert.doesNotMatch(html, /额度预算/);
   const script = html.match(/<script type="module">([\s\S]+?)<\/script>/)[1];
-  await import('data:text/javascript,' + encodeURIComponent('if(false){' + script.replace('await refresh();\nsetInterval(refresh, 3000);', '') + '}'));
+  await import('data:text/javascript,' + encodeURIComponent('if(false){' + script + '}'));
+  assert.match(await fetch(url + '/').then(res => res.text()), /拉讨论组/);
   assert.equal((await request('/api/discussions', initial)).status, 401);
   const headers = { 'X-Sidecar-Token': token };
   const create = await request('/api/discussions', initial, headers);
@@ -184,4 +186,83 @@ test('isolated HTTP dashboard exposes authenticated discussion actions and Cage 
   assert.equal((await invoke('bridge_discussion_read', { roomId })).error, '讨论不存在或当前会话没有权限');
   const forbidden = await request('/api/discussion-mcp', { action: 'list' });
   assert.equal(forbidden.status, 401);
+  native.sessions.set('origin', { sessionId: 'origin', target: 'cage-claude', workspacePath: shared, state: 'idle' });
+  const selfCreate = await invoke('bridge_discussion_create', { title: '从自己拉组', topic: '先整理我的上下文',
+    requestId: 'cage-self', membersJson: JSON.stringify([{ name: '克小姐', role: 'host', existingSessionId: 'self' }, members[1]]) });
+  assert.equal(selfCreate.room.members[0].sessionId, 'origin');
+  assert.equal(selfCreate.room.members[0].workspacePath, shared);
+  assert.equal(selfCreate.room.backgroundStatus, 'pending');
+});
+
+test('an existing moderator waits in E1, shares only the matching background and keeps its session', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'e8-existing-host-'));
+  const native = fixture();
+  const original = 'win-codex-room';
+  native.sessions.set(original, { target: 'win-codex', sessionId: original, state: 'active', workspacePath: local,
+    latestTurn: { id: 'older-work', status: 'inProgress' } });
+  let tick;
+  const app = await startSidecar({ mode: 'standalone', port: 0, directory, config: {}, adapters: native.adapters,
+    timers: { ...globalThis, setTimeout, clearTimeout, setInterval: callback => { tick = callback; }, clearInterval() {} },
+    readAntigravity: () => null, lookupRunning: () => [] });
+  t.after(() => app.close());
+  const url = 'http://127.0.0.1:' + app.port;
+  const { token } = await fetch(url + '/api/dashboard-session').then(res => res.json());
+  const headers = { 'Content-Type': 'application/json', 'X-Sidecar-Token': token };
+  const post = (route, body) => fetch(url + route, { method: 'POST', headers, body: JSON.stringify(body) }).then(res => res.json());
+  async function until(check) {
+    for (let attempt = 0; attempt < 50; attempt++) {
+      const result = await check();
+      if (result) return result;
+      await delay(10);
+    }
+    assert.fail('Discussion did not reach the expected state');
+  }
+  const moderator = { name: '约翰', role: 'host', target: 'win-codex', workspacePath: local, existingSessionId: original };
+  const create = { ...initial, requestId: 'host-existing', members: [moderator, members[2]], maxRounds: 1 };
+  const mismatch = await post('/api/discussions', { ...create, members: [{ ...moderator, workspacePath: 'C:/another' }, members[2]] });
+  assert.match(mismatch.error, /无法核对主持人会话/);
+  const invalidOverride = await post('/api/discussions', { ...create, members: [{ ...moderator, model: 'change-it' }, members[2]] });
+  assert.match(invalidOverride.error, /模型与思考强度沿用原会话/);
+  const { room } = await post('/api/discussions', create);
+  const read = () => post('/api/discussions', { action: 'read', roomId: room.id }).then(value => value.room);
+  assert.equal(room.backgroundStatus, 'pending');
+  await tick();
+  await until(async () => (await read()).members[0].status === 'queued');
+  const state = await fetch(url + '/api/state', { headers }).then(res => res.json());
+  assert.equal(state.dispatchQueue[0].status, 'queued');
+  assert.equal(state.dispatchQueue[0].sessionId, original);
+  assert.deepEqual(native.calls, []);
+
+  native.finish('win-codex', '旧工作轮的答复，不能用作摘要');
+  await post('/api/refresh', {});
+  await until(() => native.calls.length === 1);
+  assert.match(native.calls[0].prompt, /问题现状、已查到的结论和目前卡点/);
+  await tick();
+  await until(async () => (await read()).members[0].status === 'thinking');
+  native.finish('win-codex', '现状：已查到缓存滞后；卡点：等待复现。');
+  await tick();
+  await until(async () => (await read()).messages.some(message => message.kind === 'background'));
+  await tick();
+  await until(() => native.calls.some(call => call.kind === 'create'));
+  const participant = native.calls.find(call => call.kind === 'create');
+  assert.equal(participant.target, '101-codex');
+  assert.match(participant.prompt, /首轮议题[\s\S]*已查到缓存滞后/);
+  assert.doesNotMatch(participant.prompt, /旧工作轮的答复/);
+  assert.equal((await read()).members[0].sessionId, original);
+
+  native.finish('101-codex', '已给出验证办法。');
+  await tick();
+  await until(async () => (await read()).messages.length === 2);
+  await tick();
+  await until(() => native.calls.filter(call => call.kind === 'send').length === 2);
+  native.finish('win-codex', '## 共识\n先复现。');
+  await tick();
+  await until(async () => (await read()).summary);
+  await tick();
+  const finished = await until(async () => {
+    const value = await read();
+    return value.state === 'finished' && value;
+  });
+  assert.equal(finished.members[0].sessionId, original);
+  assert.equal(native.sessions.has(original), true);
 });

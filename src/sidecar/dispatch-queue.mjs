@@ -70,14 +70,15 @@ export function createDispatchQueue({ previous, save, deliver, accepted }) {
       if (!wait) await run(job);
       return resultFor(job);
     },
-    async tick() {
+    async tick({ existingModerators = false } = {}) {
       const next = new Map();
       for (const job of jobs) {
         if (!['queued', 'accepted'].includes(job.status)) continue;
         const key = job.target + ':' + job.sessionId;
         if (!next.has(key)) next.set(key, job);
       }
-      await Promise.allSettled([...next.values()].map(run));
+      const ready = [...next.values()].filter(job => !existingModerators || job.notice?.existingModerator);
+      await Promise.allSettled(ready.map(run));
     },
     async edit(operationId, action) {
       const index = jobs.findIndex(job => job.operationId === operationId && job.status === 'queued');

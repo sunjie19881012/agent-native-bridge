@@ -42,7 +42,7 @@ function defineTools(targetNames, autoWake, cageOriginStdin) {
       ...session, questionId: text(200), optionId: text(200)
     }, [...sessionKeys, 'questionId', 'optionId'], false)] : []),
     ...(cageOriginStdin ? [
-      toolDefinition('bridge_discussion_create', '新建讨论室，为成员新开专用会话。membersJson 是成员数组的 JSON，每项含 name、target、role、workspacePath，可选 model、thinking。role 为 host、lead 或 participant。', {
+      toolDefinition('bridge_discussion_create', '新建讨论室。membersJson 是成员数组，每项含 name、target、role、workspacePath，新会话可选 model、thinking。role 为 host、lead 或 participant。主持人可用 existingSessionId 选择同工作区的现有会话，沿用其模型与思考强度。主持人传 existingSessionId=self 时，target 和 workspacePath 由当前已认证的 Cage 会话确定。', {
         title: text(120), topic: text(24_000), membersJson: text(64_000), requestId: text(120),
         maxRounds: number(40, 6), maxMessages: number(300, 60)
       }, ['title', 'topic', 'membersJson', 'requestId'], false),

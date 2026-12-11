@@ -187,6 +187,13 @@ export async function startSidecar({
     async deliver(job) {
       if (job.notice.roomId && discussions.paused(job.notice.roomId)) return { result: 'not_sent', reason: 'queue_waiting_for_idle' };
       const adapter = adapters[job.target];
+      if (job.notice.existingModerator) {
+        if (clock() >= (job.notice.deadline ?? Infinity)) return { result: 'not_sent', reason: 'discussion_turn_expired' };
+        const native = await Promise.resolve().then(() => adapter.status(job.sessionId)).catch(() => null);
+        if (!native || ['active', 'waiting_approval', 'offline', 'unknown'].includes(native.state)) {
+          return { result: 'not_sent', reason: 'queue_waiting_for_idle' };
+        }
+      }
       const key = job.target + ':' + job.sessionId;
       const previousHead = preference(key).dispatchGitHead;
       let git = {};
@@ -215,7 +222,7 @@ export async function startSidecar({
     previous: savedDiscussions, directory, config: config.discussion, adapters, clock,
     save: value => save('discussions.json', value),
     cancelDispatch: operationId => dispatchQueue.edit(operationId, 'cancel'),
-    dispatch: (member, job, roomId) => enqueueDiscussion(member, job.prompt, job.operationId, { roomId })
+    dispatch: (member, job, roomId) => enqueueDiscussion(member, job.prompt, job.operationId, { roomId, existingModerator: member.existing === true, deadline: job.deadline })
   });
 
   function enqueueDiscussion(destination, prompt, operationId, notice = {}, source = null) {
@@ -805,7 +812,7 @@ export async function startSidecar({
         if (viaMcp && !['create', 'read', 'post', 'list'].includes(body.action)) return answer(200, { error: '讨论室操作不可用' });
         try {
           if (!viaMcp && body.action === 'dispatch') return await discussionDispatch(body, answer);
-          return answer(200, await discussions.action(body, origin ? { target: 'cage-claude', sessionId: origin.sessionId } : null));
+          return answer(200, await discussions.action(body, origin ? { target: 'cage-claude', sessionId: origin.sessionId, expectedWorkspace: origin.expectedWorkspace } : null));
         } catch (error) {
           if (!error.status) throw error;
           return answer(viaMcp ? 200 : error.status, { error: error.message });
@@ -1046,7 +1053,12 @@ export async function startSidecar({
   primary?.setHandler(handle);
   refreshDshUsage();
   heartbeat.start();
-  const discussionTimer = timers.setInterval?.(() => { void discussions.tick().catch(() => {}); }, 4000);
+  const discussionTimer = timers.setInterval?.(async () => {
+    try {
+      await dispatchQueue.tick({ existingModerators: true });
+      await discussions.tick();
+    } catch { /* The next tick retries persisted state. */ }
+  }, 4000);
   discussionTimer?.unref?.();
   function close() {
     return closePromise ??= (async () => {
