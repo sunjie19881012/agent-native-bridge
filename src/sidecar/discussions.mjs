@@ -6,6 +6,7 @@ import { workspaceKey } from '../shared/state.mjs';
 import { hasDispatchedTurn } from '../shared/conversation.mjs';
 
 const roles = ['host', 'lead', 'participant'];
+export const discussionTargets = ['win-codex', 'win-antigravity', 'win-dsh', 'cage-claude'];
 const liveStates = ['active', 'waiting_approval', 'running'];
 const doneStates = ['completed', 'failed', 'interrupted', 'cancelled'];
 const sizeLimit = 4 * 1024 * 1024;
@@ -41,10 +42,10 @@ function publicRoom(room, viewer, full = false) {
     message.author === member.id || (message.round !== 1 || room.round > 1)
       && (full || member.role !== 'participant' || message.to.includes(member.id)));
   return { id: rest.id, title: rest.title, topic: rest.topic, state: rest.state, round: rest.round,
-    maxRounds: rest.maxRounds, maxMessages: rest.maxMessages, summary: room.summary, summaryPath: room.summaryPath,
+    maxRounds: rest.maxRounds, maxMessages: rest.maxMessages, phase: room.phase, summary: room.summary, summaryPath: room.summaryPath,
     summaryError: room.summaryError, backgroundStatus: room.backgroundStatus, hostNote: room.hostNote, attachments: room.attachments, conclusionDirectory: room.conclusionDirectory,
-    members: members.map(({ id, name, role, target, model, thinking, workspacePath, sessionId, status, error, existing }) =>
-      ({ id, name, role, target, model, thinking, workspacePath, ...(owner && { sessionId }), status, error, existing })),
+    members: members.map(({ id, name, role, target, model, thinking, workspacePath, sessionId, status, error, existing, ready, lostJob }) =>
+      ({ id, name, role, target, model, thinking, workspacePath, ...(owner && { sessionId }), status, error, existing, ready, recallAvailable: Boolean(lostJob && sessionId) })),
     messages: visible };
 }
 
@@ -52,7 +53,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
   const rooms = Array.isArray(previous?.rooms) ? previous.rooms : [];
   for (const room of rooms) {
     for (const member of room.members) {
-      if (member.job?.kind === 'initial' && member.job.stage === 'starting') {
+      if (member.job?.stage === 'starting') {
         member.job = null;
         member.status = 'failed';
         member.error = '会话创建时服务断开，请核对目标端。该次创建回执未知。';
@@ -68,7 +69,8 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
   const host = room => room.members.find(member => member.role === 'host');
   const locate = id => rooms.find(room => room.id === id);
   const op = () => 'e8-' + randomUUID();
-  const attachmentsText = (rows, target) => rows.map(row => '- ' + row.name + '（' + row.type + '）：' + (row.paths?.[target] ?? row.path)).join('\n');
+  const attachmentsText = (rows = [], target) => rows.map(row => '- ' + row.name + '（' + row.type + '）：'
+    + row.path + (target === 'cage-claude' && row.paths?.[target] ? '，经 ssh wsl 读取：' + row.paths[target] : '')).join('\n');
   const canManage = (room, viewer) => !viewer || sameSource(room.owner ?? {}, viewer);
   const pending = room => room.members.some(member => member.job);
 
@@ -77,10 +79,14 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     const message = { id: randomUUID(), at: clock(), author, content, attachments, to, round, kind, sequence: ++room.sequence };
     room.messages.push(message);
     touch(room);
+    if (event && room.state === 'running' && (author === 'owner' || author === host(room).id)) for (const id of to) {
+      const member = room.members.find(row => row.id === id);
+      if (member?.lostJob && !member.job && member.sessionId) recall(member);
+    }
     if (event && room.state === 'running' && room.round > 1) {
       for (const id of to) {
         const member = room.members.find(row => row.id === id);
-        if (member?.role === 'participant' && member.sessionId) member.trigger = true;
+        if (member?.role === 'participant' && member.sessionId && !member.lostJob) member.trigger = true;
       }
       const hostId = host(room).id;
       if (author === 'owner' || to.includes(hostId) || room.lastHostMessage > 0
@@ -107,14 +113,37 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     touch(room);
   }
 
-  function storeTurn(room, member, job, text) {
+  function storeTurn(room, member, job, text, runtime) {
     member.job = null;
     member.status = 'replied';
     member.seen = job.through;
     member.error = null;
+    member.lostJob = null;
+    if (room.completedOperations?.includes(job.operationId)) return;
+    (room.completedOperations ??= []).push(job.operationId);
+    if (job.kind === 'ready') {
+      let report = {};
+      try { report = JSON.parse(/^\s*READY\s+(\{[^\r\n]+\})\s*$/i.exec(text)?.[1]); } catch { /* Report the available native metadata. */ }
+      if (!/^\s*READY\b/i.test(text) && !runtime?.model && !runtime?.thinking) {
+        room.completedOperations.pop();
+        fail(member, '未收到就绪确认', job);
+        return;
+      }
+      member.ready = { model: clean(runtime?.model, 128) || clean(report?.model, 128) || '未报告',
+        thinking: clean(runtime?.thinking, 64) || clean(report?.thinking, 64) || '未报告' };
+      member.status = 'ready';
+      return;
+    }
+    if (job.kind === 'ready-review') {
+      room.phase = 'approve';
+      append(room, member.id, '请确认成员的模型与思考强度后开始第 1 轮。\n\n' + readyList(room),
+        [], { event: false, round: 0, kind: 'readiness' });
+      return;
+    }
     if (job.kind === 'background') {
       if (text.trim() === '[无需补充]') {
-        fail(member, '主持人未返回背景摘要，尚未向其他成员发送议题');
+        room.completedOperations.pop();
+        fail(member, '主持人未返回背景摘要，尚未向其他成员发送议题', job);
       } else {
         room.background = text.slice(0, 8000);
         append(room, member.id, room.background, [], { event: false, kind: 'background' });
@@ -131,10 +160,25 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     }
   }
 
-  function fail(member, error) {
+  function fail(member, error, job = member.job) {
+    member.lostJob = job && { ...job };
     member.job = null;
-    member.status = 'failed';
+    member.status = 'unanswered';
     member.error = error;
+  }
+
+  function recall(member) {
+    const job = member.lostJob;
+    if (!job || member.job || !member.sessionId) return false;
+    member.job = { ...job, stage: 'recover', deadline: clock() + resultDeadlineMs, missingAnswer: 0, offline: 0, readFailures: 0,
+      recallAttempt: (job.recallAttempt ?? 0) + 1 };
+    member.status = 'thinking';
+    return true;
+  }
+
+  function readyList(room) {
+    return room.members.map(row => row.name + '（' + row.target + '）：'
+      + row.ready.model + ' / ' + row.ready.thinking).join('\n');
   }
 
   function promptFor(room, member, job) {
@@ -143,6 +187,8 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       ? '你是主持人。协调讨论并按需用 @成员名 追问。当前只讨论议题。纪要由讨论室保存。'
       : '以只读身份参与讨论。只阅读与分析，不修改文件、不派单。只有有实质补充时才回复，或仅回复 [无需补充]。';
     const original = '议题原文：\n' + room.topic + '\n附件路径及类型（客户端无法查看时可按描述说明）：\n' + attachmentsText(room.attachments, member.target);
+    if (job.kind === 'ready') return identity + '\n只确认实际使用的模型与思考强度，暂不开始讨论，也不要调用工具。请回复一行 READY {"model":"实际模型","thinking":"实际思考强度"}。不知道的字段写未报告。';
+    if (job.kind === 'ready-review') return identity + '\n以下成员均已返回就绪，请检查后回复 READY，提醒老板确认。\n' + readyList(room);
     if (job.kind === 'background') return [identity, original,
       '请基于你这条会话中已有的对话，为新加入的成员撰写简明的背景摘要。包含问题现状、已查到的结论和目前卡点。'
       + '只保留与本议题相关、可以分享的信息，去掉凭据或无关的会话历史。一次回复正文即可，讨论室会把摘要转给成员。'].join('\n\n');
@@ -175,7 +221,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     const adapter = adapters[member.target];
     active.add(member);
     try {
-      if (job.stage === 'ready' && job.kind === 'initial') {
+      if (job.stage === 'ready' && !member.sessionId) {
         job.stage = 'starting';
         member.status = 'thinking';
         await persist();
@@ -215,31 +261,56 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         await persist();
         return;
       }
-      const session = await adapter.status(member.sessionId);
+      let session;
+      try { session = await adapter.status(member.sessionId); } catch { /* Repeated timeouts mark the member unanswered. */ }
       if (member.job !== job) return;
-      if (!session || workspaceKey(member.target, session.workspacePath) !== workspaceKey(member.target, member.workspacePath)) return;
+      if (!session || session.state === 'offline' || workspaceKey(member.target, session.workspacePath) !== workspaceKey(member.target, member.workspacePath)) {
+        if ((job.offline = (job.offline ?? 0) + 1) >= 3) {
+          fail(member, '会话暂时无法连接，可在讨论室召回', job);
+          await persist();
+        }
+        return;
+      }
+      job.offline = 0;
       const latest = session.latestTurn;
       const latestStatus = latest?.status ?? latest?.state;
-      if (!latest?.id || !member.existing && (liveStates.includes(session.state) || !doneStates.includes(latestStatus)
-          || job.turnId && latest.id !== job.turnId)) return;
-      if (member.existing && job.turnId === latest.id && !doneStates.includes(latestStatus)) return;
-      const requestedTurn = job.turnId ?? (member.existing ? undefined : latest.id);
+      if (liveStates.includes(session.state) && (!job.turnId || job.turnId === latest?.id)) return;
+      if (job.stage !== 'recover' && !latest?.id) {
+        if ((job.missingAnswer = (job.missingAnswer ?? 0) + 1) >= 3) {
+          fail(member, '已派发的回答尚未进入讨论框', job);
+          await persist();
+        }
+        return;
+      }
+      if (job.turnId === latest?.id && latest?.id && !doneStates.includes(latestStatus)) return;
+      const requestedTurn = job.turnId;
       const page = await adapter.read(member.sessionId, { limit: 20, maxChars: 24_000, turnId: requestedTurn });
       if (member.job !== job) return;
       const turn = requestedTurn ?? page.messages.find(row =>
-        row.role === 'user' && hasDispatchedTurn([row], row.turnId, job.opMarker))?.turnId;
-      if (!turn || !job.turnId && !hasDispatchedTurn(page.messages, turn, job.opMarker)) return;
+        row.role === 'user' && hasDispatchedTurn([row], row.turnId, job.opMarker ?? job.operationId))?.turnId;
+      job.readFailures = 0;
+      if ((!turn || !job.turnId && !hasDispatchedTurn(page.messages, turn, job.opMarker ?? job.operationId)) && job.stage !== 'recover') {
+        if (!liveStates.includes(session.state) && (job.missingAnswer = (job.missingAnswer ?? 0) + 1) >= 4) {
+          fail(member, '未找到这次派发的回答，可在讨论室召回', job);
+          await persist();
+        }
+        return;
+      }
       const answers = page.messages.filter(msg => msg.turnId === turn && msg.role === 'assistant' && msg.phase !== 'commentary');
       const answer = answers.map(msg => msg.text).join('\n\n').trim();
-      if (turn === latest.id && !doneStates.includes(latestStatus)) return;
-      if (turn !== latest.id && !answer) return;
-      if (!answer && latestStatus === 'completed' && (job.missingAnswer = (job.missingAnswer ?? 0) + 1) < 3) return;
-      if (answer && (turn !== latest.id || latestStatus === 'completed')) storeTurn(room, member, job, answer);
-      else fail(member, '本轮结束，未取得公开答复');
+      if (turn && turn === latest?.id && !doneStates.includes(latestStatus)) return;
+      if (answer && (turn !== latest?.id || latestStatus === 'completed')) {
+        storeTurn(room, member, job, answer, turn === latest?.id ? session.runtime : undefined);
+      } else if (job.stage === 'recover') {
+        job.stage = 'ready';
+        job.retryDelivery = true;
+      } else if ((job.missingAnswer = (job.missingAnswer ?? 0) + 1) >= 3 || doneStates.includes(latestStatus) && latestStatus !== 'completed') {
+        fail(member, '本轮结束，未取得公开答复', job);
+      }
       await persist();
     } catch (error) {
-      if (job.stage === 'starting') {
-        fail(member, error?.code ?? '新建会话回执未知');
+      if (job.stage === 'starting' || (job.readFailures = (job.readFailures ?? 0) + 1) >= 3) {
+        fail(member, error?.code ?? '暂未取得响应，请在讨论室召回', job);
         await persist();
       }
     } finally {
@@ -248,7 +319,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
   }
 
   function prepare(room, member, kind) {
-    const job = { kind, stage: 'ready', round: room.round, through: room.sequence, operationId: op(), deadline: clock() + resultDeadlineMs };
+    const job = { kind, stage: 'ready', round: kind.startsWith('ready') ? 0 : room.round, through: room.sequence, operationId: op(), deadline: clock() + resultDeadlineMs };
     job.prompt = promptFor(room, member, job).slice(0, 121_000);
     member.job = job;
     member.trigger = false;
@@ -258,6 +329,31 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
   async function tick() {
     for (const room of rooms) {
       if (!['running', 'closing'].includes(room.state)) continue;
+      if (room.state === 'running' && !host(room).lostJob && host(room).sessionId) {
+        for (const member of room.members) {
+          const lost = member.lostJob;
+          if (!lost || member.job || member.role === 'host' || !member.sessionId) continue;
+          if (!lost.recallAttempt && recall(member)) {
+            append(room, 'system', '@' + member.name + ' 暂未回应，已自动召回一次。', [],
+              { event: false, round: lost.round, kind: 'recall' });
+            await persist();
+          } else if (!lost.reported && lost.recallAttempt) {
+            lost.reported = true;
+            append(room, 'system', '@' + member.name + ' 召回后仍未回应，可继续召回或结束讨论。', [],
+              { event: false, round: lost.round, kind: 'recall' });
+            await persist();
+          }
+        }
+      }
+      if (room.state === 'running' && room.phase === 'check') {
+        if (!pending(room) && room.members.every(member => member.ready)) {
+          room.phase = 'review';
+          prepare(room, host(room), 'ready-review');
+          await persist();
+        }
+        continue;
+      }
+      if (room.state === 'running' && room.phase && room.phase !== 'discussion') continue;
       if (room.state === 'running' && room.backgroundStatus === 'pending' && !host(room).job) {
         if (room.background) {
           room.backgroundStatus = 'ready';
@@ -268,7 +364,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         }
         await persist();
       }
-      if (room.round === 1 && !pending(room) && room.state === 'running') {
+      if (room.round === 1 && !pending(room) && room.state === 'running' && !room.members.some(member => member.lostJob)) {
         if (room.maxRounds === 1 || room.messages.length >= room.maxMessages) startClosing(room);
         else { room.round = 2; observers(room); }
       }
@@ -327,10 +423,17 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     if (!Array.isArray(rows) || rows.length > 8) throw bad('每次最多上传 8 个附件');
     const shared = config.attachmentDirectory;
     const routes = config.attachmentPaths ?? {};
-    if (targets.some(target => !target.startsWith('win-') && !clean(routes[target], 4096))) {
-      throw bad('请先配置所有成员都能读取的 discussion.attachmentDirectory 和 discussion.attachmentPaths');
-    }
     const storage = path.join(shared || path.join(directory, 'discussion-attachments'), room.id);
+    function wslPath(file) {
+      const drive = /^([a-z]):[\\/](.*)$/i.exec(file);
+      if (drive) return '/mnt/' + drive[1].toLowerCase() + '/' + drive[2].replaceAll('\\', '/');
+      const distro = /^\\\\wsl(?:\.localhost|\$)\\[^\\]+(\\.*)$/i.exec(file);
+      if (distro) return distro[1].replaceAll('\\', '/');
+      return process.platform === 'linux' && path.posix.isAbsolute(file) ? file : null;
+    }
+    if (targets.includes('cage-claude') && !clean(routes['cage-claude'], 4096) && !wslPath(storage)) {
+      throw bad('附件目录需要使用 WSL 可读取的 Windows 盘符或 WSL 共享路径');
+    }
     const data = rows.map(row => {
       const name = clean(row?.name, 180)?.replace(/[\x00-\x1f<>:"/\\|?*]/g, '_');
       const type = clean(row?.type, 100) || 'application/octet-stream';
@@ -345,8 +448,10 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     return Promise.all(data.map(async ({ name, type, bytes, filename }) => {
       const file = path.join(storage, filename);
       await writeFile(file, bytes, { flag: 'wx' });
-      return { name, type, path: file, paths: Object.fromEntries(targets.filter(target => routes[target])
-        .map(target => [target, routes[target].replace(/[\\/]+$/, '') + '/' + room.id + '/' + filename])) };
+      const paths = Object.fromEntries(targets.filter(target => routes[target])
+        .map(target => [target, routes[target].replace(/[\\/]+$/, '') + '/' + room.id + '/' + filename]));
+      if (targets.includes('cage-claude') && !paths['cage-claude']) paths['cage-claude'] = wslPath(file);
+      return { name, type, path: file, paths };
     }));
   }
 
@@ -385,6 +490,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
           const workspacePath = self ? viewer.expectedWorkspace : raw?.workspacePath;
           const sessionId = self ? viewer.sessionId : existingSessionId;
           const existing = existingSessionId !== undefined;
+          if (!discussionTargets.includes(target)) throw bad('讨论室仅接收本机端，101 不参与讨论。独立派单仍可选择 101。');
           if (existing && (role !== 'host' || !clean(sessionId, 200) || model !== undefined || thinking !== undefined)) {
             throw bad('只有主持人可以选现有会话，模型与思考强度沿用原会话');
           }
@@ -394,7 +500,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
               || model !== undefined && !clean(model, 128) || thinking !== undefined && !thinkingLevels.includes(thinking)) {
             throw bad('检查成员名称、身份、端、工作区、模型和思考强度');
           }
-          if ((target === 'cage-claude' || target.includes('-dsh') || target === 'win-antigravity') && (model || thinking)) {
+          if (target === 'win-dsh' && (model || thinking)) {
             throw bad(target + ' 沿用原生会话的模型和思考强度');
           }
           if (existing) {
@@ -414,15 +520,12 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         if (body.conclusionDirectory && (viewer || !specified || !path.isAbsolute(specified))) throw bad('纪要目录须由老板在看板配置为本机绝对路径');
         const conclusionDirectory = specified || config.conclusionDirectory || path.join(directory, 'discussion-minutes');
         const room = { id: randomUUID(), title, topic, state: 'running', round: 1, sequence: 0, eventSequence: 0, members,
-          messages: [], owner: viewer ?? null, maxRounds, maxMessages, conclusionDirectory, updatedAt: clock(),
+          messages: [], phase: 'check', owner: viewer ?? null, maxRounds, maxMessages, conclusionDirectory, updatedAt: clock(),
           requestId: clean(body.requestId, 120) };
         room.attachments = await upload(room, body.attachments, [...new Set(members.map(member => member.target))], viewer);
         const retry = room.requestId && rooms.find(item => item.requestId === room.requestId && canManage(item, viewer));
         if (retry) return { room: publicRoom(retry, viewer) };
-        if (host(room).existing) {
-          room.backgroundStatus = 'pending';
-          prepare(room, host(room), 'background');
-        } else for (const member of members) prepare(room, member, 'initial');
+        for (const member of members) prepare(room, member, 'ready');
         rooms.push(room);
         await persist();
         return { room: publicRoom(room, viewer) };
@@ -431,7 +534,33 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       const projection = room && publicRoom(room, viewer, body.full === true);
       if (!projection) throw Object.assign(new Error('讨论不存在或当前会话没有权限'), { status: 404 });
       if (body.action === 'read') return { room: projection };
-      if (body.action === 'post') {
+      if (body.action === 'confirm-ready' && canManage(room, viewer) && room.phase === 'approve' && room.state === 'running') {
+        room.phase = 'discussion';
+        if (host(room).existing) {
+          room.backgroundStatus = 'pending';
+          prepare(room, host(room), 'background');
+        } else for (const member of room.members) prepare(room, member, 'initial');
+      } else if (body.action === 'readiness' && canManage(room, viewer) && ['check', 'approve', 'review'].includes(room.phase)) {
+        const member = room.members.find(row => row.id === body.memberId);
+        if (!member?.sessionId || member.job || pending(room)) throw conflict('请等候本轮就绪确认');
+        const model = clean(body.model, 128);
+        const thinking = thinkingLevels.includes(body.thinking) ? body.thinking : '';
+        if ((model || thinking) && !['win-codex', 'win-antigravity'].includes(member.target)) {
+          throw bad('此端无法从讨论室修改现有会话设置。可以在客户端调整后重报，或接受当前配置。');
+        }
+        if (body.useNative === true) { member.model = undefined; member.thinking = undefined; }
+        if (model) member.model = model;
+        if (thinking) member.thinking = thinking;
+        member.ready = null;
+        room.phase = 'check';
+        prepare(room, member, 'ready');
+      } else if (body.action === 'recall' && room.state === 'running') {
+        const sender = room.members.find(member => sameSource(member, viewer));
+        const member = room.members.find(row => row.id === body.memberId || row.name === body.memberId);
+        if ((!canManage(room, viewer) && sender?.role !== 'host') || !member || !recall(member)) {
+          throw conflict('该成员当前没有可召回的派发');
+        }
+      } else if (body.action === 'post') {
         const sender = room.members.find(member => sameSource(member, viewer));
         const author = sender?.role === 'host' ? sender.id : canManage(room, viewer) ? 'owner' : sender.id;
         if (room.state !== 'running' || room.messages.length >= room.maxMessages) throw conflict('讨论当前不接收新消息');

@@ -373,19 +373,23 @@ export class CageClaude {
 
   async create({ workspacePath, title, prompt, model, thinking, operationId = randomUUID() }) {
     this.workspace(workspacePath);
-    if (model !== undefined || thinking !== undefined) return notSent('delivery_mode_unsupported');
+    if (model !== undefined && !/^[a-z0-9][a-z0-9._:@/-]{0,127}$/i.test(model)
+        || thinking !== undefined && !['low', 'medium', 'high', 'xhigh', 'max'].includes(thinking)) return notSent('model_unsupported');
     await this.checkSwitch();
     if (!await this.ledger.available(this.clock(), this.config.maxSendsPer5h)) return notSent('cage_rate_limit_exceeded');
     const id = requestId('create:' + workspacePath, operationId);
     let view;
     try {
       view = this.verify(await this.request('POST', sessions,
-        { id, workspace: workspacePath, provider: 'claude' }, workspacePath), id, workspacePath);
+        { id, workspace: workspacePath, provider: 'claude', ...(model && { model }), ...(thinking && { effort: thinking }) }, workspacePath), id, workspacePath);
     } catch (error) {
       if (['CAGE_LOCKED', 'CAGE_FORBIDDEN', 'CAGE_AUTH_FAILED'].includes(error.code)) throw error;
       return { ...unknown(operationId, id), reason: 'creation_receipt_unavailable' };
     }
     const result = createdSession(target, id, workspacePath, view.title || title);
+    if (model && view.launch_model !== model || thinking && view.launch_effort !== thinking) {
+      return { ...result, promptDelivery: notSent('cage_launch_settings_unavailable') };
+    }
     if (prompt === undefined) return result;
     try {
       if (!view.bridge_ready && view.terminal_available === false) {

@@ -49,7 +49,10 @@ function defineTools(targetNames, autoWake, cageOriginStdin) {
       toolDefinition('bridge_discussion_read', '读取当前发起会话或成员可以查看的讨论。省略 roomId 列出可见讨论，首轮结束后可传 full=true 读取全文。', { roomId: text(80), full: { type: 'boolean' } }, [], true),
       toolDefinition('bridge_discussion_post', '以已认证的发起者或房间主持人身份发言，支持 @成员名。', {
         roomId: text(80), message: text(24_000)
-      }, ['roomId', 'message'], false)
+      }, ['roomId', 'message'], false),
+      toolDefinition('bridge_discussion_recall', '召回未回应成员，按原轮次和操作编号恢复。memberId 可填成员编号或姓名。', {
+        roomId: text(80), memberId: text(80)
+      }, ['roomId', 'memberId'], false)
     ] : []),
     toolDefinition('bridge_read', '分页读取原会话的公开问答。派发回执未知时，用 operationId 核对历史。', {
       ...session, cursor: text(16_384), limit: number(20, 3), maxChars: number(24_000, 12_000)

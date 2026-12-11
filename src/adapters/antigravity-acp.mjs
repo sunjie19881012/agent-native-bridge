@@ -118,32 +118,67 @@ export class AntigravityAcp {
     return row;
   }
 
-  async create({ workspacePath, title, prompt, operationId = randomUUID() }) {
+  sessionOption(row, category) {
+    return row.options?.find(item => item?.type === 'select' && (item.category === category || item.id === category));
+  }
+
+  async applyOptions(client, row, model, thinking) {
+    if (!model && !thinking) return true;
+    const update = async (option, value) => {
+      if (!option || !option.options?.flatMap(item => item.options ?? [item]).some(item => item.value === value)) return false;
+      if (option.currentValue === value) return true;
+      try {
+        const response = await client.request('session/set_config_option', { sessionId: row.sessionId, configId: option.id, value });
+        row.options = response.configOptions ?? row.options;
+        return row.options.some(item => item.id === option.id && item.currentValue === value);
+      } catch { return false; }
+    };
+    const modelOption = this.sessionOption(row, 'model');
+    const effortOption = this.sessionOption(row, 'thought_level') ?? this.sessionOption(row, 'reasoning');
+    if (thinking && !effortOption) {
+      const base = (model ?? modelOption?.currentValue)?.replace(/-(?:minimal|low|medium|high|xhigh|max|ultra)$/, '');
+      return Boolean(base) && update(modelOption, base + '-' + thinking);
+    }
+    if (model && !await update(modelOption, model)) return false;
+    return !thinking || update(this.sessionOption(row, 'thought_level') ?? this.sessionOption(row, 'reasoning'), thinking);
+  }
+
+  async create({ workspacePath, title, prompt, model, thinking, operationId = randomUUID() }) {
     if (!workspaceKey(target, workspacePath)) return notSent('workspace_not_found');
     const client = await this.connection();
     const reply = await client.request('session/new', { cwd: workspacePath, mcpServers: [] });
     if (typeof reply?.sessionId !== 'string') throw new BridgeError('INVALID_NATIVE_RESPONSE', 'Antigravity 未返回会话编号。');
     const row = this.newRow(reply.sessionId, workspacePath, title);
     row.loading = Promise.resolve();
+    row.options = reply.configOptions;
+    const applied = await this.applyOptions(client, row, model, thinking);
     return { result: 'created', sessionId: row.sessionId, workspacePath, title, ...(prompt && {
-      promptDelivery: this.startPrompt(client, row, prompt, operationId)
+      promptDelivery: applied ? this.startPrompt(client, row, prompt, operationId) : notSent('model_unsupported')
     }) };
   }
 
-  async send({ sessionId, expectedWorkspace, prompt, operationId, mode }) {
+  async send({ sessionId, expectedWorkspace, prompt, operationId, mode, model, thinking, recall }) {
     const existing = this.rows.get(sessionId);
     const descriptor = existing ?? this.history().find(row => row.sessionId === sessionId);
     const workspace = workspaceKey(target, expectedWorkspace);
     if (!workspace || workspace !== workspaceKey(target, descriptor?.workspacePath)) return notSent('session_identity_mismatch');
     if (descriptor.state === 'active' || descriptor.state === 'waiting_approval') return notSent('queue_waiting_for_idle');
     if (descriptor.state !== 'idle' || mode === 'steer') return notSent('state_changed_before_send');
-    if (this.operations.has(operationId)) return notSent('duplicate_send');
+    if (this.operations.has(operationId)) {
+      if (!recall || existing?.latestTurn?.id !== operationId
+          || existing.messages.some(message => message.turnId === operationId && message.phase === 'final_answer')
+            && existing.latestTurn.status === 'completed') return notSent('duplicate_send');
+      existing.messages = existing.messages.filter(message => message.turnId !== operationId);
+      this.operations.delete(operationId);
+    }
     const client = await this.connection();
     if (!existing && !client.load) return notSent('antigravity_session_read_only');
     const row = this.rows.get(sessionId) ?? this.newRow(sessionId, descriptor.workspacePath, descriptor.title);
     if (!row.loading) {
       if (!client.load) return notSent('antigravity_session_read_only');
-      row.loading = client.request('session/load', { sessionId, cwd: row.workspacePath, mcpServers: [] }).catch(error => {
+      row.loading = client.request('session/load', { sessionId, cwd: row.workspacePath, mcpServers: [] }).then(reply => {
+        row.options = reply.configOptions;
+      }).catch(error => {
         row.loading = null;
         throw error;
       });
@@ -151,6 +186,8 @@ export class AntigravityAcp {
     try { await row.loading; } catch { return notSent('antigravity_session_load_failed'); }
     if (row.state !== 'idle') return notSent('queue_waiting_for_idle');
     if (this.operations.has(operationId)) return notSent('duplicate_send');
+    if (!await this.applyOptions(client, row, model, thinking)) return notSent('model_unsupported');
+    if (row.state !== 'idle' || this.operations.has(operationId)) return notSent('queue_waiting_for_idle');
     return this.startPrompt(client, row, prompt, operationId);
   }
 
@@ -161,7 +198,10 @@ export class AntigravityAcp {
     const user = publicMessage({ turnId: id, item: { id: id + '-user', type: 'userMessage', content: [{ type: 'text', text }] } });
     if (user) row.messages.push(user);
     row.latestTurn = { id, status: 'inProgress' };
-    row.runtime = { stage: '处理中', startedAt: this.clock() };
+    const model = this.sessionOption(row, 'model')?.currentValue;
+    const thinking = (this.sessionOption(row, 'thought_level') ?? this.sessionOption(row, 'reasoning'))?.currentValue
+      ?? /-(minimal|low|medium|high|xhigh|max|ultra)$/.exec(model ?? '')?.[1];
+    row.runtime = { stage: '处理中', startedAt: this.clock(), ...(model && { model }), ...(thinking && { thinking }) };
     row.state = 'active';
     row.reply = '';
     row.prompt = client.request('session/prompt', { sessionId: row.sessionId, prompt: [{ type: 'text', text }] }, { timeoutMs: 60 * 60_000 })

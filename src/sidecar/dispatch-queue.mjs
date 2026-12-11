@@ -55,11 +55,22 @@ export function createDispatchQueue({ previous, save, deliver, accepted }) {
   }
 
   return {
-    async enqueue({ target, input, source, notice }) {
+    async enqueue({ target, input, source, notice, recallAttempt }) {
       const signature = fingerprint(target, input, source, notice);
       const prior = jobs.find(row => row.operationId === input.operationId);
-      if (prior) return prior.signature === signature ? resultFor(prior)
-        : { result: 'not_sent', reason: 'operation_id_conflict' };
+      if (prior) {
+        if (prior.signature !== signature) return { result: 'not_sent', reason: 'operation_id_conflict' };
+        if (notice?.roomId && Number.isSafeInteger(recallAttempt) && recallAttempt > (prior.recallAttempt ?? 0)
+            && ['done', 'failed', 'unknown', 'cancelled'].includes(prior.status)) {
+          prior.recallAttempt = recallAttempt;
+          Object.assign(prior, { input, source, notice, status: 'queued', result: undefined });
+          // Move the retry to the tail so it cannot jump ahead of accepted work.
+          jobs.splice(jobs.indexOf(prior), 1);
+          jobs.push(prior);
+          await persist();
+        }
+        return resultFor(prior);
+      }
       if (jobs.filter(row => ['queued', 'sending', 'accepted'].includes(row.status)).length >= 250) {
         return { result: 'not_sent', reason: 'dispatch_queue_full' };
       }
@@ -70,14 +81,14 @@ export function createDispatchQueue({ previous, save, deliver, accepted }) {
       if (!wait) await run(job);
       return resultFor(job);
     },
-    async tick({ existingModerators = false } = {}) {
+    async tick({ discussionsOnly = false } = {}) {
       const next = new Map();
       for (const job of jobs) {
         if (!['queued', 'accepted'].includes(job.status)) continue;
         const key = job.target + ':' + job.sessionId;
         if (!next.has(key)) next.set(key, job);
       }
-      const ready = [...next.values()].filter(job => !existingModerators || job.notice?.existingModerator);
+      const ready = [...next.values()].filter(job => !discussionsOnly || job.notice?.roomId);
       await Promise.allSettled(ready.map(run));
     },
     async edit(operationId, action) {

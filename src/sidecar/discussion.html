@@ -131,7 +131,7 @@ const dashboardToken = '';
 const $ = id => document.getElementById(id);
 const roleNames = { host: '主持人', lead: '主力', participant: '参与方', owner: '老板' };
 const roomStates = { running: '讨论中', paused: '已暂停', closing: '正在收尾', finished: '已结束', failed: '收尾失败' };
-const memberStates = { thinking: '思考中', replied: '已回复', waiting: '待 @', failed: '失败', queued: '排队中' };
+const memberStates = { thinking: '思考中', replied: '已回复', waiting: '待 @', failed: '失败', queued: '排队中', ready: '已就绪', unanswered: '未回应' };
 const labels = { 'win-codex': '约翰', '101-codex': '马克', 'win-dsh': 'Windows DSH', '101-dsh': '101 DSH',
   'cage-claude': '克小姐', 'win-antigravity': '吉米尼' };
 const levels = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
@@ -141,6 +141,7 @@ let room;
 let activeRoom;
 let renderKey;
 let targets = {};
+let localDiscussionTargets = [];
 let selectedTarget = '';
 let selectedSession;
 let dispatchRoom;
@@ -176,7 +177,11 @@ async function api(url, body) {
 }
 const discuss = body => api('/api/discussions', body);
 const configuredTargets = () => Object.keys(targets).filter(target => !targets[target].readOnly);
-async function refreshTargets() { targets = (await api('/api/state?dashboard=1')).targets ?? {}; }
+async function refreshTargets() {
+  const [state, limits] = await Promise.all([api('/api/state?dashboard=1'), discuss({ action: 'targets' })]);
+  targets = state.targets ?? {};
+  localDiscussionTargets = limits.targets.filter(target => targets[target] && !targets[target].readOnly);
+}
 
 function showAttachments(where, rows = []) {
   for (const item of rows) {
@@ -205,6 +210,8 @@ function renderRoom(value) {
   }
   intro.append(node('h2', value.title), node('div', roomStates[value.state] + ' · 第 ' + value.round
     + '/' + value.maxRounds + ' 轮 · ' + value.messages.length + '/' + value.maxMessages + ' 条消息', 'muted'));
+  if (value.phase === 'check' || value.phase === 'review') intro.append(node('p', '正在确认成员的实际模型与思考强度。', 'muted'));
+  if (value.phase === 'approve') intro.append(node('p', '请核对就绪信息，确认后才开始第 1 轮。', 'muted'));
   if (value.backgroundStatus === 'pending') intro.append(node('p', '等主持人从原会话整理背景，其他成员随后加入。', 'muted'));
   if (value.backgroundStatus === 'failed') intro.append(node('p', '背景摘要未取得，议题尚未发给其他成员。', 'muted'));
   const topic = node('details');
@@ -218,6 +225,7 @@ function renderRoom(value) {
     if (value.backgroundStatus !== 'failed') commands.append(button(act === 'pause' ? '暂停' : '继续', () => roomAction(act)));
     commands.append(button('结束讨论', () => roomAction('finish')));
   }
+  if (value.phase === 'approve' && value.state === 'running') commands.append(button('确认并开始第 1 轮', () => roomAction('confirm-ready')));
   if (value.summary) commands.append(button('结论转派单', () => openDispatch(value)));
   intro.append(commands);
   let lastRound;
@@ -228,7 +236,7 @@ function renderRoom(value) {
     }
     const author = value.members.find(member => member.id === message.author);
     const bubble = node('article', undefined, 'bubble role-' + (author?.role ?? 'owner'));
-    bubble.append(node('strong', (author?.name ?? '老板') + (message.kind === 'background' ? ' · 背景摘要' : '')), node('p', message.content, 'pre'));
+    bubble.append(node('strong', (author?.name ?? (message.author === 'system' ? '讨论室' : '老板')) + (message.kind === 'background' ? ' · 背景摘要' : '')), node('p', message.content, 'pre'));
     if (message.to.length) bubble.append(node('small', message.to.map(id => '@' + value.members.find(member => member.id === id)?.name).join(' ')));
     showAttachments(bubble, message.attachments);
     stream.append(bubble);
@@ -239,7 +247,26 @@ function renderRoom(value) {
     const row = node('div', undefined, 'bubble role-' + member.role);
     row.append(node('strong', member.name), node('div', roleNames[member.role] + ' · ' + memberStates[member.status]));
     row.append(node('small', [member.target, member.existing ? '沿用现有会话' : '', member.model, member.thinking].filter(Boolean).join(' · ')));
+    if (member.ready) row.append(node('div', '实际：' + member.ready.model + ' · ' + member.ready.thinking));
     if (member.error) row.append(node('div', member.error, 'muted'));
+    if (member.recallAvailable && member.status === 'unanswered') {
+      row.append(button('召回', () => roomAction('recall', { memberId: member.id })));
+    }
+    if (value.state === 'running' && ['check', 'review', 'approve'].includes(value.phase) && member.sessionId
+        && ['ready', 'replied', 'unanswered'].includes(member.status)) {
+      const canEdit = ['win-codex', 'win-antigravity'].includes(member.target);
+      if (canEdit) {
+        const model = node('input');
+        model.placeholder = '模型（留空沿用）';
+        model.setAttribute('aria-label', '调整 ' + member.name + ' 的模型');
+        const effort = node('select');
+        effort.setAttribute('aria-label', '调整 ' + member.name + ' 的思考强度');
+        effort.append(option('', '思考强度沿用'), ...levels.map(level => option(level)));
+        row.append(model, effort, button('调整并重报', () => roomAction('readiness', { memberId: member.id,
+          model: model.value || undefined, thinking: effort.value || undefined })));
+      } else row.append(node('small', '此端可在客户端调整后重报。也可保留当前设置，或结束后换成员重建。'));
+      row.append(button('沿用当前设置并重报', () => roomAction('readiness', { memberId: member.id, useNative: true })));
+    }
     details.append(row);
   }
   details.append(node('h2', '主持人纪要'));
@@ -270,8 +297,8 @@ async function refresh() {
   } catch (error) { status(error.message); }
   finally { refreshing = false; }
 }
-async function roomAction(action) {
-  try { renderRoom((await discuss({ action, roomId: room.id })).room); await refresh(); }
+async function roomAction(action, fields = {}) {
+  try { renderRoom((await discuss({ action, roomId: room.id, ...fields })).room); await refresh(); }
   catch (error) { status(error.message); }
 }
 
@@ -378,7 +405,7 @@ function addMember(role = 'participant', initialTarget, initialSession) {
   model.maxLength = 128;
   for (const [value, label] of Object.entries(roleNames)) if (value !== 'owner') roleSelect.append(option(value, label));
   roleSelect.value = role;
-  target.replaceChildren(...configuredTargets().map(value => option(value, value)));
+  target.replaceChildren(...localDiscussionTargets.map(value => option(value, value)));
   if (initialTarget) target.value = initialTarget;
   thinking.replaceChildren(option('', '沿用默认'), ...levels.map(level => option(level)));
   const remove = button('移除', () => row.remove());
@@ -386,7 +413,7 @@ function addMember(role = 'participant', initialTarget, initialSession) {
   $('members-form').append(row);
   async function loadDefaults() {
     const chosen = target.value;
-    const nativeOnly = !chosen.endsWith('-codex');
+    const nativeOnly = chosen === 'win-dsh';
     model.disabled = thinking.disabled = nativeOnly;
     model.value = thinking.value = project.value = '';
     projects.replaceChildren();
@@ -422,13 +449,13 @@ function addMember(role = 'participant', initialTarget, initialSession) {
   let selection = initialSession;
   let filter = initialSession?.target ?? '';
   function renderPicker() {
-    renderChoices({ filters, search, list, filter, selection, chooseFilter: value => { filter = value; renderPicker(); },
+    renderChoices({ filters, search, list, filter, selection, allowed: localDiscussionTargets, chooseFilter: value => { filter = value; renderPicker(); },
       chooseSession: value => { selection = value; updateExisting(); } });
   }
   function showCapability(chosen) {
     const passive = chosen !== 'cage-claude' ? ' 此端可以在回复中用 @，主动发言工具仅在已认证的 Cage 会话提供。' : '';
     hint.textContent = mode.value === 'existing' ? '模型和思考强度沿用当前会话。主持会话忙时进入队列。' + passive
-      : chosen?.endsWith('-codex') ? passive : '此端沿用原生默认模型和思考强度。' + passive;
+      : chosen === 'win-dsh' ? 'DSH 沿用原生默认模型和思考强度。' + passive : passive;
   }
   function updateExisting() {
     if (selection) {
@@ -471,14 +498,14 @@ function addMember(role = 'participant', initialTarget, initialSession) {
 async function openCreate(prefill) {
   try {
     await refreshTargets();
-    if (!configuredTargets().length) throw new Error('没有已配置的目标端');
+    if (!localDiscussionTargets.length) throw new Error('没有已配置的本机讨论端');
     $('create').reset();
     createFiles.clear();
     $('members-form').replaceChildren();
     status('', 'create-status');
     createId = crypto.randomUUID();
-    const configured = configuredTargets();
-    const selected = prefill && sessions().find(row => row.target === prefill.target && row.sessionId === prefill.sessionId);
+    const configured = localDiscussionTargets;
+    const selected = prefill && sessions().find(row => configured.includes(row.target) && row.target === prefill.target && row.sessionId === prefill.sessionId);
     if (prefill && !selected) throw new Error('会话已不在看板列表中，请刷新后再选择主持人');
     addMember('host', selected?.target ?? configured[0], selected);
     const participant = configured.find(target => target !== (selected?.target ?? configured[0]));
@@ -526,9 +553,9 @@ function updateDispatchOverrides() {
   const target = usingNew ? $('dispatch-target').value : selectedSession?.target;
   $('dispatch-model').disabled = $('dispatch-thinking').disabled = !target?.endsWith('-codex');
 }
-function renderChoices({ filters, search, list, filter, selection, chooseFilter, chooseSession }) {
-  const choices = sessions();
-  filters.replaceChildren(...['', ...configuredTargets()].map(target =>
+function renderChoices({ filters, search, list, filter, selection, chooseFilter, chooseSession, allowed = configuredTargets() }) {
+  const choices = sessions().filter(row => allowed.includes(row.target));
+  filters.replaceChildren(...['', ...allowed].map(target =>
     button((target || '全部') + ' ' + choices.filter(row => !target || row.target === target).length,
       () => chooseFilter(target), filter === target)));
   const terms = search.value.toLowerCase().split(/\s+/).filter(Boolean);

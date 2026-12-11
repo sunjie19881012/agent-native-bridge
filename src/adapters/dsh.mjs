@@ -273,7 +273,7 @@ export class DshAdapter {
     } catch { return unknownOutcome(); }
   }
 
-  async create({ workspacePath, title, prompt }) {
+  async create({ workspacePath, title, prompt, operationId }) {
     let anchor;
     try {
       const tasks = await this.directory();
@@ -292,7 +292,7 @@ export class DshAdapter {
       return { ...creationFailure(error), sessionId };
     }
     const created = createdSession(this.target, sessionId, view.workspacePath, title);
-    if (prompt !== undefined) created.promptDelivery = await this.send({ sessionId, expectedWorkspace: view.workspacePath, prompt });
+    if (prompt !== undefined) created.promptDelivery = await this.send({ sessionId, expectedWorkspace: view.workspacePath, prompt, operationId });
     return created;
   }
 }

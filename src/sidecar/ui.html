@@ -667,7 +667,8 @@
   }
 
   function canHostDiscussion(row) {
-    return dashboardMode() && row.workspacePath && !state?.targets?.[row.target]?.readOnly;
+    return dashboardMode() && ['win-codex', 'win-antigravity', 'win-dsh', 'cage-claude'].includes(row.target)
+      && row.workspacePath && !state?.targets?.[row.target]?.readOnly;
   }
 
   function copyButton(row, label) {

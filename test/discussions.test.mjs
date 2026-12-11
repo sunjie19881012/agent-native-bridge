@@ -13,9 +13,10 @@ const shared = '/home/fixture/work';
 const members = [
   { name: '克小姐', target: 'cage-claude', role: 'host', workspacePath: shared },
   { name: '约翰', target: 'win-codex', role: 'lead', workspacePath: local, model: 'gpt-fixture', thinking: 'high' },
-  { name: '马克', target: '101-codex', role: 'participant', workspacePath: shared }
+  { name: '小深', target: 'win-dsh', role: 'participant', workspacePath: local }
 ];
 const owner = { target: 'cage-claude', sessionId: 'origin' };
+const readyAnswer = 'READY {"model":"fixture-model","thinking":"high"}';
 const initial = { action: 'create', requestId: 'create-fixture', title: '讨论测试', topic: '首轮议题', members };
 const blob = { name: 'example.png', type: 'image/png', base64: 'aGVsbG8=' };
 
@@ -57,12 +58,13 @@ function fixture() {
     row.latestTurn.status = 'completed';
     row.answer = { role: 'assistant', phase: 'final_answer', turnId: row.latestTurn.id, text };
   }
+  adapters['101-codex'] = adapters['win-dsh'];
   return { adapters, finish, calls, sessions };
 }
 
 test('mention parsing excludes senders, recognizes Chinese punctuation and avoids email addresses', () => {
   const names = members.map((member, index) => ({ ...member, id: String(index) }));
-  assert.deepEqual(mentionedMembers('请@约翰，foo@克小姐 @马克。', names, '2'), ['1']);
+  assert.deepEqual(mentionedMembers('请@约翰，foo@克小姐 @小深。', names, '2'), ['1']);
   assert.deepEqual(mentionedMembers('＠All', names, '1'), ['0', '2']);
 });
 
@@ -71,7 +73,7 @@ test('discussion isolates round one, resumes durable member turns and closes wit
   const native = fixture();
   let saved;
   const options = { directory, config: { attachmentDirectory: directory, attachmentPaths: {
-    'cage-claude': '/shared/cage', '101-codex': '/shared/101'
+    'cage-claude': '/shared/cage'
   } }, adapters: native.adapters, save: async state => { saved = state; },
   dispatch: (member, job) => native.adapters[member.target].send({ sessionId: member.sessionId, ...job }) };
   let engine = createDiscussions(options);
@@ -82,33 +84,45 @@ test('discussion isolates round one, resumes durable member turns and closes wit
   assert.equal(retry.room.id, roomId);
   await engine.tick();
   assert.equal(native.calls.length, 3);
-  assert.ok(native.calls.every(call => call.prompt.includes('首轮议题') && !call.prompt.includes('其他方答案')));
-  assert.match(native.calls.find(call => call.target === '101-codex').prompt, /\/shared\/101/);
+  assert.ok(native.calls.every(call => /只确认实际使用/.test(call.prompt) && !call.prompt.includes('首轮议题')));
   assert.equal(native.calls.find(call => call.target === 'win-codex').thinking, 'high');
+  for (const member of members) native.finish(member.target, readyAnswer);
+  await engine.tick();
+  await engine.tick();
+  native.finish('cage-claude', 'READY');
+  await engine.tick();
+  assert.equal((await view()).phase, 'approve');
+  assert.match((await view()).messages[0].content, /fixture-model/);
+  await engine.tick();
+  assert.equal(native.calls.length, 4);
+  await engine.action({ action: 'confirm-ready', roomId });
+  await engine.tick();
+  assert.ok(native.calls.slice(4).every(call => call.prompt.includes('首轮议题') && !call.prompt.includes('其他方答案')));
+  assert.match(native.calls.find(call => call.target === 'cage-claude' && call.prompt.includes('首轮议题')).prompt, /经 ssh wsl 读取：\/shared\/cage/);
   native.finish('cage-claude', '其他方答案');
   await engine.tick();
-  const participant = { target: '101-codex', sessionId: '101-codex-room' };
-  assert.deepEqual((await view(participant)).messages, []);
+  const participant = { target: 'win-dsh', sessionId: 'win-dsh-room' };
+  assert.ok((await view(participant)).messages.every(message => !message.content.includes('其他方答案')));
   await assert.rejects(view({ target: 'cage-claude', sessionId: 'unrelated' }), /没有权限/);
   await engine.action({ action: 'pause', roomId });
   native.finish('win-codex', '约翰的独立答复');
-  native.finish('101-codex', '马克的独立答复');
+  native.finish('win-dsh', '小深的独立答复');
   await engine.tick();
-  assert.equal((await view()).messages.length, 1);
+  assert.equal((await view()).messages.filter(message => message.round === 1).length, 1);
   await engine.close();
   engine = createDiscussions({ ...options, previous: saved });
   await engine.action({ action: 'resume', roomId });
   await engine.tick();
-  assert.equal(native.calls.length, 3);
+  assert.equal(native.calls.length, 7);
   await engine.tick();
-  assert.deepEqual(native.calls.slice(3).map(call => call.target), ['cage-claude', 'win-codex']);
-  native.finish('cage-claude', '请@马克 补充反例');
+  assert.deepEqual(native.calls.slice(7).map(call => call.target), ['cage-claude', 'win-codex']);
+  native.finish('cage-claude', '请@小深 补充反例');
   native.finish('win-codex', '[无需补充]');
   await engine.tick();
   await engine.tick();
-  assert.equal(native.calls.at(-1).target, '101-codex');
+  assert.equal(native.calls.at(-1).target, 'win-dsh');
   assert.match(native.calls.at(-1).prompt, /第 3 轮/);
-  native.finish('101-codex', '没有反例');
+  native.finish('win-dsh', '没有反例');
   await engine.tick();
   await engine.tick();
   await engine.tick();
@@ -119,7 +133,50 @@ test('discussion isolates round one, resumes durable member turns and closes wit
   const final = await view();
   assert.equal(final.state, 'finished');
   assert.match(await readFile(final.summaryPath, 'utf8'), /首轮议题[\s\S]*可以实行/);
-  assert.equal((await engine.action({ action: 'read', roomId, full: true }, participant)).room.messages.length, 5);
+  assert.equal((await engine.action({ action: 'read', roomId, full: true }, participant)).room.messages.length, 6);
+  await engine.close();
+});
+
+test('recall correlates late answers, retries the same question and deduplicates the operation', async () => {
+  const native = fixture();
+  let saved;
+  const original = 'e8-original';
+  const participant = { id: 'part', name: '小深', role: 'participant', target: 'win-dsh', sessionId: 'win-dsh-room', workspacePath: local,
+    job: { kind: 'followup', stage: 'observe', round: 2, through: 0, operationId: original, opMarker: original,
+      turnId: 'turn-' + original, prompt: '原轮的同一问题' }, status: 'thinking', seen: 0 };
+  native.sessions.set(participant.sessionId, { sessionId: participant.sessionId, workspacePath: local, target: 'win-dsh',
+    state: 'offline', latestTurn: { id: 'turn-' + original, status: 'inProgress' },
+    message: { role: 'user', turnId: 'turn-' + original, operationId: original } });
+  const roomId = 'recall-fixture';
+  const engine = createDiscussions({ adapters: native.adapters, directory: tmpdir(), save: async value => { saved = value; },
+    dispatch: (member, job) => native.adapters[member.target].send({ sessionId: member.sessionId, ...job }),
+    previous: { rooms: [{ id: roomId, title: '召回', state: 'running', phase: 'discussion', round: 2, maxRounds: 6, maxMessages: 20,
+      sequence: 0, eventSequence: 0, messages: [], members: [{ id: 'host', name: '主持', role: 'host', target: 'win-codex',
+        status: 'waiting', workspacePath: local }, participant] }] } });
+  const read = () => engine.action({ action: 'read', roomId }).then(result => result.room);
+  for (let i = 0; i < 3; i++) await engine.tick();
+  assert.equal((await read()).members[1].status, 'unanswered');
+  await engine.action({ action: 'post', roomId, message: '@小深' });
+  native.finish('win-dsh', '迟到的原回答');
+  await engine.tick();
+  assert.equal(native.calls.length, 0);
+  assert.equal((await read()).messages.filter(row => row.content === '迟到的原回答').length, 1);
+  assert.deepEqual(saved.rooms[0].completedOperations, [original]);
+  await assert.rejects(engine.action({ action: 'recall', roomId, memberId: 'part' }), /没有可召回/);
+  const next = 'e8-next';
+  participant.job = { kind: 'followup', stage: 'observe', round: 2, through: 0, operationId: next, opMarker: next,
+    turnId: 'turn-' + next, prompt: '还是原来的问题' };
+  native.sessions.get(participant.sessionId).latestTurn = { id: 'turn-' + next, status: 'failed' };
+  await engine.tick();
+  assert.equal((await read()).members[1].status, 'unanswered');
+  await engine.action({ action: 'recall', roomId, memberId: 'part' });
+  await engine.tick();
+  await engine.tick();
+  assert.deepEqual(native.calls.map(({ operationId, prompt }) => [operationId, prompt]), [[next, '还是原来的问题']]);
+  native.finish('win-dsh', '重试答复');
+  await engine.tick();
+  await engine.tick();
+  assert.equal((await read()).messages.filter(row => row.content === '重试答复').length, 1);
   await engine.close();
 });
 
@@ -156,6 +213,10 @@ test('isolated HTTP dashboard exposes authenticated discussion actions and Cage 
   assert.match(await fetch(url + '/').then(res => res.text()), /拉讨论组/);
   assert.equal((await request('/api/discussions', initial)).status, 401);
   const headers = { 'X-Sidecar-Token': token };
+  const remoteMember = { ...members[2], target: '101-codex', workspacePath: shared };
+  const rejected = await request('/api/discussions', { ...initial, members: [members[0], remoteMember] }, headers);
+  assert.equal(rejected.status, 400);
+  assert.match((await rejected.json()).error, /101 不参与讨论/);
   const create = await request('/api/discussions', initial, headers);
   assert.equal(create.status, 200);
   const roomId = (await create.json()).room.id;
@@ -191,7 +252,8 @@ test('isolated HTTP dashboard exposes authenticated discussion actions and Cage 
     requestId: 'cage-self', membersJson: JSON.stringify([{ name: '克小姐', role: 'host', existingSessionId: 'self' }, members[1]]) });
   assert.equal(selfCreate.room.members[0].sessionId, 'origin');
   assert.equal(selfCreate.room.members[0].workspacePath, shared);
-  assert.equal(selfCreate.room.backgroundStatus, 'pending');
+  assert.equal(selfCreate.room.phase, 'check');
+  assert.equal(selfCreate.room.backgroundStatus, undefined);
 });
 
 test('an existing moderator waits in E1, shares only the matching background and keeps its session', async t => {
@@ -225,36 +287,50 @@ test('an existing moderator waits in E1, shares only the matching background and
   assert.match(invalidOverride.error, /模型与思考强度沿用原会话/);
   const { room } = await post('/api/discussions', create);
   const read = () => post('/api/discussions', { action: 'read', roomId: room.id }).then(value => value.room);
-  assert.equal(room.backgroundStatus, 'pending');
+  assert.equal(room.phase, 'check');
+  assert.equal(room.backgroundStatus, undefined);
   await tick();
   await until(async () => (await read()).members[0].status === 'queued');
   const state = await fetch(url + '/api/state', { headers }).then(res => res.json());
   assert.equal(state.dispatchQueue[0].status, 'queued');
   assert.equal(state.dispatchQueue[0].sessionId, original);
-  assert.deepEqual(native.calls, []);
+  assert.ok(native.calls.every(call => call.kind === 'create' && /只确认实际使用/.test(call.prompt)));
+  const cursor = native.calls.length;
 
   native.finish('win-codex', '旧工作轮的答复，不能用作摘要');
   await post('/api/refresh', {});
-  await until(() => native.calls.length === 1);
-  assert.match(native.calls[0].prompt, /问题现状、已查到的结论和目前卡点/);
+  await until(() => native.calls.length > cursor);
+  assert.match(native.calls[cursor].prompt, /只确认实际使用/);
   await tick();
-  await until(async () => (await read()).members[0].status === 'thinking');
+  native.finish('win-codex', readyAnswer);
+  native.finish('win-dsh', readyAnswer);
+  await tick();
+  await tick();
+  native.finish('win-codex', 'READY');
+  await tick();
+  assert.equal((await read()).phase, 'approve');
+  const beforeConfirm = native.calls.length;
+  await tick();
+  assert.equal(native.calls.length, beforeConfirm);
+  await post('/api/discussions', { action: 'confirm-ready', roomId: room.id });
+  await tick();
+  assert.match(native.calls.at(-1).prompt, /问题现状、已查到的结论和目前卡点/);
   native.finish('win-codex', '现状：已查到缓存滞后；卡点：等待复现。');
   await tick();
   await until(async () => (await read()).messages.some(message => message.kind === 'background'));
   await tick();
-  await until(() => native.calls.some(call => call.kind === 'create'));
-  const participant = native.calls.find(call => call.kind === 'create');
-  assert.equal(participant.target, '101-codex');
+  await until(() => native.calls.some(call => call.target === 'win-dsh' && call.prompt.includes('首轮议题')));
+  const participant = native.calls.find(call => call.target === 'win-dsh' && call.prompt.includes('首轮议题'));
+  assert.equal(participant.target, 'win-dsh');
   assert.match(participant.prompt, /首轮议题[\s\S]*已查到缓存滞后/);
   assert.doesNotMatch(participant.prompt, /旧工作轮的答复/);
   assert.equal((await read()).members[0].sessionId, original);
 
-  native.finish('101-codex', '已给出验证办法。');
+  native.finish('win-dsh', '已给出验证办法。');
   await tick();
-  await until(async () => (await read()).messages.length === 2);
+  await until(async () => (await read()).messages.some(message => message.content === '已给出验证办法。'));
   await tick();
-  await until(() => native.calls.filter(call => call.kind === 'send').length === 2);
+  await until(() => native.calls.some(call => call.prompt.includes('请用 Markdown 给出议题原文')));
   native.finish('win-codex', '## 共识\n先复现。');
   await tick();
   await until(async () => (await read()).summary);

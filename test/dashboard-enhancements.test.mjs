@@ -39,6 +39,31 @@ test('ACP loads desktop session, keeps approval bound to it and exposes complete
   assert.equal((await adapter.create({ workspacePath: cwd, title: 'new' })).sessionId, 'new-acp');
 });
 
+test('ACP uses advertised model and reasoning options and confirms the resulting values', async () => {
+  const requests = [];
+  const cwd = 'E:\\Projects\\fixture';
+  const make = (id, category, currentValue, values) => ({ id, category, type: 'select', currentValue,
+    options: values.map(value => ({ value, name: value })) });
+  const options = [make('model-id', 'model', 'fixture-low', ['fixture-low', 'fixture-high'])];
+  const adapter = new AntigravityAcp({ program: 'fixture', catalog: () => null, open: async () => ({
+    async request(method, args) {
+      requests.push([method, args]);
+      if (method === 'session/new') return { sessionId: 'options-session', configOptions: options };
+      if (method === 'session/set_config_option') {
+        options[0].currentValue = args.value;
+        return { configOptions: options };
+      }
+      if (method === 'session/prompt') return new Promise(() => {});
+    }
+  }) });
+  const result = await adapter.create({ title: '配置', workspacePath: cwd, model: 'fixture-low', thinking: 'high', prompt: '确认' });
+  assert.equal(result.promptDelivery.result, 'accepted');
+  assert.deepEqual(requests[1], ['session/set_config_option', { sessionId: 'options-session', configId: 'model-id', value: 'fixture-high' }]);
+  assert.equal((await adapter.status('options-session')).runtime.thinking, 'high');
+  const rejected = await adapter.create({ title: '不可选', workspacePath: cwd, model: 'missing', prompt: '确认' });
+  assert.equal(rejected.promptDelivery.reason, 'model_unsupported');
+});
+
 test('quota values and runtime counters preserve their native meanings', () => {
   const quota = antigravityQuota({ buckets: [{ group: 'gemini', window: '5h', usedPercent: 93 },
     { group: 'claude-gpt', window: '7d', remainingPercent: 45, resetsAt: 1900000000 }] }, 1000);

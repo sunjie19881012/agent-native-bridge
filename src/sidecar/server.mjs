@@ -22,7 +22,7 @@ import { readAntigravityQuota } from './antigravity-quota.mjs';
 import { cageAutoReadSources, createAutoRead, priorCageQuotaError, sendHostMessage } from './auto-read.mjs';
 import { listRunningConversations, readConversationInfo } from './conversation-title.mjs';
 import { createDispatchQueue } from './dispatch-queue.mjs';
-import { createDiscussions } from './discussions.mjs';
+import { createDiscussions, discussionTargets } from './discussions.mjs';
 import { gitDispatchSummary, gitRunner } from './git-summary.mjs';
 import { reviewDispatch } from './review-dispatch.mjs';
 import { createHeartbeat } from './heartbeat.mjs';
@@ -206,7 +206,7 @@ export async function startSidecar({
           git = await gitDispatchSummary(job.input.expectedWorkspace, previousHead, runner);
         }
       }
-      const result = await adapter.send({ ...job.input, ...(git.summary && {
+      const result = await adapter.send({ ...job.input, ...(job.recallAttempt && { recall: true }), ...(git.summary && {
         prompt: job.input.prompt.slice(0, 124_000) + '\n\n[接续时的本地 Git 摘要]\n' + git.summary
       }) });
       if (result?.result === 'accepted' && git.head) job.notice.dispatchGitHead = git.head;
@@ -222,12 +222,13 @@ export async function startSidecar({
     previous: savedDiscussions, directory, config: config.discussion, adapters, clock,
     save: value => save('discussions.json', value),
     cancelDispatch: operationId => dispatchQueue.edit(operationId, 'cancel'),
-    dispatch: (member, job, roomId) => enqueueDiscussion(member, job.prompt, job.operationId, { roomId, existingModerator: member.existing === true, deadline: job.deadline })
+    dispatch: (member, job, roomId) => enqueueDiscussion(member.target === 'cage-claude' ? { ...member, model: undefined, thinking: undefined } : member,
+      job.prompt, job.operationId, { roomId, existingModerator: member.existing === true, deadline: job.deadline }, null, job.retryDelivery ? job.recallAttempt : undefined)
   });
 
-  function enqueueDiscussion(destination, prompt, operationId, notice = {}, source = null) {
+  function enqueueDiscussion(destination, prompt, operationId, notice = {}, source = null, recallAttempt) {
     const { target, sessionId, workspacePath, model, thinking } = destination;
-    return dispatchQueue.enqueue({ target, source,
+    return dispatchQueue.enqueue({ target, source, recallAttempt,
       input: { sessionId, expectedWorkspace: workspacePath, operationId, prompt, model, thinking, mode: 'queue' },
       notice: { operationId, workspacePath, gitSummary: false, ...notice } });
   }
@@ -809,9 +810,10 @@ export async function startSidecar({
         if (!viaMcp && !fromDashboard) return answer(401, { error: 'invalid_token' });
         const origin = viaMcp && await verifyOrigin(body.proof);
         if (viaMcp && !origin) return answer(200, { error: '当前 Cage 会话的发起凭证不可用' });
-        if (viaMcp && !['create', 'read', 'post', 'list'].includes(body.action)) return answer(200, { error: '讨论室操作不可用' });
+        if (viaMcp && !['create', 'read', 'post', 'list', 'recall'].includes(body.action)) return answer(200, { error: '讨论室操作不可用' });
         try {
           if (!viaMcp && body.action === 'dispatch') return await discussionDispatch(body, answer);
+          if (!viaMcp && body.action === 'targets') return answer(200, { targets: discussionTargets });
           return answer(200, await discussions.action(body, origin ? { target: 'cage-claude', sessionId: origin.sessionId, expectedWorkspace: origin.expectedWorkspace } : null));
         } catch (error) {
           if (!error.status) throw error;
@@ -1055,7 +1057,7 @@ export async function startSidecar({
   heartbeat.start();
   const discussionTimer = timers.setInterval?.(async () => {
     try {
-      await dispatchQueue.tick({ existingModerators: true });
+      await dispatchQueue.tick({ discussionsOnly: true });
       await discussions.tick();
     } catch { /* The next tick retries persisted state. */ }
   }, 4000);
