@@ -17,8 +17,7 @@ const integer = (value, fallback, upper) => value === undefined ? fallback
 const bad = message => Object.assign(new Error(message), { status: 400 });
 const conflict = message => Object.assign(new Error(message), { status: 409 });
 const sameSource = (member, source) => member.target === source?.target && member.sessionId === source?.sessionId;
-const canRecall = member => Boolean(member.lostJob && (member.sessionId
-  || member.target === 'win-dsh' && member.lostJob.kind === 'ready'));
+const canRecall = member => Boolean(member.lostJob && (member.sessionId || member.lostJob.kind === 'ready' || member.lostJob.replacing));
 
 export function mentionedMembers(text, members, author) {
   const order = [...members].sort((a, b) => b.name.length - a.name.length);
@@ -49,7 +48,7 @@ function publicRoom(room, viewer, full = false) {
     members: members.map(member => {
       const { id, name, role, target, model, thinking, workspacePath, sessionId, status, error, existing, ready } = member;
       return { id, name, role, target, model, thinking, workspacePath, ...(owner && { sessionId }), status, error, existing, ready,
-        recallAvailable: canRecall(member) };
+        recallAvailable: canRecall(member), needsSession: !sessionId };
     }),
     messages: visible };
 }
@@ -59,7 +58,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
   for (const room of rooms) {
     for (const member of room.members) {
       if (member.job?.stage === 'starting') {
-        if (member.target === 'win-dsh') member.lostJob = member.job;
+        member.lostJob = member.job;
         member.job = null;
         member.status = canRecall(member) ? 'unanswered' : 'failed';
         member.error = '会话创建时服务断开，请核对目标端。该次创建回执未知。';
@@ -375,6 +374,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       }
       if (room.state === 'running' && room.phase && room.phase !== 'discussion') continue;
       if (room.state === 'running' && room.backgroundStatus === 'pending' && !host(room).job) {
+        if (host(room).lostJob) continue;
         if (room.background) {
           room.backgroundStatus = 'ready';
           for (const member of room.members.filter(row => row.role !== 'host')) prepare(room, member, 'initial');
@@ -393,6 +393,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       if (room.state === 'closing' && !pending(room)) {
         const moderator = host(room);
         if (room.summary) await finish(room);
+        else if (moderator.lostJob?.kind === 'summary') continue;
         else if (room.summaryRequested || !moderator.sessionId) {
           room.state = 'failed';
           room.summaryError = moderator.error ?? '主持人未提供纪要';
@@ -574,12 +575,29 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         member.ready = null;
         room.phase = 'check';
         prepare(room, member, 'ready');
-      } else if (body.action === 'recall' && room.state === 'running') {
+      } else if (body.action === 'recall' && ['running', 'closing'].includes(room.state)) {
         const sender = room.members.find(member => sameSource(member, viewer));
         const member = room.members.find(row => row.id === body.memberId || row.name === body.memberId);
-        if ((!canManage(room, viewer) && sender?.role !== 'host') || !member || !recall(member)) {
+        if ((!canManage(room, viewer) && sender?.role !== 'host') || !member
+            || room.state === 'closing' && member.lostJob?.kind !== 'summary' || !recall(member)) {
           throw conflict('该成员当前没有可召回的派发');
         }
+      } else if (body.action === 'reinvite' && canManage(room, viewer) && ['running', 'closing'].includes(room.state)) {
+        const member = room.members.find(row => row.id === body.memberId);
+        const job = member?.lostJob;
+        if (!member?.sessionId || !job || member.job || !adapters[member.target]?.create
+            || room.state === 'closing' && job.kind !== 'summary') {
+          throw conflict('成员没有可以换会话重试的派发');
+        }
+        // This is a different destination. Keep the room and the question,
+        // but do not reuse the operation sent to the previous session.
+        member.sessionId = undefined;
+        member.existing = false;
+        member.lostJob = null;
+        member.error = null;
+        member.status = 'thinking';
+        member.job = { kind: job.kind, prompt: job.prompt, stage: 'ready', round: job.round, through: job.through, replacing: true,
+          deadline: clock() + resultDeadlineMs, operationId: op() };
       } else if (body.action === 'post') {
         const sender = room.members.find(member => sameSource(member, viewer));
         const author = sender?.role === 'host' ? sender.id : canManage(room, viewer) ? 'owner' : sender.id;

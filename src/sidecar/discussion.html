@@ -250,7 +250,8 @@ function renderRoom(value) {
     if (member.ready) row.append(node('div', '实际：' + member.ready.model + ' · ' + member.ready.thinking));
     if (member.error) row.append(node('div', member.error, 'muted'));
     if (member.recallAvailable && member.status === 'unanswered') {
-      row.append(button('召回', () => roomAction('recall', { memberId: member.id })));
+      row.append(button(member.needsSession ? '补建会话' : '召回', () => roomAction('recall', { memberId: member.id })));
+      if (!member.needsSession) row.append(button('换新会话并邀请', () => roomAction('reinvite', { memberId: member.id })));
     }
     if (value.state === 'running' && ['check', 'review', 'approve'].includes(value.phase) && member.sessionId
         && ['ready', 'replied', 'unanswered'].includes(member.status)) {

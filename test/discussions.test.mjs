@@ -237,8 +237,37 @@ test('unknown session creation is not automatically replayed after restart', asy
   const resumed = createDiscussions({ ...setup, previous: saved });
   await resumed.tick();
   assert.equal(native.calls.filter(row => row.target === 'cage-claude').length, 0);
-  assert.equal(saved.rooms[0].members[0].status, 'failed');
+  assert.equal(saved.rooms[0].members[0].status, 'unanswered');
+  const roomId = saved.rooms[0].id;
+  const member = (await resumed.action({ action: 'read', roomId })).room.members[0];
+  assert.equal(member.recallAvailable, true);
+  assert.equal(member.needsSession, true);
+  const originalOperation = saved.rooms[0].members[0].lostJob.operationId;
+  await resumed.action({ action: 'recall', roomId, memberId: member.id });
+  await resumed.tick();
+  assert.deepEqual(native.calls.filter(row => row.target === 'cage-claude').map(row => row.operationId), [originalOperation]);
   await resumed.close();
+});
+
+test('已绑定的成员可以换新会话，同时保留原轮问题和旧会话', async () => {
+  const native = fixture();
+  const old = { id: 'part', name: '小深', role: 'participant', target: 'win-dsh', sessionId: 'old-dsh', workspacePath: local,
+    status: 'unanswered', lostJob: { kind: 'followup', stage: 'observe', round: 2, through: 0,
+      operationId: 'retired-operation', prompt: '原轮问题' } };
+  native.sessions.set(old.sessionId, { sessionId: old.sessionId });
+  const roomId = 'reinvite-fixture';
+  const engine = createDiscussions({ adapters: native.adapters, directory: tmpdir(), save: async () => {}, previous: { rooms: [{
+    id: roomId, title: '保留房间', phase: 'discussion', state: 'running', round: 2, maxRounds: 5, maxMessages: 20, sequence: 0,
+    messages: [], members: [{ id: 'host', name: '主持', role: 'host', target: 'cage-claude', workspacePath: shared }, old]
+  }] } });
+  await engine.action({ action: 'reinvite', roomId, memberId: 'part' });
+  await engine.tick();
+  const { room } = await engine.action({ action: 'read', roomId });
+  assert.equal(room.members[1].sessionId, 'win-dsh-room');
+  assert.equal(native.sessions.has('old-dsh'), true);
+  assert.match(native.calls[0].prompt, /原轮问题/);
+  assert.notEqual(native.calls[0].operationId, 'retired-operation');
+  await engine.close();
 });
 
 test('isolated HTTP dashboard exposes authenticated discussion actions and Cage MCP', async t => {

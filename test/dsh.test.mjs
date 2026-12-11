@@ -12,7 +12,7 @@ const original = 'original-fixture';
 const activeExecution = original + ':20:7';
 const response = result => Response.json({ ok: true, result });
 
-function fixture(target, { auth = false, writes, createResponse } = {}) {
+function fixture(target, { auth = false, writes, createResponse, chat, inspected } = {}) {
   const id = target + '-host';
   const workspacePath = target === 'win-dsh' ? 'C:\\Fixture\\Team' : '/fixture/team';
   const expectedWorkspace = target === 'win-dsh' ? 'c:/fixture/team/' : '/fixture/team/';
@@ -45,12 +45,12 @@ function fixture(target, { auth = false, writes, createResponse } = {}) {
       hostId: id, nativeTaskId: row.nativeTaskId, workspacePath: row.workspacePath, title: row.title,
       state: row.nativeTaskId === original ? state : 'idle', independent: true,
       activeExecutionId: row.running ? activeExecution : null, deliveryModes: ['queue', 'steer', 'interrupt'],
-      messages: [{ role: 'assistant', completed: true, turnId: '6' }]
+      messages: inspected ?? [{ role: 'assistant', completed: true, turnId: '6' }]
     };
     if (action === 'inspect') return response(current);
     if (action === 'conversation') return response({
       ...current, nextCursor: input.cursor ? null : 'older',
-      messages: [
+      messages: chat ?? [
         { role: 'system', text: 'hidden system' },
         { role: 'assistant', phase: 'analysis', text: 'hidden reasoning' },
         { role: 'user', text: '[AGY_BRIDGE_OP:fixture-op]\nAuthorization: Bearer mockprivate', operationId: 'native-fixture' },
@@ -74,6 +74,19 @@ function fixture(target, { auth = false, writes, createResponse } = {}) {
     adapter, calls, workspacePath, expectedWorkspace, setState(value) { state = value; tasks[0].running = value !== 'idle'; }
   };
 }
+
+test('DSH 按相邻消息补齐派单轮次，并按 inspect 标记已完成回复', async () => {
+  const ready = { id: 'answer', role: 'assistant', text: 'READY', turnId: '1' };
+  const f = fixture('win-dsh', {
+    chat: [{ id: 'question', role: 'user', text: '[AGY_BRIDGE_OP:e8-live]\n请就绪', turnId: null }, ready,
+      { id: 'other', role: 'user', text: '另一轮', turnId: null }],
+    inspected: [{ ...ready, completed: true }]
+  });
+  const { messages } = await f.adapter.read(original, { limit: 20 });
+  assert.deepEqual(messages.map(m => [m.id, m.turnId, m.phase]), [
+    ['question', '1', undefined], ['answer', '1', 'final_answer'], ['other', null, undefined]
+  ]);
+});
 
 async function doctorFixture(timeouts = {}, errors = {}) {
   const env = {};

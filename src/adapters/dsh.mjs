@@ -212,11 +212,30 @@ export class DshAdapter {
     const seen = new Set();
     let nextCursor = cursor;
     let response;
+    let observedMessages;
     for (let page = 0; page < (turnId ? 12 : 1); page++) {
       response = await this.call('conversation', { ...identity, limit, ...(nextCursor && { cursor: nextCursor }) });
       this.checkSession(response, identity, false);
       if (!Array.isArray(response.messages)) throw invalid();
-      for (const message of response.messages.slice(-limit).reverse()) {
+      if (!observedMessages && response.messages.some(row => row?.role === 'assistant' && typeof row.turnId === 'string'
+          && typeof row.id === 'string' && row.completed === undefined && !row.phase)) {
+        const observed = await this.call('inspect', identity);
+        this.checkSession(observed, identity);
+        observedMessages = new Map((observed.messages ?? []).filter(row => typeof row?.id === 'string').map(row => [row.id, row]));
+      }
+      let nextAssistantTurn;
+      for (const raw of response.messages.slice(-limit).reverse()) {
+        let message = raw;
+        if (raw?.role === 'assistant') {
+          const observed = observedMessages?.get(raw.id);
+          nextAssistantTurn = raw.turnId;
+          if (observed?.turnId === raw.turnId && typeof observed?.completed === 'boolean') {
+            message = { ...raw, completed: raw.completed ?? observed.completed };
+          }
+        } else if (raw?.role === 'user') {
+          if (!raw.turnId && nextAssistantTurn) message = { ...raw, turnId: nextAssistantTurn };
+          nextAssistantTurn = undefined;
+        }
         if (includeTurnStatus && message?.role === 'assistant' && message.completed === true && typeof message.turnId === 'string') {
           completed.add(message.turnId);
         }
