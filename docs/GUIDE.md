@@ -1,0 +1,216 @@
+# Agent 指挥中心使用指南
+
+[返回项目首页](../README.md) · [独立看板](#独立看板) · [Codex 插件](#安装-codex-插件) · [Antigravity 插件](#安装-antigravity-插件) · [本机配置](#本机配置) · [MCP 工具](#工具) · [侧栏与体检](#侧栏与体检)
+
+## Windows 桌面会话联动
+
+DSH 桌面端使用 Better Sidebar 0.33.0 的原生右栏。先更新本机 17788 看板，再在 `plugins/dsh` 中用 `npm pack` 打包，使用 DSH 的 desktop 配置安装本地包。插件随会话打开单例标签，可以从侧栏的加号菜单重新打开。只允许 `dsh-app://app` 嵌入专用页面。普通看板仍拒绝嵌入。
+
+Codex 使用本地插件 **Agent 指挥中心**。在目标对话中打开插件的对话面板。每条对话有自己的面板实例，入口由用户打开，插件不会强制展开右栏。派单来源取自 Codex 调用的 `_meta.threadId`。缺少线程 ID 时只能查看，不能使用最近派单的会话代替。看板和讨论室打包成一个 MCP App 资源，面板通过本地 stdio 服务访问 17788，页面不持有看板令牌。
+
+这两个入口按会话 ID 筛选。填写首条消息后选择“创建并绑定”，或在目标卡片选择“派单并绑定到本对话”。看板先通过本机适配器核实来源 ID 和工作区，再派单。结果在来源空闲后回推，绑定信息不作为 MCP 身份凭证。没有首条消息时只创建。
+
+### 安装 Codex 插件
+
+先更新本机指挥中心。旧版不支持对话绑定，插件会提示先更新。在项目目录中将插件生成到一个专用的本地市场目录，保留该目录供后续更新。需要 Node.js 22.13 以上版本。
+
+~~~powershell
+npm run build:codex -- ..\..\tmp\command-center-market
+codex plugin marketplace add ..\..\tmp\command-center-market
+codex plugin add agent-command-center@command-center-local
+~~~
+
+在 Codex 插件列表确认已启用。验收时分别打开两条对话的面板，核对页头和“仅看当前对话”。选择测试会话派单，确认结果只回到发起线程。普通看板的“最近派单来源”不表示当前窗口。旧的 `--codex-link` 仅用于排查独立页面。
+
+### 101 的对话面板
+
+101 Web 版 DSH 在 Windows 通过原快捷方式打开，使用 `http://127.0.0.1:3081`。把 `plugins/dsh` 打包安装到 101 的 web 配置，已适配 Better Sidebar 0.28.2。面板只接受与入口匹配的父窗口，来源为 `101-dsh`。Windows 桌面版继续使用 `win-dsh`。
+
+101 Codex 通过 `npm run build:codex -- <市场目录> /home/<用户名>` 单独生成 Linux 安装包，随后在 101 本地注册市场和安装插件。它使用 DSH 自带的 Node.js，来源为 `101-codex`。
+
+经确认后，在 101 用户的 `~/.local/share/agent-command-center` 准备权限为 700 的目录。在 Windows 指挥中心配置的 `remote` 中增加 `panelHome`，值为该用户的绝对主目录。看板重启时通过已有的 `sshTarget` 连接，转发到 101 的私有 Unix 套接字。该账号能使用本机看板的操作权限。连接中断后每 15 秒重连，未配置时关闭此功能。101 两端可派单和收回执，讨论室成员范围保持不变。
+
+## 独立看板
+
+在源码目录或已安装的插件目录中运行以下任一命令。PowerShell 脚本在后台启动看板，可关闭启动终端。
+
+~~~powershell
+pwsh -File .\scripts\start-dashboard.ps1 -Open
+# 也可在当前终端前台运行
+node bin/dashboard.mjs --open
+node bin/dashboard.mjs --status
+node bin/dashboard.mjs --stop
+~~~
+
+讨论室只邀请本机成员。主持人可以沿用已有会话，其他成员使用专用会话。确认模型后，成员首轮独立作答，后续可以用 `@成员` 或 `@All` 追问。结束时可将纪要转成派单，派单目标也可以是远程会话。界面和部署说明见[指挥中心增强方案](roadmap/2026-12-11-指挥中心增强方案.md#e8-讨论室)。
+
+浏览器固定入口为 [127.0.0.1:17788](http://127.0.0.1:17788/?dashboard=1)。如需更换固定端口，在两个启动环境中设同一个 `AGENT_NATIVE_BRIDGE_PORT`。独立启动时也可传 `--port` 或 PowerShell 的 `-Port`。Antigravity 先启动时会同时提供固定入口。独立看板先启动时，随后打开的 Antigravity 辅栏通过本机代理共享现有状态。若此时停止独立实例，仍在运行的辅栏会接管固定端口。Antigravity 重启时，浏览器原地址可在服务就绪后刷新恢复。若固定端口被其他程序占用，辅栏会记录警告并使用宿主端口。
+
+两个入口共用每条执行会话的主会话记录。卡片显示发起时间最近、且已获受理的派单来源。默认浏览全部会话，开启「仅看当前对话」后，Antigravity 侧栏按宿主当前对话筛选，独立看板按最近一次已识别的发起对话筛选。
+
+「吉米尼 · Antigravity」从本机只读索引显示主会话的标题、工作区与更新时间，关闭 Antigravity 后也可查看。向吉米尼自动回推需要 Antigravity 在线。Cage 分组显示该桥接凭据可访问的托管或显式绑定会话。个人会话请在 Cage 工作台查看，工具审批也在原窗口完成。
+
+Windows 看板每分钟读取一次 agy-capsule 的本机额度快照。请在 agy-capsule 设置中开启「导出配额 JSON 供外部工具」，文件位于 `%USERPROFILE%\.gemini\config\agy-capsule\quota-export.json`。看板按原采样时间计算，超过 10 分钟或已重置的窗口不再显示。缺少快照时将鼠标移到额度格查看原因。看板不会为了查额度启动 AGY CLI，手动使用 CLI 和正常软件更新不受影响。
+
+从获授权的 Cage 会话或 Antigravity 对话派单后，完成、失败、中断和待审批提醒回到发起方。Cage 发起会话忙时，回推按派单顺序排队。回推和讨论室消息不占用主动派单的 5 小时限额。审批请在出现请求的原生窗口处理。
+
+如需把看板放到 Cage 窗口旁边，在 Edge 的「更多工具 → 应用」选「将此站点安装为应用」，或在 Chrome 的「投放、保存和分享」选「将网页安装为应用」。详细配置见 [多端使用指南](MULTI-MACHINE.md)。
+
+## 离线验收
+
+在项目目录用 Node.js 22.13 或更高版本运行。首次准备依赖需要 npm registry 或事先缓存的 ws 包。
+
+~~~powershell
+npm ci --ignore-scripts
+npm test
+~~~
+
+测试使用模拟的 Windows 管道、101 桌面管道和 Daemon WebSocket，并覆盖 MCP stdio、DSH Bridge 认证、Server酱请求、Sidecar 状态及 Markdown 渲染。
+
+## 安装 Antigravity 插件
+
+1. 在 Windows、macOS 或 Linux 执行 `npx -y github:sunjie19881012/agent-native-bridge`。本地检出也可用 `node bin/install.mjs` 或 PowerShell 7 的 `pwsh -File .\scripts\install.ps1`。默认写入 `~/.gemini/config/plugins/agent-native-bridge`，Antigravity 从 `mcp_config.json` 启动 stdio Server，Sidecar 提供「Agent指挥中心」侧栏。
+2. Windows 本机与 101 均支持免 Hook 自动发现：Windows 直接扫描活动 `\\.\pipe\codex-app-tools-*` 管道与最新 rollout 会话，重载 Antigravity 后即可开箱即用。
+3. **可选（多窗口固定提示）**：若同时开启多个 Codex 桌面窗口并希望按窗口写提示文件，可执行 `pwsh -File .\scripts\install-codex-hook.ps1`（合并用户级 `hooks.json` 并自动备份，用 `-Action Uninstall` 卸载），然后在 Codex 桌面端启用并信任该 Hook 即可写入 `win-codex-pipe.json`（若指向旧管道会自动回退到活动管道）。
+4. 重载 Antigravity 后，可在右侧边栏「Agent指挥中心」或通过 `bridge_list`、`bridge_status`、`bridge_read` 查看会话。真机派发与中断只使用用户指定的专用测试会话。
+
+Codex 用户级 Hook 的文件路径和信任流程见 [Codex Hooks 文档](https://developers.openai.com/codex/hooks)。
+
+安装器支持 `--dir <path>`，也可用 `ANTIGRAVITY_PLUGIN_DIR` 设置目标目录。`--dry-run` 预览，`--skip-npm` 跳过依赖安装，`--uninstall` 卸载插件。升级和卸载保留 `~/.gemini/config/agent-native-bridge/` 下的配置和偏好。
+
+## 本机配置
+
+状态目录默认是 `%USERPROFILE%\.gemini\config\agent-native-bridge`。`AGENT_NATIVE_BRIDGE_HOME` 优先，兼容旧的 `AGY_NATIVE_BRIDGE_HOME`。Hook、MCP 和 Sidecar 需使用同一目录。首次安装时，默认新状态目录缺失才会从旧目录复制 `config.json`、`prefs.json` 和 `preferences.json`。旧插件和旧状态目录可用于回滚。
+
+下面列出可覆盖的字段。`workspaces` 用于固定指定会话的工作区。
+
+~~~json
+{
+  "win": {
+    "sessionsRoot": "C:/Users/YourWindowsUser/.codex/sessions",
+    "requestTimeoutMs": 15000
+  },
+  "remote": {
+    "sshTarget": "codex-101",
+    "transport": "desktop-pipe",
+    "requestTimeoutMs": 15000
+  },
+  "workspaces": {
+    "win-codex": {},
+    "101-codex": {}
+  }
+}
+~~~
+
+下文的 101 指远程 Linux 主机。示例使用 SSH 别名 `codex-101`，按实际环境修改 `remote.sshTarget`。
+
+Windows 的 `sessionsRoot` 默认取 `CODEX_HOME` 下的 `sessions`，省略 `CODEX_HOME` 时取用户目录下的 `.codex/sessions`。可选填写 `win.callerThreadId` 指定固定调用会话 UUID；未填写且无 `win-codex-pipe.json` 时，自动扫描 `\\.\pipe\codex-app-tools-*` 与 `sessionsRoot` 下最新 `rollout-*.jsonl` 提取会话 UUID。
+
+101 需要免密 OpenSSH 和已信任的主机密钥。`sshTarget` 可填 `~/.ssh/config` 中的主机别名。可用 `remote.nodeBin` 指定 Node 的绝对路径。省略时先查非交互 SSH 的 `PATH`，再从 `~/.nvm/versions/node` 中选取最新可运行版本。默认用 101 的最新 rollout 文件名取真实会话 UUID 来查询会话列表和额度，也可把 101 上已存在的会话 UUID 填入 `remote.callerThreadId`。
+
+省略 remote.transport 或设为 desktop-pipe 时，SSH 从 /tmp/codex-app-tools-当前用户UID/ 中按修改时间降序选用第一个能连接的 .sock。也可以用 remote.socketPath 固定桌面管道绝对路径。连接失败时直接报告，只有无桌面服务器显式设置 remote.transport 为 daemon 才连接 Daemon。旧配置若留有 app-server-control.sock，切到桌面模式时请移除 remote.socketPath，使其自动发现桌面管道。
+
+显式 daemon 模式下，remote.socketPath 默认取 /home/user/.codex/app-server-control/app-server-control.sock。
+
+### Cage Claude
+
+Windows 需要能通过 WSL 访问已更新并解锁的 Super-Cage。`cage.cage-claude` 是可选配置。凭据由 Cage 工作台所有者按项目签发，只授予对应项目的桥接托管会话访问权。留空或省略 `cage` 时无需 WSL。
+
+多个项目可填在 `cage.cage-claude.workspaces` 中。键是 WSL 项目绝对路径，值是该项目的专用凭据 JSON 绝对路径。原有的 `workspacePath` 和 `credentialPath` 配置仍可使用，也可和 `workspaces` 一起写。
+
+```json
+{
+  "cage": {
+    "cage-claude": {
+      "workspaces": {
+        "/home/user/projects/alpha": "/home/user/.config/cage/alpha-bridge.json",
+        "/home/user/projects/beta": "/home/user/.config/cage/beta-bridge.json"
+      }
+    }
+  }
+}
+```
+
+在 Cage 控制端的配置目录中，`bridge-native-mcp-workspace` 每行登记一个项目绝对路径，沿用原有私有文件权限。已登记项目的新建和重开会话会加载项目 `.mcp.json`，支持默认 stdio、HTTP 和 SSE。`native-bridge` 由 Cage 注入，以便任务结果返回发起派单的原会话。
+
+- `wslDistro` 可指定发行版。省略时使用 WSL 默认发行版。
+- `cageBin` 默认 `/home/jay/.claude-cage-wsl/bin/cage`。单次请求超时默认 20 秒。
+- `maxSendsPer5h` 限制主动派单，默认 10 次，可设置 1 至 200。自动回推单独排队，发送编号仍保存在本机状态目录的 `cage-dispatch.sqlite` 中用于去重。
+- 回执丢失后，指挥中心先用原请求编号核对投递状态。确认未送达时按退避时间重试，仍无法确认时在卡片上保留提示。「刷新」和「重置 Cage 限额」都可以再次核对，「重置 Cage 限额」同时清空主动派单的 5 小时计数。
+- 未知回执的底层错误码和请求编号写入 Sidecar 日志，并在同一 SQLite 文件的 `receipt_events` 表保留最近 256 条。
+- `killSwitchPath` 可指向 Windows 或 WSL 的绝对路径。文件存在时阻止桥接写操作。
+- `approvalTimeoutMs` 默认 15 分钟。超时提醒一次并停止该轮的高频详情轮询和自动跟进。
+
+配置模板见 [config.example.json](../configs/config.example.json)。启用步骤见 [办公室与家里电脑配置](MULTI-MACHINE.md)。
+
+## 工具
+
+| 工具 | 使用方法 |
+|---|---|
+| bridge_list | target 省略时返回全部已启用目标。单端默认 30 条。缓存有效期为两个心跳周期，最多 10 分钟。fresh=true 强制实探。实探失败时若回显旧列表，结果带 stale=true 和 cacheAgeMs。 |
+| bridge_status | 传 target 和 sessionId，实时查看状态、当前轮次、待审批标记和工作区。有可用的额度缓存时附带 rateLimits。 |
+| bridge_read | 传 target 和 sessionId，默认读取最近 3 条公开消息，上限 20 条及 24,000 个字符。用 nextCursor 继续，pageTruncated 表示本页内容存在裁剪。 |
+| bridge_send | 必填 expectedWorkspace。默认使用 queue 模式。看板队列可用时，忙碌会话的任务会排队，空闲后依次投递。未接入队列时，忙碌会话可返回 not_sent / queue_waiting_for_idle。Windows 和 101 默认桌面管道回传 beforeTurnId。显式 daemon 模式的 steer 绑定当前轮次，成功后返回 turnId。 |
+| bridge_interrupt | 必填 expectedWorkspace 和 expectedTurnId。显式 daemon 模式能停止仍处于 active 且匹配的轮次。Windows 和 101 默认桌面管道返回 delivery_mode_unsupported。 |
+| bridge_create | 传 target、workspacePath 和 title，可选 prompt。桌面 Codex 需要唯一匹配的本地项目，部分版本要求首条消息。DSH 需要同工作区已有会话。新建后在原窗口核对模型、思考强度和审批策略。 |
+
+目标为 `win-codex`、`101-codex` 以及已配置的 `win-dsh`、`101-dsh`、`cage-claude`、`win-antigravity`。默认列表包含全部已启用目标。显式调用未配置的可选目标会返回 `DSH_NOT_CONFIGURED` 或 `CAGE_NOT_CONFIGURED`。
+
+Cage 新建会话可省略首条消息，可指定启动模型和思考强度。向已有 Cage 会话派单时沿用原设置。`receipt` 的 `accepted`、`received` 和 `completed` 分别表示 Cage 已受理、消息已进入原会话、该轮已结束。`waiting_approval` 交给用户在 Cage 网页处理。收到 `unknown` 时用 `bridge_read` 核对 `operationId` 或 `requestId`。
+
+`bridge_create` 和 `bridge_send` 支持可选的 `thinking`、`model`。桌面 Codex 仅在显式提供且客户端支持时传入相应参数。Antigravity 的可选值取决于 ACP 会话提供的选项。
+
+派发返回 unknown 时保留 operationId，用 bridge_read 在同一会话的用户消息中查找 [AGY_BRIDGE_OP:operationId]。显式 daemon 模式的历史若提供 clientId，会映射为 operationId。该模式也可在项目目录用以下只读命令核对：
+
+~~~powershell
+@'
+import { RemoteCodex } from './src/adapters/remote-codex.mjs';
+import { readConfig } from './src/shared/config.mjs';
+const [sessionId, operationId] = process.argv.slice(2);
+console.log(await new RemoteCodex(await readConfig()).reconcile(sessionId, operationId));
+'@ | node --input-type=module - '专用测试会话的 ID' '派发返回的 operationId'
+~~~
+
+reconcile 只在原生用户消息中查找完全相同的 clientId。历史未命中仍属于 unknown，请在原窗口确认。派发超时和中途断开均只提交一次。
+
+`101-codex` 派发可传 `notifyOnFinish: true`。收到原生 `accepted` 后，插件在 101 后台启动一次性只读守望。`notifyWatcher` 单独报告启动结果，派发回执仍然有效。守望读取 101 本机的 Server酱 SendKey。多机配置、微信提醒和 DSH 排错见 [办公室与家里电脑配置](MULTI-MACHINE.md)。
+
+## 主会话与回推
+
+派单受理后，执行会话卡片显示发起方。新建会话时，首条消息获受理且能识别发起方时才登记主会话。直接在原生窗口交办的轮次照常监控，回推只处理能通过轮次 ID 或派单编号核对的轮次。
+
+待审批提醒每轮一次。完成、失败或中断时，Sidecar 按原生轮次读取脱敏的公开问答（含引用最多 4,000 字符），把回执送给发起该轮的对话。后来的派单更新卡片归属，先前的轮次继续回给原发起方。工具参数 `autoReadOnFinish: false` 可关闭本轮回推。待跟踪轮次保留 24 小时，超时后卡片提示到原会话查看。无法确认回推回执时，在原生会话按操作编号核对。
+
+升级到 0.1.1 时，旧版手动绑定、预绑定和手动自动读取偏好会在加载时清理一次。星标、隐藏、主题及已登记的派单归属继续保留。后续由实际派单登记主会话。
+
+常驻 Antigravity MCP 优先使用宿主提供的对话 ID。缺少该字段时，借助运行中的对话或最近报到的侧栏识别。存在多个候选而无法确定发起方时，继续跟踪执行状态。多会话接力由独立模块负责。
+
+## Linux 本地接力
+
+在同一 Linux 主机上可从命令行串联实现与评审会话。接力使用本机 Unix Socket，按返工次数、单轮时限和总时限停止，微信通知可选。配置与运行见 [本地双会话接力](LOCAL-RELAY.md)，与中心化协作服务的适用范围见 [平台分工](PLATFORM-BOUNDARY.md)。
+
+## 侧栏与体检
+
+顶栏铃铛右侧的主题按钮支持跟随系统、深色和浅色，默认跟随系统。主题保存在本机侧栏偏好中，重新打开时先使用本地缓存，随后与 Sidecar 同步。
+
+重载 Antigravity 后，在辅助侧栏打开「Agent指挥中心」。侧栏监控刚派发的任务、`workspaces` 中固定的会话、当前活动会话和星标会话。已配置多个目标端时，可通过 Tab 筛选。仅看当前对话时直接展示跨端配对会话。
+
+常规列表显示其他主会话下的执行会话。可以按标题、工作区路径或 `sessionId` 模糊搜索。每端直接展示 8 条近期会话，可复制引用或展开。其余会话可打开「更多近期会话」查看。
+
+点「+ 新建」后选择目标和工作区。Codex 需要首条消息，可显式指定思考强度。DSH 的首条消息可留空。顶栏在 Codex Tab 显示配额和重置时间，在 DSH Tab 显示北京时间峰谷价和账本或余额。已配置 DSH 时，后台按需刷新余额，失败时保留本地账本。
+
+历史目录中未打开加载的会话显示为「未加载」，已派发待核对的任务显示为「待确认」。卡片支持：
+- **星标**：收藏置顶并纳入心跳长期盯梢；
+- **隐藏 / 恢复显示**：纯本地软隐藏（保存在 `prefs.json`），点隐藏后可在该端底部的「已隐藏」抽屉随时点「恢复显示」放回；
+- **引用**：左键复制引用 JSON，包含 `target`、`sessionId`、`expectedWorkspace`，有当前轮次时附带 `expectedTurnId`。右键复制自然语言提示词开头，粘贴到对话框后可继续补充需求。
+- **读会话**：按需拉取最近一轮的公开问答，展开后可点「收起内容」。终态卡片的「新回复」在已读或超过 15 分钟后清除。审批始终显示「等待原窗口审批」。侧栏支持标题、列表、引用、代码、表格和 HTTP(S) 链接等 Markdown 内容，原始 HTML 按文字显示。
+
+心跳空闲时每 5 分钟同步，运行或等待审批时每 30 秒同步，窗口或侧栏激活强制 15 秒防抖，同一台主机连续两次不可达后自动退避到 10 分钟。暂停心跳时仍可手动刷新，桌面通知默认关闭。
+
+每个 MCP 进程在 60 秒内拦截对同一目标、同一会话、同一正文的重复提交。明确返回 `not_sent` 的尝试可按原因修正后再次提交。回执未知时先查原会话。
+
+在项目目录运行以下只读体检命令，检查 Node.js、Windows 桌面管道、101 SSH 与桌面管道及 MCP stdio 握手：
+
+~~~powershell
+pwsh -File .\scripts\doctor.ps1
+~~~
