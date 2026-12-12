@@ -185,6 +185,92 @@ test('discussion isolates round one, resumes durable member turns and closes wit
   await engine.close();
 });
 
+function discussionAtRound(round) {
+  const native = fixture();
+  const room = { id: 'mentions', title: '点名追问', state: 'running', phase: 'discussion',
+    round, sentRound: round, maxRounds: 20, maxMessages: 60, sequence: 9, eventSequence: 9, messages: [],
+    members: members.map((member, index) => {
+      const sessionId = member.target + '-room';
+      native.sessions.set(sessionId, { sessionId, workspacePath: member.workspacePath, state: 'idle' });
+      return { ...member, id: 'm' + index, sessionId, seen: 9, status: 'replied' };
+    }) };
+  const options = { adapters: native.adapters, directory: tmpdir(), save: async () => {},
+    dispatch: (member, job) => native.adapters[member.target].send({ sessionId: member.sessionId, ...job }) };
+  return { ...native, room, engine: createDiscussions({ ...options, previous: { rooms: [room] } }), options };
+}
+
+test('第 5 轮主持人点名主力立即触发下一轮，答复回到主持人，未点名的参与方不被唤醒', async () => {
+  const { room, engine, calls, finish, adapters } = discussionAtRound(5);
+  const [host, lead] = room.members;
+  const receipt = await adapters[host.target].send({ sessionId: host.sessionId, operationId: 'round-five', prompt: '请主持' });
+  host.job = { ...receipt, stage: 'observe', kind: 'followup', round: 5, through: 9 };
+  finish(host.target, '@约翰 请补充工具和工期。');
+  await engine.tick();
+  await engine.tick();
+  assert.deepEqual(calls.slice(1).map(call => call.target), [lead.target]);
+  assert.match(calls[1].prompt, /第 6 轮[\s\S]*@约翰 请补充工具和工期/);
+  finish(lead.target, '工具和工期已核实。');
+  await engine.tick();
+  await engine.tick();
+  assert.deepEqual(calls.slice(1).map(call => call.target), [lead.target, host.target]);
+  assert.match(calls[2].prompt, /工具和工期已核实/);
+  assert.deepEqual(room.messages.map(row => [row.author, row.round]), [[host.id, 5], [lead.id, 6]]);
+});
+
+test('主持人主动点名全员时排除自己，主力忙时的追问在恢复后只派一次', async () => {
+  const { room, engine, calls, finish, options } = discussionAtRound(3);
+  const [host, lead, participant] = room.members;
+  const post = message => engine.action({ action: 'post', roomId: room.id, message }, host);
+  await post('@All @约翰 请分别回答');
+  await engine.tick();
+  assert.deepEqual(calls.map(call => call.target), [lead.target, participant.target]);
+  await post('@约翰 再补充一个例子');
+  await engine.tick();
+  assert.equal(calls.length, 2);
+  const restored = createDiscussions({ ...options, previous: structuredClone({ rooms: [room] }) });
+  finish(lead.target, '[无需补充]');
+  finish(participant.target, '[无需补充]');
+  await restored.tick();
+  await restored.tick();
+  await restored.tick();
+  assert.deepEqual(calls.slice(2).map(call => call.target), [lead.target]);
+  assert.match(calls[2].prompt, /再补充一个例子/);
+});
+
+test('老板点名未回应的主力仅召回原任务，不再叠加一次旁听派发', async () => {
+  const { room, engine, calls, finish, adapters } = discussionAtRound(4);
+  const [host, lead] = room.members;
+  const receipt = await adapters[lead.target].send({ sessionId: lead.sessionId, operationId: 'late', prompt: '原问题' });
+  lead.lostJob = { ...receipt, kind: 'followup', round: 4, through: 9, prompt: '原问题' };
+  await engine.action({ action: 'post', roomId: room.id, message: '@约翰' });
+  finish(lead.target, '迟到的回复');
+  await engine.tick();
+  finish(host.target, '[无需补充]');
+  await engine.tick();
+  await engine.tick();
+  assert.deepEqual(calls.map(call => call.target), [lead.target, host.target]);
+  assert.equal(room.messages.at(-1).content, '迟到的回复');
+});
+
+test('首轮点名等所有成员独立交卷后送达，直接点名和自动旁听合并为一次', async () => {
+  const { room, engine, calls, finish, adapters } = discussionAtRound(1);
+  const [host, lead, participant] = room.members;
+  for (const member of room.members) {
+    const result = await adapters[member.target].send({ sessionId: member.sessionId, operationId: member.id, prompt: '独立作答' });
+    member.job = { ...result, kind: 'initial', stage: 'observe', round: 1, through: 9 };
+  }
+  finish(host.target, '@约翰 @小深 请核对假设');
+  finish(participant.target, '独立回答');
+  await engine.tick();
+  await engine.tick();
+  assert.equal(calls.length, 3);
+  finish(lead.target, '另一份独立回答');
+  await engine.tick();
+  await engine.tick();
+  assert.deepEqual(calls.slice(3).map(call => call.target), [host.target, lead.target, participant.target]);
+  assert.match(calls[5].prompt, /第 2 轮[\s\S]*请核对假设/);
+});
+
 test('recall correlates late answers, retries the same question and deduplicates the operation', async () => {
   const native = fixture();
   let saved;

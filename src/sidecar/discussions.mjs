@@ -87,19 +87,21 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     const message = { id: randomUUID(), at: clock(), author, content, attachments, to, round, kind, sequence: ++room.sequence };
     room.messages.push(message);
     touch(room);
-    if (event && room.state === 'running' && (author === 'owner' || author === host(room).id)) for (const id of to) {
-      const member = room.members.find(row => row.id === id);
-      if (member && !member.job && canRecall(member)) recall(member);
-    }
-    if (event && room.state === 'running' && room.round > 1) {
+    if (event && room.state === 'running') {
+      const hostId = host(room).id;
       for (const id of to) {
         const member = room.members.find(row => row.id === id);
-        if (member?.role === 'participant' && member.sessionId && !member.lostJob) member.trigger = true;
+        if (member.lostJob) {
+          if (author === 'owner' || author === hostId) recall(member);
+          continue;
+        }
+        // Explicit mentions bypass observer batching. tick waits for round one and any in-flight reply.
+        if (member.sessionId) member.trigger = true;
       }
-      const hostId = host(room).id;
-      if (author === 'owner' || to.includes(hostId) || room.lastHostMessage > 0
-          && room.messages.find(row => row.sequence === room.lastHostMessage)?.to.includes(author)
-          || room.sequence - room.eventSequence >= 3) observers(room, author);
+      const repliesToHost = room.lastHostMessage > 0
+        && room.messages.find(row => row.sequence === room.lastHostMessage)?.to.includes(author);
+      if (room.round > 1 && (author === 'owner' || to.includes(hostId) || repliesToHost
+          || room.sequence - room.eventSequence >= 3)) observers(room, author);
     }
     if (author === host(room).id) {
       room.lastHostMessage = message.sequence;
@@ -111,7 +113,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
   function observers(room, author) {
     room.eventSequence = room.sequence;
     for (const member of room.members) {
-      if (member.id !== author && member.role !== 'participant' && member.sessionId) member.trigger = true;
+      if (member.id !== author && member.role !== 'participant' && member.sessionId && !member.lostJob) member.trigger = true;
     }
   }
 
@@ -164,7 +166,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       return;
     }
     if (room.messages.length < room.maxMessages) {
-      append(room, member.id, text, [], { round: job.round, event: job.kind !== 'initial' });
+      append(room, member.id, text, [], { round: job.round });
     }
   }
 
@@ -411,13 +413,12 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         }
       }
       if (room.state === 'running' && room.round > 1) {
-        const roundReady = !pending(room);
-        if (roundReady && room.sentRound === room.round) {
+        const chosen = room.members.filter(member => member.trigger && !member.job && !member.lostJob && member.sessionId);
+        if (!pending(room) && room.sentRound === room.round) {
           if (room.round >= room.maxRounds) startClosing(room);
-          else if (room.members.some(member => member.trigger)) room.round++;
+          else if (chosen.length) room.round++;
         }
-        const chosen = room.state === 'running' ? room.members.filter(member => member.trigger && !member.job && member.sessionId) : [];
-        if (chosen.length) {
+        if (room.state === 'running' && chosen.length) {
           room.sentRound = room.round;
           for (const member of chosen) prepare(room, member, 'followup');
           await persist();
