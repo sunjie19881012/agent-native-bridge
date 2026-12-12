@@ -42,6 +42,8 @@ test('Codex 本地市场包含线程入口、内置看板和讨论室，面板�
   assert.equal(resource.mimeType, 'text/html;profile=mcp-app');
   assert.match(resource.text, /function dashboardView/);
   assert.match(resource.text, /function discussionView/);
+  assert.equal(resource.text.match(/function renderMarkdown\(text\)/g)?.length, 2);
+  assert.doesNotMatch(resource.text, /INCLUDE shared Markdown/);
   assert.doesNotMatch(resource.text, /<iframe|http:\/\/127\.0\.0\.1:17788/);
   assert.deepEqual(resource._meta.ui.csp.connectDomains, []);
 });

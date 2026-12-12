@@ -24,7 +24,8 @@ const canRecall = member => Boolean(member.lostJob && (member.sessionId || membe
 export function mentionedMembers(text, members, author) {
   const order = [...members].sort((a, b) => b.name.length - a.name.length);
   const tokens = new Set();
-  for (const match of text.matchAll(/(?<![a-z0-9._%+-])[@＠]([^\s，。；、：！？」）),;:!?]+)/giu)) {
+  const plain = text.replace(/(\*{1,2})([@＠][^*\s]+)\1/gu, '$2');
+  for (const match of plain.matchAll(/(?<![a-z0-9._%+-])[@＠]([^\s，。；、：！？」）),;:!?]+)/giu)) {
     const name = match[1].replace(/[.]+$/, '');
     if (name.toLowerCase() === 'all') for (const member of order) tokens.add(member.id);
     else {

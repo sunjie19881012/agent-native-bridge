@@ -83,6 +83,28 @@ a { color: var(--accent); }
 .role-host .bubble { background: #eef6f0; border-color: #cfe5d6; }
 .role-owner .bubble { background: var(--owner); border-color: var(--owner); color: #fff; max-width: 82%; }
 .role-owner .bubble small { color: #c9d1dd; }
+.message { min-width: 0; max-width: 100%; margin: 6px 0; line-height: 1.65; overflow-wrap: anywhere;
+  --md-line: #1f243029; --md-fill: #1f24300a; }
+.role-owner .message { --md-line: #ffffff47; --md-fill: #ffffff14; --accent: #a9d5ff; }
+.message :is(p, ul, ol, pre, blockquote, .md-table) { margin: .6em 0; }
+.message :is(h1,h2,h3,h4,h5,h6) { font-size: 1.07em; line-height: 1.45; margin: 1em 0 .36em; }
+.message :is(h1,h2) { font-size: 1.16em; }
+.message :is(ul,ol) { padding-inline-start: 1.65em; }
+.message li + li { margin-top: .22em; }
+.message blockquote { padding: .3em .75em; border-left: 3px solid var(--accent); background: var(--md-fill); }
+.message hr { border: 0; border-top: 1px solid var(--md-line); margin: .9em 0; }
+.message a { color: var(--accent); text-decoration: underline; }
+.message code { font: .93em Consolas, monospace; background: var(--md-fill); padding: .1em .28em; border-radius: 4px; }
+.message pre, .md-table { max-width: 100%; overflow-x: auto; border: 1px solid var(--md-line); border-radius: 7px; }
+.message pre { padding: 9px 12px; background: var(--md-fill); }
+.message pre code { padding: 0; background: none; white-space: pre; }
+.md-table table { width: 100%; border-spacing: 0; font-size: .96em; }
+.md-table :is(th,td) { padding: 6px 9px; text-align: left; vertical-align: top; min-width: 6em; }
+.md-table th { background: var(--md-fill); }
+.md-table td { border-top: 1px solid var(--md-line); }
+.md-table :is(th,td) + :is(th,td) { border-left: 1px solid var(--md-line); }
+.message > :first-child { margin-top: 0; }
+.message > :last-child { margin-bottom: 0; }
 .message-head { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
 .reference { display: inline-block; border-radius: 6px; padding: 2px 7px; max-width: 100%; overflow-wrap: anywhere;
   background: #f1f3f6; color: #4a5160; font: 12px/1.5 ui-monospace, monospace; }
@@ -375,6 +397,7 @@ function topicWithReferences(topic) {
   return { text: text.trim(), references };
 }
 
+// INCLUDE shared Markdown
 function messageRow({ name, role, text, kind, time, attachments = [], to = [] }) {
   const row = node('article', undefined, 'message-row role-' + role);
   const bubble = node('div', undefined, 'bubble');
@@ -383,7 +406,7 @@ function messageRow({ name, role, text, kind, time, attachments = [], to = [] })
   if (kind || roleNames[role] && role !== 'owner') heading.append(chip(kind || roleNames[role]));
   if (time) heading.append(node('small', new Date(time).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })));
   bubble.append(heading);
-  if (text) bubble.append(node('p', text, 'pre'));
+  if (text) bubble.append(renderMarkdown(text));
   if (to.length) bubble.append(node('small', to.join(' ')));
   showAttachments(bubble, attachments);
   row.append(avatar(name), bubble);
@@ -479,7 +502,7 @@ function renderMembers(value) {
 function renderMinutes(where, value) {
   const hostId = value.members.find(member => member.role === 'host')?.id;
   const note = value.summary ?? value.hostNote ?? value.messages.findLast(message => message.author === hostId && message.round > 1)?.content;
-  where.append(node('p', note ?? '暂无纪要', 'pre'));
+  where.append(note ? renderMarkdown(note) : node('p', '暂无纪要', 'muted'));
   if (value.summaryPath || value.summaryError) {
     where.append(node('small', value.summaryPath ?? readableError(value.summaryError), 'pre'));
   }

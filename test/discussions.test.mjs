@@ -67,6 +67,8 @@ test('mention parsing excludes senders, recognizes Chinese punctuation and avoid
   const names = members.map((member, index) => ({ ...member, id: String(index) }));
   assert.deepEqual(mentionedMembers('请@约翰，foo@克小姐 @小深。', names, '2'), ['1']);
   assert.deepEqual(mentionedMembers('＠All', names, '1'), ['0', '2']);
+  assert.deepEqual(mentionedMembers('- **@约翰**：补充一下\n- *＠小深*：核实', names, '0'), ['1', '2']);
+  assert.deepEqual(mentionedMembers('**@All**，请确认', names, '1'), ['0', '2']);
   assert.deepEqual(mentionedMembers('请 @大肥鱼 看一下', [{ id: 'legacy', name: 'Windows-DSH', target: 'win-dsh' }]), ['legacy']);
 });
 
@@ -204,11 +206,11 @@ test('第 5 轮主持人点名主力立即触发下一轮，答复回到主持�
   const [host, lead] = room.members;
   const receipt = await adapters[host.target].send({ sessionId: host.sessionId, operationId: 'round-five', prompt: '请主持' });
   host.job = { ...receipt, stage: 'observe', kind: 'followup', round: 5, through: 9 };
-  finish(host.target, '@约翰 请补充工具和工期。');
+  finish(host.target, '**@约翰**：请补充工具和工期。');
   await engine.tick();
   await engine.tick();
   assert.deepEqual(calls.slice(1).map(call => call.target), [lead.target]);
-  assert.match(calls[1].prompt, /第 6 轮[\s\S]*@约翰 请补充工具和工期/);
+  assert.match(calls[1].prompt, /第 6 轮[\s\S]*\*\*@约翰\*\*：请补充工具和工期/);
   finish(lead.target, '工具和工期已核实。');
   await engine.tick();
   await engine.tick();
@@ -391,6 +393,9 @@ test('isolated HTTP dashboard exposes authenticated discussion actions and Cage 
     headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body) });
   assert.match(await fetch(url + '/?dashboard=1').then(res => res.text()), /open-discussions/);
   const html = await fetch(url + '/discussion.html?dashboard=1').then(res => res.text());
+  assert.match(html, /function renderMarkdown\(text\)/);
+  assert.match(html, /bubble.append\(renderMarkdown\(text\)\)/);
+  assert.match(html, /where.append\(note \? renderMarkdown\(note\)/);
   assert.match(html, /创建并开始/);
   assert.doesNotMatch(html, /额度预算/);
   const script = html.match(/<script type="module">([\s\S]+?)<\/script>/)[1];

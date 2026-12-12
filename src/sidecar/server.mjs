@@ -23,6 +23,7 @@ import { cageAutoReadSources, cageReturnOperation, cageUnknownPrefix, createAuto
 import { listRunningConversations, readConversationInfo } from './conversation-title.mjs';
 import { createDispatchQueue } from './dispatch-queue.mjs';
 import { createDiscussions, discussionTargets } from './discussions.mjs';
+import { discussionPage } from './discussion-page.mjs';
 import { gitDispatchSummary, gitRunner } from './git-summary.mjs';
 import { reviewDispatch } from './review-dispatch.mjs';
 import { createHeartbeat } from './heartbeat.mjs';
@@ -113,10 +114,11 @@ export async function startSidecar({
   remove = unlink, listen = server => server.listen({ host: '127.0.0.1', port })
 } = {}) {
   const load = name => read(name, { directory });
-  const [previous, savedPrefs, ui, savedQueue, savedDiscussions, discussionUi] = await Promise.all([
+  const [previous, savedPrefs, ui, savedQueue, savedDiscussions, discussionTemplate] = await Promise.all([
     load('state.json'), load('prefs.json').then(value => value ?? load('preferences.json')), readFile(uiPath, 'utf8'),
     load('dispatch-queue.json'), load('discussions.json'), readFile(new URL('./discussion.html', import.meta.url), 'utf8')
   ]);
+  const discussionUi = discussionPage(ui, discussionTemplate);
   const targets = [...bridgeTargets, ...optionalTargets.filter(target => adapters[target])];
   const cage = adapters['cage-claude'];
   const hasDsh = targets.some(target => dshTargets.includes(target));

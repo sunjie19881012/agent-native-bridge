@@ -442,6 +442,7 @@
     toggle.replaceChildren(svg);
   }
 
+  // BEGIN shared Markdown
   function el(tag, className, text) {
     const node = document.createElement(tag);
     if (className) node.className = className;
@@ -477,7 +478,7 @@
   function renderMarkdown(text) {
     const content = el('div', 'message');
     const lines = text.replace(/\r\n?/g, '\n').split('\n');
-    const heading = /^(#{1,4})\s+(.+)$/;
+    const heading = /^(#{1,6})\s+(.+)$/;
     const fence = /^(`{3,})[\w+.#-]*\s*$/;
     const list = /^([-*]|\d+\.)\s+(.+)$/;
     const rule = /^-{3,}$/;
@@ -567,6 +568,8 @@
     }
     return content;
   }
+
+  // END shared Markdown
 
   async function request(path, body, extraHeaders) {
     if (nativePanel) return nativePanel.request(path, body);
