@@ -1,12 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">
-  <defs>
-    <linearGradient id="nbBridgeGrad" x1="3" y1="20" x2="21" y2="4" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#2dd4bf"/>
-      <stop offset="100%" stop-color="#60a5fa"/>
-    </linearGradient>
-  </defs>
-  <path d="M17 11v3.5a2.5 2.5 0 0 1-2.5 2.5H11" stroke="#64748b" stroke-width="1.8" stroke-linecap="round" stroke-dasharray="1.5 2.5"/>
-  <path d="M7 13V9.5A2.5 2.5 0 0 1 9.5 7H13" stroke="url(#nbBridgeGrad)" stroke-width="2" stroke-linecap="round"/>
-  <rect x="13" y="3" width="8" height="8" rx="2.2" stroke="url(#nbBridgeGrad)" stroke-width="2"/>
-  <rect x="3" y="13" width="8" height="8" rx="2.2" fill="url(#nbBridgeGrad)"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none"><path fill="#4f7dff" d="M1 25 13 4h7L8 25z"/><path fill="#b4d6ff" d="M22 9l9 16h-8l-5-9z"/><path fill="#fff" d="m16 19 4 6h-8z"/></svg>

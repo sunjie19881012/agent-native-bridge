@@ -9,7 +9,7 @@ const columnNames = [/^(负责人|执行人|成员|负责端)$/, /^(任务|任�
 const cells = line => line.replace(/^\||\|$/g, '').split(/(?<!\\)\|/).map(s => plain(s.replace(/\\\|/g, '|')));
 const normalize = name => plain(name).replace(/^[@＠]/, '').trim().toLowerCase();
 
-export function discussionTasks(summary, members) {
+export function discussionTasks(summary, members, { confirmedOnly = false } = {}) {
   const tasks = [];
   const aliases = new Map();
   for (const member of members) {
@@ -85,6 +85,7 @@ export function discussionTasks(summary, members) {
       conclusions.push(line);
     }
   }
+  if (confirmedOnly && !explicit) return [];
   // A decision without an assignee is only a suggestion, never a selected task.
   if (!explicit && !tasks.length && conclusions.length) tasks.push({ owner: '待分配', prompt: conclusions.join('\n'), suggested: true });
   return tasks;

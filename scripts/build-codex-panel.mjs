@@ -1,7 +1,7 @@
 import { mkdir, readFile, copyFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { discussionPage } from '../src/sidecar/discussion-page.mjs';
+import { interfacePages } from '../src/sidecar/interface.mjs';
 
 const source = new URL('../plugins/codex/', import.meta.url);
 const name = 'agent-command-center';
@@ -10,9 +10,9 @@ const name = 'agent-command-center';
 // static functions so changing views needs neither network navigation nor eval.
 export async function panelHtml() {
   const templates = [], scripts = [];
-  const dashboard = await readFile(new URL('../src/sidecar/ui.html', import.meta.url), 'utf8');
-  const discussion = await readFile(new URL('../src/sidecar/discussion.html', import.meta.url), 'utf8');
-  for (const [page, html] of [['dashboard', dashboard], ['discussion', discussionPage(dashboard, discussion)]]) {
+  const { dashboard, discussion, shared } = await interfacePages({ combined: true });
+  scripts.push(shared);
+  for (const [page, html] of [['dashboard', dashboard], ['discussion', discussion]]) {
     const style = html.match(/<style>[\s\S]*?<\/style>/)?.[0];
     const body = html.match(/<body>([\s\S]+?)<script(?: type="module")?>([\s\S]+?)<\/script>/);
     if (!body || !style) throw new Error('无法打包 ' + page);

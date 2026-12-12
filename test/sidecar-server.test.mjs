@@ -773,12 +773,11 @@ test('切换当前窗口时卡片高亮与置顶随之切换，仅看当前对�
   assert.match(html, /id="current-only"[^>]*>仅看当前对话/);
 });
 
-test('方案 A 图标在插件清单、安装文件、favicon 和顶栏中保持同源', () => {
+test('指挥中心图标在插件清单、安装文件、favicon 和顶栏中保持同源', () => {
   const read = file => readFileSync(new URL('../' + file, import.meta.url), 'utf8');
   const logo = read('logo.svg').trim();
   const compact = svg => svg.replace(/>\s+</g, '><');
-  assert.match(logo, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">[\s\S]+<\/svg>$/);
-  assert.match(logo, /id="nbBridgeGrad"[\s\S]+stop-color="#2dd4bf"[\s\S]+stop-color="#60a5fa"/);
+  assert.match(logo, /viewBox="0 0 32 32".*#4f7dff/);
   const plugin = JSON.parse(read('plugin.json'));
   assert.equal(plugin.logo, 'logo.svg');
   assert.equal(plugin.name, 'agent-native-bridge');
@@ -790,10 +789,10 @@ test('方案 A 图标在插件清单、安装文件、favicon 和顶栏中保持
   const favicon = html.match(/rel="icon"[^>]+href="data:image\/svg\+xml,([^"]+)"/);
   assert.ok(favicon);
   assert.equal(decodeURIComponent(favicon[1]), compact(logo));
-  const brand = html.match(/class="brand-logo">\s*(<svg[\s\S]+?<\/svg>)/)?.[1];
-  assert.ok(brand);
-  assert.equal(compact(brand).replaceAll('nbBridgeHeaderGrad', 'nbBridgeGrad')
-    .replace('width="16" height="16" aria-hidden="true" focusable="false"', 'width="24" height="24"'), compact(logo));
+  for (const page of [html, read('src/sidecar/discussion.html')]) {
+    const brand = page.match(/class="cc-brand">(<svg.*?<\/svg>)/)?.[1];
+    assert.equal(brand, logo.replace(' xmlns="http://www.w3.org/2000/svg"', ''));
+  }
   assert.doesNotMatch(html, /\binnerHTML\b|<script[^>]+src=/);
 });
 
@@ -810,24 +809,29 @@ function testNode(tag) {
     replaceChildren(...nodes) { this.children.splice(0, this.children.length, ...nodes); },
     setAttribute(name, value) { this.attributes[name] = value; },
     addEventListener(name, handler) { this.events[name] = handler; },
-    focus() {},
+    focus() {}, after() {}, removeAttribute(key) { delete this.attributes[key]; },
+    querySelector() { return null; }, contains() { return false; }, dataset: {},
     set innerHTML(_) { assert.fail('Sidecar must use DOM nodes'); }
   };
 }
 
+import { interfacePages } from '../src/sidecar/interface.mjs';
+const pages = await interfacePages();
+
 async function panelFixture(snapshot, conversationId, { systemDark = false, cachedTheme, saveTheme = async () => true,
   summary, clipboard, focused = true, now = Date.now, createRoute, prefsRoute, savedDrafts, locationSearch = '',
-  projectId, dashboardToken = '', requestOverride, webView = false, hash = '', parent } = {}) {
-  const html = readFileSync(new URL('../src/sidecar/ui.html', import.meta.url), 'utf8');
-  const ids = ['sync-status', 'synced', 'usage', 'refresh', 'pause', 'reset-cage-quota', 'notifications', 'theme-toggle', 'current-only',
+  projectId, grouped = true, dashboardToken = '', requestOverride, webView = false, hash = '', parent } = {}) {
+  const html = pages.dashboard;
+  const ids = ['views','view-list','view-title','album','filters','filter','session-info','group-mode','board','sync-status', 'synced', 'usage', 'refresh', 'pause', 'reset-cage-quota', 'notifications', 'theme-toggle', 'current-only',
     'target-tabs', 'controller', 'outside-approvals', 'feedback', 'targets', 'search', 'clear-search', 'new-session', 'create-panel',
     'create-target', 'create-thinking', 'create-model', 'create-model-input', 'create-workspace', 'create-workspace-input', 'create-title', 'create-prompt',
     'create-submit', 'create-cancel', 'desktop-source'];
   const nodes = new Map(ids.map(id => [id, testNode(id)]));
-  const get = id => nodes.get(id);
+  const get = id => id.startsWith('icon-') ? { content: { cloneNode: () => testNode('svg') } } : nodes.get(id);
   get('create-panel').hidden = true;
   const requests = [];
   const storage = new Map(cachedTheme ? [['agent-native-bridge.theme', cachedTheme]] : []);
+  storage.set('agent-native-bridge.grouped', String(grouped));
   const draftStorageKey = 'agent-native-bridge.draft-pairs';
   const sessionStorage = new Map(savedDrafts === undefined ? [] : [[draftStorageKey, JSON.stringify(savedDrafts)]]);
   const media = { matches: systemDark, addEventListener(name, fn) { this[name] = fn; } };
@@ -840,7 +844,7 @@ async function panelFixture(snapshot, conversationId, { systemDark = false, cach
     localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
     sessionStorage: { getItem: key => sessionStorage.get(key), setItem: (key, value) => sessionStorage.set(key, value),
       removeItem: key => sessionStorage.delete(key) },
-    matchMedia: () => media,
+    matchMedia: query => query.includes('max-width') ? {matches:false, addEventListener() {}} : media,
     sidecar: {
       conversationId,
       projectId,
@@ -894,6 +898,26 @@ async function panelFixture(snapshot, conversationId, { systemDark = false, cach
     switchConversation(id) { window.sidecar.conversationId = id; update(snapshot); }
   };
 }
+
+test('新版会话列表按主会话、审批、星标和回推筛选，队列独立变动触发更新', async () => {
+  const target = 'win-codex';
+  const snapshot = { prefs: { sessions: { 'win-codex:a': { starred: true } } }, targets: {
+    [target]: panelTarget([panelRow(target,'a'), panelRow(target,'b','waiting_approval')])
+  }};
+  const f = await panelFixture(snapshot, '', { grouped: false });
+  const list = () => f.get('targets').children;
+  assert.equal(list().length, 2);
+  assert.match(list()[0].textContent, /等待原窗口审批/);
+  const view = i => f.get('view-list').children[i].events.click();
+  view(4);
+  assert.equal(list().length, 1);
+  assert.match(list()[0].textContent, /★/);
+  view(3);
+  assert.match(f.get('targets').textContent, /暂无匹配/);
+  f.update({ ...snapshot, dispatchQueue: [{ returnFor: 'win-codex:a', position: 2, total: 3 }] });
+  assert.match(list()[0].textContent, /第 2 位/);
+  assert.equal(f.requests.some(([route]) => route.startsWith('/api/summary')), false);
+});
 
 test('Cage 已配置时显示重置限额，按钮只提交一次本地重置', async () => {
   const base = { prefs: {}, targets: {} };
@@ -1480,8 +1504,9 @@ test('顶栏跟随目标显示有效 Codex 窗口和重置时间，DSH 按余额
   const quota = () => f.get('usage').children;
   const select = name => f.get('target-tabs').children.find(node => node.textContent === name).events.click();
   assert.deepEqual(quota()[0].children.map(node => [node.className, node.textContent]), [
-    ['quota-label', 'Codex 7d 66%'], ['quota-reset', '约 2天5小时 后重置']
+    ['quota-label', 'Codex 7d'], ['quota-reset', '约 2天5小时 后重置']
   ]);
+  assert.equal(quota()[0].attributes['data-percent'], '66%');
   assert.equal(quota()[0].title, 'Codex 7d 66% 剩余 · 约 2天5小时 后重置');
   now += 3600_000;
   await f.timer.poll();
@@ -1653,15 +1678,16 @@ test('侧栏只给非聚焦窗口的 5 秒状态轮询添加后台请求头', as
 });
 
 test('主题使用本地缓存首帧和 Sidecar 权威值，三态切换即时预览且失败回滚', async () => {
-  const html = readFileSync(new URL('../src/sidecar/ui.html', import.meta.url), 'utf8');
+  const html = pages.dashboard;
   const system = html.match(/:root:not\(\[data-theme="light"\]\)\s*\{([^}]+)\}/)?.[1];
   const forced = html.match(/:root\[data-theme="dark"\]\s*\{([^}]+)\}/)?.[1];
   const tokens = css => Object.fromEntries([...css.matchAll(/(--[\w-]+):\s*([^;]+);/g)].map(([, name, value]) => [name, value]));
-  assert.equal(Object.keys(tokens(forced)).length, 20);
+  assert.equal(tokens(forced)['--paper'], '#151e30');
   assert.deepEqual(tokens(forced), tokens(system));
   assert.match(forced, /color-scheme: dark/);
   assert.match(html, /:root\[data-theme="light"\]\s*\{\s*color-scheme:\s*light/);
-  assert.match(html, /id="notifications"[^>]*>.*<\/button>\s*<button id="theme-toggle"[^>]*class="icon-button"/);
+  assert.match(html, /id="theme-toggle"[^>]*class="icon-button"/);
+  assert.match(html, /id="notifications"/);
 
   const snapshot = { maxAutoReads: 5, prefs: { sessions: {}, theme: 'auto' }, targets: {} };
   let finishSave;

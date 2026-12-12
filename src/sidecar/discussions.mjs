@@ -47,7 +47,7 @@ function publicRoom(room, viewer, full = false) {
   const visible = !member || owner ? messages : messages.filter(message =>
     message.author === member.id || (message.round !== 1 || room.round > 1)
       && (full || member.role !== 'participant' || message.to.includes(member.id)));
-  return { id: rest.id, title: rest.title, topic: rest.topic, state: rest.state, round: rest.round,
+  return { id: rest.id, title: rest.title, updatedAt: rest.updatedAt, topic: rest.topic, state: rest.state, round: rest.round,
     maxRounds: rest.maxRounds, maxMessages: rest.maxMessages, phase: room.phase, summary: room.summary, summaryPath: room.summaryPath,
     summaryError: room.summaryError, backgroundStatus: room.backgroundStatus, hostNote: room.hostNote, attachments: room.attachments, conclusionDirectory: room.conclusionDirectory,
     members: members.map(member => {
@@ -505,7 +505,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       if (stopped) throw conflict('讨论室正在停止');
       if (body.action === 'list') {
         return { rooms: rooms.map(room => publicRoom(room, viewer)).filter(Boolean)
-          .map(({ id, title, state, round }) => ({ id, title, state, round })).reverse() };
+          .map(({ id, title, state, round, updatedAt }) => ({ id, title, state, round, updatedAt })).reverse() };
       }
       if (body.action === 'create') {
         const prior = body.requestId && rooms.find(room => room.requestId === body.requestId && canManage(room, viewer));
@@ -568,7 +568,9 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       const projection = room && publicRoom(room, viewer, body.full === true);
       if (!projection) throw Object.assign(new Error('讨论不存在或当前会话没有权限'), { status: 404 });
       if (body.action === 'read') {
-        if (!viewer && room.summary) projection.tasks = discussionTasks(room.summary, projection.members);
+        if (!viewer && (room.summary || room.hostNote)) {
+          projection.tasks = discussionTasks(room.summary || room.hostNote, projection.members, { confirmedOnly: !room.summary });
+        }
         return { room: projection };
       }
       if (body.action === 'confirm-ready' && canManage(room, viewer) && room.phase === 'approve' && room.state === 'running') {

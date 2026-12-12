@@ -10,7 +10,7 @@
         "shortDescription": "在当前 Codex 对话旁查看任务、派单和讨论",
         "category": "Productivity",
         "capabilities": ["Read", "Write"],
-        "brandColor": "#009B8E"
+        "brandColor": "#2858E6"
       }
     }
   }

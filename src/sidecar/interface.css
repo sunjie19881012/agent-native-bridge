@@ -1,0 +1,99 @@
+:root {
+  color-scheme: light;
+  --paper: #fff; --base: #f5f7fb; --nav: #111b31; --ink: #101b32; --sub: #52617a;
+  --dim: #64718a; --line: #dee4ee; --strong: #c9d2e2; --blue: #2858e6; --soft: #eaf0ff;
+  --good: #007759; --mint: #e2f7ee; --gold: #9a5200; --cream: #fff3da; --purple: #6b42cb;
+  --violet: #f1ebff; --shade: #1925400e; --rail: 244px; --right: 314px; --pad: clamp(21px,2.2vw,40px);
+}
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --paper: #151e30; --base: #101827; --nav: #090f1e; --ink: #f6f8ff; --sub: #c1cce2;
+  --dim: #a2b1ce; --line: #2b3852; --strong: #445775; --blue: #91b2ff; --soft: #21375e;
+  --good: #5fe8bb; --mint: #123e39; --gold: #ffca78; --cream: #463419; --purple: #c5afff;
+  --violet: #312a55; --shade: #0002;
+}
+@media (prefers-color-scheme: dark) {
+:root:not([data-theme="light"]) {
+  color-scheme: dark;
+  --paper: #151e30; --base: #101827; --nav: #090f1e; --ink: #f6f8ff; --sub: #c1cce2;
+  --dim: #a2b1ce; --line: #2b3852; --strong: #445775; --blue: #91b2ff; --soft: #21375e;
+  --good: #5fe8bb; --mint: #123e39; --gold: #ffca78; --cream: #463419; --purple: #c5afff;
+  --violet: #312a55; --shade: #0002;
+}
+}
+body {
+  --sky: var(--blue); --failure: light-dark(#b52c28,#ff9797); --failure-soft: #e040401c;
+  --surface: var(--paper); --bg: var(--base); --background: var(--base); --text: var(--ink);
+  --surface-hover: var(--shade); --surface-subtle: var(--base); --accent: var(--blue);
+  --accent-soft: var(--soft); --accent-border: var(--blue); --border: var(--line); --border-strong: var(--strong);
+  --muted: var(--sub); --faint: var(--dim); --attention: var(--gold); --attention-soft: var(--cream);
+  --success: var(--good); --success-soft: var(--mint); --control: var(--strong); --chip: var(--base);
+  --tint: var(--soft); --green: var(--soft); --host: var(--good); --lead: var(--blue); --participant: var(--purple);
+  font: 14px/1.55 "Segoe UI","Noto Sans SC","Microsoft YaHei UI",sans-serif;
+  font-variant-numeric: tabular-nums; background: var(--paper); color: var(--ink);
+  display: grid; grid-template-rows: 60px auto minmax(0,1fr); margin: 0; height: 100dvh; overflow: hidden;
+}
+* { scrollbar-width: thin; scrollbar-color: var(--strong) transparent; }
+button { font-size: 13px; border-radius: 8px; min-height: 32px; padding: 5px 10px; gap: 6px; }
+button:hover { background-color: var(--shade); }
+button.primary, button.primary:hover { background: #2858e6; border-color: #376bff; color: white; font-weight: 600; }
+button.primary:hover { background: #3467ff; }
+.glyph, button .glyph { width: 17px; height: 17px; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round;
+  stroke-linejoin: round; fill: none; flex: none; vertical-align: -.23em; }
+.cc-space { flex: 1; }
+header.cc-top, #topbar.cc-top { display: flex; grid-row: 1; gap: 12px; align-items: center; color: #c1cce2;
+  background: var(--nav); border: 0; padding: 0 22px 0 0; min-width: 0; }
+.cc-top nav, .cc-brand, .cc-top nav > *, .cc-top > button { display: flex; align-items: center; gap: 8px; }
+.cc-brand { color: #fff; font-size: 16px; width: calc(var(--rail) - 12px); padding-left: 21px; white-space: nowrap; }
+.cc-brand h1 { font-size: 16px; }
+.cc-brand svg { width: 30px; }
+.cc-top nav { height: 100%; }
+.cc-top nav > *, .cc-top > button:not(.primary) { border: none; cursor: pointer; text-decoration: none;
+  background: transparent; color: inherit; font: inherit; }
+.cc-top nav > * { height: 100%; padding: 0 14px; border-radius: 0; }
+.cc-top nav > [aria-current], .cc-top button:not(.primary):hover, .cc-top a:hover { color: white; background: #ffffff09; }
+.cc-top [aria-current] { font-weight: 600; position: relative; cursor: default; }
+.cc-top [aria-current]::after { content: ''; position: absolute; inset: auto 10px 0; height: 3px; background: #759eff; border-radius: 2px; }
+.cc-top > button:not(.primary) { width: 34px; height: 34px; padding: 0; justify-content: center; }
+.cc-top .sync-status { color: #c1cce2; font-size: 12px; }
+.cc-top .sync-dot { background: #53dcac; }
+.cc-top .primary { padding: 7px 14px; background: #3566ff; }
+.portrait { display: block; flex: none; width: 38px; height: 38px; border-radius: 11px; object-fit: cover; border: 1px solid var(--line); }
+dialog::backdrop { background: #06112588; backdrop-filter: blur(3px); }
+dialog.album { width: min(910px,96vw); border: 1px solid var(--line); border-radius: 16px; padding: 20px;
+  background: var(--paper); color: var(--ink); max-height: 94dvh; overflow: auto; }
+.album h2 { font-size: 16px; margin: 0 0 18px; }
+.album h3 { font-size: 14px; margin: 18px 0 10px; }
+.album .album-close { position: absolute; top: 12px; right: 14px; border: none; font-size: 20px; }
+.gallery { display: grid; grid-template-columns: repeat(6,minmax(0,1fr)); gap: 12px; }
+.gallery.core { grid-template-columns: repeat(4,minmax(0,1fr)); }
+.gallery button { display: grid; grid-template-columns: 100%; border: 0; gap: 6px; padding: 0; white-space: normal; }
+.gallery img, .full-portrait { width: 100%; border-radius: 12px; display: block; }
+.full-portrait { max-width: min(623px,66dvh); margin: 0 auto 12px; }
+@media (max-width:1100px) {
+  :root { --pad: 18px; }
+  .cc-brand { width: auto; padding-left: 15px; }
+}
+@media (max-width:820px) {
+  :root { --pad: 13px; }
+  body { grid-template-rows: 53px auto minmax(0,1fr); font-size: 13px; }
+  .cc-brand :is(strong,h1), .cc-top .sync-status { display: none; }
+  .cc-top nav > * { padding-inline: 8px; }
+  header.cc-top, #topbar.cc-top { gap: 5px; padding-right: 10px; }
+  .gallery { grid-template-columns: repeat(4,minmax(0,1fr)); }
+}
+@media (max-width:610px) {
+  .cc-brand { padding-left: 10px; }
+  .cc-brand svg { width: 24px; }
+  .cc-top nav { gap: 0; }
+  .cc-top nav > * { padding-inline: 6px; gap: 4px; }
+  .cc-top .primary { padding: 5px 9px; }
+  .gallery, .gallery.core { grid-template-columns: repeat(3,minmax(0,1fr)); }
+}
+@media (max-width:490px) {
+  .cc-top nav .glyph { display: none; }
+  .cc-top > button:not(.primary) { width: 27px; }
+  header.cc-top, #topbar.cc-top { gap: 2px; }
+}
+@media (max-width:360px) { .cc-brand, .cc-top .glyph:first-child:not(:only-child) { display: none; } }

@@ -9,6 +9,14 @@ const people = [
 ];
 const page = await readFile(new URL('../src/sidecar/discussion.html', import.meta.url), 'utf8');
 
+test('讨论中的主持人发言只从明确的已确认任务段落生成草稿', () => {
+  const note = '约翰：一个想法\n## 下一步\n- 约翰：待评估\n';
+  assert.deepEqual(discussionTasks(note, people, { confirmedOnly: true }), []);
+  const confirmed = note + '### 已确认任务\n- 约翰：更新索引\n### 待你拍板\n- 约翰：发布';
+  assert.deepEqual(discussionTasks(confirmed, people, { confirmedOnly: true }),
+    [{ memberId: 'a', owner: '约翰', prompt: '更新索引' }]);
+});
+
 test('只提取已确认任务，以房间成员编号归属，保留验收条件并去重', () => {
   const tasks = discussionTasks([
     '## 分工', '- 约翰：旧提案', '## 已确认任务',

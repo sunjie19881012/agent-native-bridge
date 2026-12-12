@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { interfacePages } from './interface.mjs';
 import http from 'node:http';
 import { readLocalJson } from '../shared/bridge-cache.mjs';
 import { validHostId } from '../shared/pairing.mjs';
@@ -12,8 +12,8 @@ const writes = new Set(['/api/refresh', '/api/prefs', '/api/create', '/api/agy-c
 const hostHeaders = ['content-type', 'x-agy-conversation-id', 'x-agy-project-id', 'x-agy-background-poll', 'x-agy-draft-batch'];
 const responseHeaders = ['content-type', 'cache-control', 'x-content-type-options', 'x-frame-options'];
 
-export async function startHostProxy({ port, directory, uiToken, uiPath, start, warn, callbacks }) {
-  const shell = await readFile(uiPath, 'utf8');
+export async function startHostProxy({ port, directory, uiToken, start, warn, callbacks }) {
+  const { dashboard: shell } = await interfacePages();
   const callbackToken = randomBytes(32).toString('hex');
   let selectedPort;
   let handleOwned;

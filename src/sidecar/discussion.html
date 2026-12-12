@@ -5,13 +5,8 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>讨论室 · Agent 指挥中心</title>
 <style>
-:root { color-scheme: light; --background: #f5f6f8; --surface: #fff; --ink: #1f2430; --muted: #6b7280;
-  --line: #e3e6eb; --control: #d5d9e0; --accent: #2f6fb3; --tint: #e7f0fa; --chip: #eef0f3;
-  --host: #3f8f5e; --lead: #2f6fb3; --participant: #7a5bb5; --owner: #1f2430; --green: #eaf3ec;
-  --radius: 8px; --card-radius: 12px; --shadow: 0 10px 30px #141e3229; }
+:root { --owner: #1f2430; --radius: 8px; --card-radius: 12px; --shadow: 0 10px 30px #141e3229; }
 * { box-sizing: border-box; }
-body { margin: 0; height: 100dvh; display: grid; grid-template-rows: auto auto minmax(0,1fr); overflow: hidden;
-  background: var(--background); color: var(--ink); font: 13px/1.55 "Noto Sans SC", "Microsoft YaHei UI", system-ui, sans-serif; }
 button, input, select, textarea { font: inherit; color: inherit; border: 1px solid var(--control); border-radius: var(--radius); padding: 7px 10px; background: var(--surface); }
 button, select, input[type=checkbox] { appearance: none; }
 button { min-height: 34px; white-space: nowrap; }
@@ -29,13 +24,6 @@ button[aria-pressed=true] { background: var(--green); border-color: #cfe5d6; }
 .primary:hover { background: #245a93; }
 .ghost { background: transparent; border-color: transparent; }
 .small-button { min-height: 28px; padding: 3px 9px; font-size: 12px; }
-#topbar { grid-row: 1; display: flex; align-items: center; gap: 12px; padding: 0 16px; min-height: 52px;
-  border-bottom: 1px solid var(--line); background: var(--surface); }
-#topbar strong { font-size: 16px; }
-#topbar > a { text-decoration: none; color: #4a5160; white-space: nowrap; }
-.wide-nav { align-items: center; display: flex; gap: 4px; }
-.wide-nav a { color: #4a5160; padding: 8px 12px; text-decoration: none; }
-.wide-nav [aria-current=page] { color: var(--ink); border-bottom: 2px solid var(--accent); font-weight: 700; }
 .grow { flex: 1; min-width: 0; }
 a { color: var(--accent); }
 #layout { grid-row: 3; display: grid; min-height: 0; min-width: 0; grid-template: "rooms intro members" auto "rooms stream members" minmax(0,1fr)
@@ -213,38 +201,170 @@ body > .status { grid-row: 2; }
   .member-card .state-badge { grid-column: 2; justify-self: start; }
 }
 @media (max-width: 540px) {
-  #topbar { gap: 5px; padding: 0 8px; } #topbar button { padding-inline: 7px; }
   #intro, #post, #stream, #details { padding-left: 8px; padding-right: 8px; }
   .phase-card { padding: 7px; } .phase-card th:last-child { width: 63px; }
   .phase-card :is(td,th) { padding-inline: 3px; }
   .phase-card .small-button { white-space: normal; }
   .grid { grid-template-columns: minmax(0, 1fr); }
 }
+/* Conversation layout */
+#layout { grid-template-columns: var(--rail) minmax(0,1fr) var(--right); }
+#rooms { padding: 20px 14px; background: var(--base); grid-template-columns: minmax(0,1fr); gap: 16px; }
+#rooms h2 { margin: 0 0 0 7px; }
+#room-search { width: 100%; min-width: 0; font-size: 13px; }
+#room-list, #room-menu:popover-open { grid-template-columns: minmax(0,1fr); }
+#room-list { display: grid; gap: 3px; }
+.date-heading { margin: 6px 10px 3px; }
+.room-list-button { background: transparent; grid-template-columns: minmax(0,1fr) auto; padding: 10px 12px; gap: 5px; }
+.room-list-button strong { grid-column: 1 / -1; width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.room-list-button[aria-pressed=true], button[aria-pressed=true] { background: var(--soft); color: var(--blue); border-color: var(--strong); }
+.room-list-button .running { color: var(--good); }
+.room-list-button .paused { color: var(--gold); }
+.room-list-button .running::before, .room-list-button .paused::before { content: '● '; }
+#intro, #stream { padding: 18px var(--pad); }
+.room-title { flex-wrap: nowrap; }
+#room-controls { flex: none; }
+.room-heading, #room-picker { margin: 0; font-size: 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; padding: 0; }
+#room-picker { max-width: none; }
+.room-toolbar { margin-top: 8px; gap: 10px; color: var(--sub); font-size: 12px; }
+.room-toolbar span { white-space: nowrap; }
+.room-toolbar progress { border: 0; width: 94px; height: 6px; border-radius: 4px; overflow: hidden; appearance: none; }
+progress::-webkit-progress-bar { background: var(--line); }
+progress::-webkit-progress-value { background: var(--blue); border-radius: 4px; }
+#details { padding: 20px; }
+.member-card, .member-card.role-host { background: transparent; border-color: transparent; padding: 6px 0; gap: 9px; }
+.member-card:hover { background: var(--shade); }
+.member-identity span { font-weight: 400; font-size: 12px; color: var(--sub); }
+.member-card .state-badge { max-width: 92px; font-size: 12px; padding: 2px; background: transparent; }
+.state-badge, .chip, .reference { color: var(--sub); border-radius: 6px; }
+.state-badge.ok { color: var(--good); background-color: var(--mint); }
+.state-badge.info { color: var(--blue); }
+.state-badge.warn { color: var(--gold); background: var(--cream); }
+.member-card .ok, .member-card .info { background: transparent; }
+.member-card .ok::before { content: '✓ '; }
+.member-card .info::before { content: '● '; }
+.wide-minutes { font-size: 13px; }
+.wide-minutes > button { display: block; margin-top: 16px; width: 100%; color: var(--blue); background: var(--soft); }
+.wide-minutes h3 { font-size: 16px; }
+.wide-minutes .message :is(h1,h2,h3,h4) { color: var(--blue); }
+.message-row { margin-bottom: 23px; gap: 12px; }
+.message-row:not(.role-owner) .bubble { width: 100%; padding: 0; border: 0; background: transparent; }
+.role-owner .bubble { border: 0; border-radius: 15px 4px 15px 15px; padding: 12px 16px; background: #2a477f; }
+.role-owner .message-head { justify-content: space-between; color: #dce6ff; }
+.role-owner .avatar { color: #193770; background: #e4edff; border-radius: 10px; width: 36px; height: 36px; }
+.message-head .chip { color: var(--role-color); font-weight: 600; font-size: 12px; background: color-mix(in srgb,var(--role-color) 15%,transparent); }
+.message { --md-line: var(--line); --md-fill: var(--base); margin-bottom: 0; }
+.round { color: var(--sub); font-weight: 600; margin: 20px 0; }
+.md-table :is(td,th) + :is(td,th) { border-left: 1px solid var(--md-line); }
+.md-table :is(td,th) { padding: 8px 12px; }
+#post { padding: 6px var(--pad) 18px; border: none; }
+#post .drop { padding: 10px 14px; border-radius: 16px; border: 1px solid var(--strong); }
+#post .drop:focus-within, #post .drop[data-over] { border-color: var(--accent); }
+#post textarea { border: none; outline: 0; min-height: 50px; height: 52px; padding: 3px; }
+#post .row { gap: 5px; }
+#post button:not(.primary) { color: var(--sub); border-color: transparent; padding: 4px 7px; }
+#post #mentions { max-width: 95%; max-height: 35vh; overflow: auto; }
+#send-message { display: inline-flex; align-items: center; padding: 6px 14px; }
+#send-hint { font-size: 12px; }
+#draft-tabs button { display: flex; align-items: center; }
+#draft-tabs .portrait { width: 24px; height: 24px; border-radius: 6px; }
+#dispatch-dialog { width: min(1120px,96vw); }
+#dispatch-dialog :is(header, footer) { padding: 14px 18px; }
+#dispatch-notes, #draft-pane { padding: 20px; }
+#dispatch-notes { font-size: 13px; }
+#dispatch-notes h2 { margin-bottom: 15px; }
+#dispatch-dialog .results button, .host-results button { white-space: normal; overflow-wrap: anywhere; }
+.grid input, .grid select { min-width: 0; }
+.reference { background: var(--base); }
+@media (max-width:1100px) {
+  #layout { grid-template-columns: minmax(0,1fr); }
+  #intro { padding-block: 11px; }
+  #details { padding: 10px var(--pad); background: var(--base); }
+  .member-card, .member-card.role-host { flex: 1 0 180px; padding: 7px 9px; border-color: var(--line); background: var(--paper); }
+  .member-card .portrait { width: 32px; height: 32px; }
+  .member-identity span { display: none; }
+  #room-picker { font-size: 17px; }
+}
+@media (max-width:820px) {
+  .member-card { grid-template-columns: auto minmax(0,1fr); align-content: center; row-gap: 0; }
+  .member-card, .member-card.role-host { flex-basis: 111px; padding: 5px; column-gap: 6px; }
+  .member-identity small { display: none; }
+  .member-card .portrait { grid-row: 1/3; width: 28px; height: 28px; }
+  .member-card .state-badge { grid-column: 2; justify-self: start; padding: 0; font-size: 11px; }
+  .message-row { gap: 9px; }
+  .message-row .portrait { width: 32px; height: 32px; }
+  #room-controls button { padding: 4px 8px; }
+}
+@media (max-width:610px) {
+  #details { padding-block: 7px; }
+  .member-list { gap: 5px; }
+  .room-toolbar { gap: 7px; }
+  .room-toolbar progress { width: 60px; }
+  #post { padding-bottom: 9px; }
+  #post .drop { padding: 6px; }
+  #send-hint { order: 0; width: auto; font-size: 11px; }
+  .member-count { display: none; }
+}
+@media (max-width:490px) {
+  .member-card, .member-card.role-host { display: flex; flex-direction: column; flex-basis: 74px; font-size: 12px; }
+  .member-identity { max-width: 100%; }
+  .room-toolbar progress { width: 38px; }
+  .room-toolbar { font-size: 11px; gap: 5px; }
+  #post button:not(.primary) { padding-inline: 3px; }
+  #send-hint { width: 100%; order: 1; }
+  #dispatch-dialog :is(header,footer) { padding: 8px; }
+}
+@media (max-height:640px) {
+  #post textarea { height: 34px; min-height: 34px; }
+  #details .portrait { display: none; }
+  #details .member-card { display: flex; flex-wrap: wrap; }
+  #intro, #details { padding-block: 4px; }
+}
+mark { background: var(--soft); color: var(--blue); border-radius: 4px; padding: 2px 4px; }
+.message .consensus:is(h1,h2,h3,h4) { color: var(--good); }
+.message .pending:is(h1,h2,h3,h4) { color: var(--gold); }
+.message .consensus::before { content: '✓  '; }
+.message .pending::before { content: '◎  '; }
+::placeholder { color: var(--dim); opacity: 1; }
 </style>
 </head>
 <body>
-<header id="topbar"><a class="narrow-only" href="/?dashboard=1">‹ 指挥中心</a><strong class="wide-only">Agent 指挥中心</strong>
-  <nav class="wide-only wide-nav" aria-label="指挥中心"><a href="/?dashboard=1">会话看板</a><a href="/discussion.html?dashboard=1" aria-current="page">讨论室</a></nav>
-  <button class="ghost narrow-only" id="room-picker" type="button" aria-haspopup="true" aria-controls="room-menu">讨论室 ▾</button>
-  <span class="chip narrow-only" id="room-count" hidden></span><span class="grow"></span>
-  <button id="dispatch-alone">派单</button><button class="primary" id="new">＋ 新增讨论</button></header>
+<header id="topbar" class="cc-top">
+  <div class="cc-brand"><svg viewBox="0 0 32 32" fill="none"><path fill="#4f7dff" d="M1 25 13 4h7L8 25z"/><path fill="#b4d6ff" d="M22 9l9 16h-8l-5-9z"/><path fill="#fff" d="m16 19 4 6h-8z"/></svg><strong>Agent 指挥中心</strong></div>
+  <nav><a href="/?dashboard=1"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg>会话看板</a><span aria-current="page"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M20 12a8 8 0 0 1-8 8H4l1.6-4.7A8 8 0 1 1 20 12ZM8.5 10.5h7m-7 4h4"/></svg>讨论室</span></nav>
+  <div class="cc-space"></div><button class="tool-icon" id="album" title="AI 娘头像库" aria-label="AI 娘头像库"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v16H3ZM3 17l5-5 3 3 4-5 6 6M10 8a1 1 0 1 1-2 0 1 1 0 1 1 2 0"/></svg></button>
+  <button id="room-theme" class="tool-icon" aria-label="切换主题"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0M12 1v2m0 18v2M1 12h2m18 0h2M4 4l1.4 1.4M19 19l1.4 1.4M4 20l1-1M19 5l1-1"/></svg></button>
+  <button id="dispatch-alone" class="primary"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>派单</button>
+</header>
 <p class="status muted" id="status" role="status"></p>
 <main id="layout">
-  <aside id="rooms" class="panel rooms" aria-label="讨论列表"></aside>
-    <section id="intro" aria-label="讨论概况"></section>
+  <aside id="rooms" class="panel rooms" aria-label="讨论列表">
+    <div class="row"><h2 class="grow">讨论列表</h2><button id="new" title="新增讨论" aria-label="新增讨论"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button></div>
+    <input id="room-search" type="search" aria-label="搜索讨论" placeholder="搜索讨论">
+    <div id="room-list"></div>
+  </aside>
+    <section id="intro" aria-label="讨论概况">
+      <div class="row room-title">
+        <h2 class="room-heading wide-only grow" id="room-heading"></h2>
+        <button class="ghost narrow-only grow" id="room-picker" type="button" aria-haspopup="true" aria-controls="room-menu">讨论室 ▾</button>
+        <div class="row" id="room-controls"></div>
+      </div>
+      <div class="room-toolbar" id="room-track"></div>
+    </section>
     <section id="stream" aria-label="讨论消息" tabindex="0"></section>
     <form id="post" hidden>
       <div class="drop" id="post-drop">
-        <textarea id="message" aria-label="发言" aria-describedby="send-hint" placeholder="输入发言，键入 @ 选择成员" maxlength="24000"></textarea>
+        <textarea id="message" aria-label="发言" aria-describedby="send-hint" placeholder="输入发言，@ 提及成员" maxlength="24000"></textarea>
         <div class="row" id="mentions" hidden aria-label="提及成员"></div>
         <div class="row">
-          <button class="small-button" type="button" data-picker="post-images">图片</button>
-          <button class="small-button" type="button" data-picker="post-files">文件</button>
+          <button type="button" id="mention" aria-label="提及成员" title="提及成员"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0Zm0-4v6a2.5 2.5 0 0 0 5 0v-2a9 9 0 1 0-4.5 7.8"/></svg></button>
+          <button type="button" data-picker="post-images" title="图片" aria-label="图片"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v16H3ZM3 17l5-5 3 3 4-5 6 6M10 8a1 1 0 1 1-2 0 1 1 0 1 1 2 0"/></svg></button>
+          <button type="button" data-picker="post-files" title="文件" aria-label="文件"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 13 16 6a3 3 0 0 1 4 4L10 20a5 5 0 0 1-7-7l10-10M7 15l10-10"/></svg></button>
           <input id="post-images" type="file" accept="image/*" multiple hidden>
           <input id="post-files" type="file" multiple hidden>
           <small class="grow" id="post-file-list"></small>
           <small id="send-hint">Ctrl + Enter 发送，Enter 换行</small>
-          <button id="send-message" class="primary" type="submit" aria-keyshortcuts="Control+Enter">发送</button>
+          <button id="send-message" class="primary" type="submit" aria-keyshortcuts="Control+Enter"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M21 3 9 14m12-11-7 18-4.6-7L3 10z"/></svg>发送</button>
         </div>
       </div>
     </form>
@@ -330,6 +450,7 @@ body > .status { grid-row: 2; }
   </fieldset>
 </template>
 <script type="module">
+// INCLUDE interface
 const dashboardToken = '';
 const nativePanel = window.codexCommandCenter;
 const $ = id => document.getElementById(id);
@@ -422,7 +543,9 @@ function memberBadge(member) {
       : ['queued', 'thinking'].includes(member.status) ? 'info' : '';
   return chip(readableError(member.error) || memberStates[member.status] || '待确认', 'state-badge ' + kind);
 }
-function avatar(name) { return node('span', ({ 老板: '板', 大肥鱼: '鱼', 小肥鱼: '鱼' })[name] ?? [...name][0], 'avatar'); }
+function avatar(name, target) {
+  return Object.hasOwn(agentProfiles, target) ? portrait(target) : node('span', name === '老板' ? '我' : [...name][0], 'avatar');
+}
 const displayName = member => member.nickname ?? labels[member.target] ?? member.name;
 const targetNames = { 'cage-claude': 'Cage', 'win-antigravity': 'Antigravity', 'win-codex': 'Windows Codex',
   'win-dsh': 'Windows DSH', '101-codex': '101 Codex', '101-dsh': '101 DSH' };
@@ -461,18 +584,42 @@ function topicWithReferences(topic) {
 }
 
 // INCLUDE shared Markdown
-function messageRow({ name, role, text, kind, time, attachments = [], to = [] }) {
+function messageRow({ name, target, role, text, kind, time, attachments = [], to = [] }) {
   const row = node('article', undefined, 'message-row role-' + role);
   const bubble = node('div', undefined, 'bubble');
   const heading = node('div', undefined, 'message-head');
-  heading.append(node('strong', name));
+  heading.append(node('strong', role === 'owner' ? '我' : name));
   if (kind || roleNames[role] && role !== 'owner') heading.append(chip(kind || roleNames[role]));
   if (time) heading.append(node('small', new Date(time).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })));
   bubble.append(heading);
   if (text) bubble.append(renderMarkdown(text));
-  if (to.length) bubble.append(node('small', to.join(' ')));
+  const remaining = new Set(to);
+  if (remaining.size) {
+    const walker = document.createTreeWalker(bubble, NodeFilter.SHOW_TEXT);
+    const runs = [];
+    while (walker.nextNode()) {
+      const run = walker.currentNode;
+      if (run.parentElement.closest('.message') && !run.parentElement.closest('pre,code,a')) runs.push(run);
+    }
+    const names = [...remaining].sort((a,b) => b.length - a.length);
+    for (const run of runs) {
+      const parts = [];
+      const body = run.data.replaceAll('＠', '@');
+      let offset = 0;
+      for (let i = body.indexOf('@'); i >= 0; i = body.indexOf('@', i + 1)) {
+        const match = names.find(name => body.startsWith(name, i));
+        if (!match) continue;
+        parts.push(run.data.slice(offset,i), node('mark', run.data.slice(i, i + match.length)));
+        remaining.delete(match);
+        offset = i + match.length;
+        i = offset - 1;
+      }
+      if (parts.length) run.replaceWith(...parts, run.data.slice(offset));
+    }
+    if (remaining.size) bubble.append(node('small', [...remaining].join(' ')));
+  }
   showAttachments(bubble, attachments);
-  row.append(avatar(name), bubble);
+  row.append(avatar(name, target), bubble);
   return row;
 }
 
@@ -552,11 +699,14 @@ function renderMembers(value) {
     const name = displayName(member);
     card.setAttribute('aria-label', name + ' · ' + roleNames[member.role]);
     const identity = node('span', undefined, 'member-identity');
-    identity.append(node('strong', name + ' · ' + roleNames[member.role]), node('small', [
+    const caption = node('strong', name);
+    caption.append(node('span', ' ' + roleNames[member.role]));
+    identity.append(caption, node('small', [
       targetNames[member.target] ?? member.target, member.ready?.model ?? member.model,
       member.ready?.thinking ?? member.thinking, member.existing && '沿用现有会话'
     ].filter(Boolean).join(' · ')));
-    card.append(avatar(name), identity, memberBadge(member));
+    card.title = name + ' · ' + roleNames[member.role] + ' · ' + identity.lastChild.textContent;
+    card.append(avatar(name, member.target), identity, memberBadge(member));
     list.append(card);
   }
   return list;
@@ -566,10 +716,14 @@ function renderMinutes(where, value) {
   const hostId = value.members.find(member => member.role === 'host')?.id;
   const note = value.summary ?? value.hostNote ?? value.messages.findLast(message => message.author === hostId && message.round > 1)?.content;
   where.append(note ? renderMarkdown(note) : node('p', '暂无纪要', 'muted'));
+  for (const heading of where.querySelectorAll('h1,h2,h3,h4')) {
+    if (/共识|已达成/.test(heading.textContent)) heading.className = 'consensus';
+    if (/待.*拍板|分歧|待确认/.test(heading.textContent)) heading.className = 'pending';
+  }
   if (value.summaryPath || value.summaryError) {
     where.append(node('small', value.summaryPath ?? readableError(value.summaryError), 'pre'));
   }
-  if (value.summary) where.append(button('结论转派单', () => {
+  if (value.summary || value.hostNote) where.append(button('结论转派单 →', () => {
     if ($('minutes-drawer').open) $('minutes-drawer').close();
     void openDispatch(value);
   }));
@@ -639,45 +793,56 @@ function renderRoom(value) {
   room = value;
   if (key === renderKey) return;
   renderKey = key;
-  const intro = $('intro');
+  const controls = $('room-controls');
+  const toolbar = $('room-track');
   const stream = $('stream');
   const details = $('details');
   const scroll = stream.scrollTop;
   const stick = sameRoom && stream.scrollHeight - scroll - stream.clientHeight < 44 && scroll > 0;
-  intro.replaceChildren();
+  controls.replaceChildren();
+  toolbar.replaceChildren();
   stream.replaceChildren();
   details.replaceChildren();
   $('minutes-content').replaceChildren();
   $('post').hidden = value?.state !== 'running';
   $('room-picker').textContent = (value?.title ?? '讨论室') + ' ▾';
+  $('room-heading').textContent = value?.title ?? '选择讨论或新增讨论';
+  $('room-heading').title = $('room-heading').textContent;
   if (!value) {
-    intro.append(node('h2', '选择讨论或新增讨论'));
+    controls.append(button('＋ 新增讨论', () => openCreate()));
     return;
   }
-  intro.append(node('h2', value.title, 'room-heading'));
-  const toolbar = node('div', undefined, 'room-toolbar');
   const isReadiness = ['check', 'review', 'approve'].includes(value.phase);
   const state = value.state === 'running' && isReadiness ? '就绪确认中' : roomStates[value.state] ?? '待确认';
-  toolbar.append(chip('● ' + state, 'state-badge ' + (isReadiness ? 'warn' : 'info')),
-    chip('第 ' + value.round + ' / ' + value.maxRounds + ' 轮'), chip('消息 ' + value.messages.length + ' / ' + value.maxMessages),
-    node('span', undefined, 'grow'));
-  const minutes = button(value.summary || value.hostNote ? '纪要' : '纪要 · 暂无', () => $('minutes-drawer').showModal());
-  minutes.className = 'small-button';
-  toolbar.append(minutes);
+  const progress = node('progress');
+  progress.max = value.maxRounds;
+  progress.value = value.round;
+  progress.setAttribute('aria-label', '讨论轮次');
+  const badge = chip('● ' + state, 'state-badge ' + (isReadiness ? 'warn' : value.state === 'running' ? 'ok' : 'info'));
+  toolbar.append(badge, progress, node('span', '第 ' + value.round + ' / ' + value.maxRounds + ' 轮'),
+    node('span', '消息 ' + value.messages.length + ' / ' + value.maxMessages),
+    node('span', value.members.length + ' 位成员', 'member-count'));
+  const minutes = button('纪要', () => $('minutes-drawer').showModal());
+  minutes.className = 'small-button narrow-only';
+  controls.append(minutes);
   if (['running', 'paused'].includes(value.state)) {
     const act = value.state === 'paused' ? 'resume' : 'pause';
-    if (value.backgroundStatus !== 'failed') toolbar.append(button(act === 'pause' ? '暂停' : '继续', () => roomAction(act)));
+    if (value.backgroundStatus !== 'failed') {
+      const toggle = button(act === 'pause' ? 'Ⅱ' : '▷', () => roomAction(act));
+      toggle.title = act === 'pause' ? '暂停' : '继续';
+      toggle.setAttribute('aria-label', toggle.title);
+      controls.append(toggle);
+    }
     const menu = $('room-actions');
     menu.replaceChildren(button('结束讨论', () => { menu.hidePopover(); void roomAction('finish'); }));
     const more = button('⋯', () => openFloating(menu, more));
     more.className = 'ghost small-button';
     more.setAttribute('aria-label', '讨论操作');
     more.setAttribute('aria-haspopup', 'true');
-    toolbar.append(more);
+    controls.append(more);
   }
-  intro.append(toolbar);
   const topic = topicWithReferences(value.topic ?? '');
-  stream.append(messageRow({ name: '老板', role: 'owner', kind: '议题原文', text: topic.text,
+  stream.append(messageRow({ name: '老板', role: 'owner', text: topic.text,
     attachments: [...topic.references, ...(value.attachments ?? [])] }));
   const phase = phaseCard(value);
   if (phase) stream.append(phase);
@@ -690,15 +855,20 @@ function renderRoom(value) {
     }
     const author = value.members.find(member => member.id === entry.author);
     stream.append(messageRow({ name: author ? displayName(author) : entry.author === 'system' ? '讨论室' : '老板',
-      role: author?.role ?? (entry.author === 'system' ? 'system' : 'owner'), text: entry.content, time: entry.at,
+      target: author?.target, role: author?.role ?? (entry.author === 'system' ? 'system' : 'owner'), text: entry.content, time: entry.at,
       kind: entry.kind === 'background' ? '背景摘要' : undefined, attachments: entry.attachments,
       to: (entry.to ?? []).map(id => value.members.find(member => member.id === id)).filter(Boolean).map(member => '@' + displayName(member)) }));
   }
   stream.scrollTop = stick ? stream.scrollHeight : sameRoom ? scroll : 0;
-  const wideHeading = node('h2', '成员', 'wide-only');
+  const wideHeading = node('h2', '讨论成员  ' + value.members.length, 'wide-only');
   details.append(wideHeading, renderMembers(value));
   const wideMinutes = node('section', undefined, 'wide-minutes');
-  wideMinutes.append(node('h3', '主持人纪要'));
+  const expand = button('⤢', () => $('minutes-drawer').showModal());
+  expand.title = '展开纪要';
+  expand.setAttribute('aria-label', expand.title);
+  const title = node('div', undefined, 'row');
+  title.append(node('h3', '主持人纪要', 'grow'), expand);
+  wideMinutes.append(title);
   renderMinutes(wideMinutes, value);
   details.append(wideMinutes);
   renderMinutes($('minutes-content'), value);
@@ -709,14 +879,20 @@ function renderRoomList(rooms, current) {
   const key = JSON.stringify([current, rooms]);
   if (key === roomListKey) return;
   roomListKey = key;
-  $('room-count').hidden = !rooms.length;
-  $('room-count').textContent = '讨论室 ' + rooms.length;
-  for (const id of ['rooms', 'room-menu']) {
+  for (const id of ['room-list', 'room-menu']) {
     const list = $(id);
     list.replaceChildren();
-    if (id === 'rooms') list.append(node('h2', '讨论室'));
+    if (id === 'room-menu') list.append(button('＋ 新增讨论', () => {
+      list.hidePopover();
+      void openCreate();
+    }));
     if (!rooms.length) list.append(node('small', '暂无讨论'));
-    for (const item of rooms) {
+    let previous;
+    const today = new Date().toDateString();
+    for (const item of [...rooms].sort((a,b) => (b.updatedAt || 0) - (a.updatedAt || 0))) {
+      const group = new Date(item.updatedAt).toDateString() === today ? '今天' : '更早';
+      if (previous !== group) list.append(node('small', group, 'date-heading'));
+      previous = group;
       const control = button('', () => {
         if ($('room-menu').matches(':popover-open')) $('room-menu').hidePopover();
         if ($('member-menu').matches(':popover-open')) $('member-menu').hidePopover();
@@ -724,11 +900,21 @@ function renderRoomList(rooms, current) {
         void refresh();
       }, item.id === current);
       control.className = 'room-list-button';
-      control.append(node('strong', item.title), node('small', roomStates[item.state] ?? '待确认'));
+      control.title = item.title;
+      control.append(node('strong', item.title), node('small', roomStates[item.state] ?? '待确认', item.state),
+        node('small', shortTime(item.updatedAt)));
       list.append(control);
     }
   }
+  filterRooms();
 }
+function filterRooms() {
+  const term = $('room-search').value.trim().toLowerCase();
+  for (const row of $('room-list').children) {
+    row.hidden = row.tagName === 'BUTTON' ? !row.title.toLowerCase().includes(term) : Boolean(term);
+  }
+}
+$('room-search').oninput = filterRooms;
 $('room-picker').addEventListener('click', event => openFloating($('room-menu'), event.currentTarget));
 
 async function refresh() {
@@ -798,6 +984,13 @@ message.addEventListener('keydown', event => {
   if (!event.repeat && !submit.disabled && !$('post').hidden) $('post').requestSubmit(submit);
 });
 
+$('mention').onclick = () => {
+  const start = message.selectionStart;
+  const separator = /[a-z0-9._%+-]$/i.test(message.value.slice(0, start)) ? ' ' : '';
+  message.setRangeText(separator + '@', start, message.selectionEnd, 'end');
+  message.focus();
+  message.dispatchEvent(new Event('input'));
+};
 message.addEventListener('input', () => {
   const found = /(?<![a-z0-9._%+-])[@＠]([^\s@＠]*)$/iu.exec(message.value.slice(0, message.selectionStart));
   const picker = $('mentions');
@@ -1031,6 +1224,7 @@ function refreshDrafts() {
     const selected = draft.count();
     if (selected && !draft.locked) count++;
     draft.tab.textContent = draft.name + ' · ' + (draft.receipt || (selected ? selected + ' 项' : '未选'));
+    if (draft.member) draft.tab.prepend(portrait(draft.member.target));
     draft.tab.setAttribute('aria-pressed', draft === currentDraft);
     draft.editor.hidden = draft !== currentDraft;
   }
@@ -1057,7 +1251,7 @@ function addDraft(name, member, tasks) {
   const workspace = field('workspace');
   const back = field('return-to-host');
   const match = configuredTargets().includes(member?.target) ? member : undefined;
-  const draft = { name, editor, tab: button('', () => chooseDraft(draft)), operationId: crypto.randomUUID() };
+  const draft = { name, member, editor, tab: button('', () => chooseDraft(draft)), operationId: crypto.randomUUID() };
   const entries = tasks.map((task, index) => {
     const box = node('div', undefined, 'task');
     const check = node('input');
@@ -1296,8 +1490,33 @@ if (nativePanel) {
 } else if (panelScope) {
   for (const link of document.querySelectorAll('#topbar a')) link.href += panelScope;
 }
+setupGallery($('album'));
+const themeControl = $('room-theme');
+function applyRoomTheme(mode) {
+  if (mode === 'light' || mode === 'dark') document.documentElement.dataset.theme = mode;
+  else delete document.documentElement.dataset.theme;
+  themeControl.title = mode === 'dark' ? '切换浅色' : mode === 'light' ? '跟随系统' : '切换深色';
+  try { window.localStorage.setItem('agent-native-bridge.theme', mode ?? 'auto'); } catch { /* optional */ }
+}
+try { applyRoomTheme(window.localStorage.getItem('agent-native-bridge.theme')); } catch { /* optional */ }
+themeControl.disabled = true;
+void api('/api/state?dashboard=1').then(state => applyRoomTheme(state.prefs?.theme))
+  .catch(error => status(error.message)).finally(() => { themeControl.disabled = false; });
+themeControl.onclick = async () => {
+  const old = document.documentElement.dataset.theme;
+  const theme = old === 'dark' ? 'light' : old === 'light' ? 'auto' : 'dark';
+  themeControl.disabled = true;
+  applyRoomTheme(theme);
+  try { await api('/api/prefs', { theme }); }
+  catch (error) { applyRoomTheme(old); status(error.message); }
+  finally { themeControl.disabled = false; }
+};
 await refresh();
 setInterval(refresh, 3000);
+if (locationQuery.has('dispatch')) {
+  if (!nativePanel) history.replaceState(null, '', '/discussion.html?dashboard=1' + panelScope);
+  await openDispatch();
+}
 if (locationQuery.has('hostTarget') && locationQuery.has('hostSession')) {
   const prefill = { target: locationQuery.get('hostTarget'), sessionId: locationQuery.get('hostSession') };
   if (!nativePanel) history.replaceState(null, '', '/discussion.html?dashboard=1' + panelScope);

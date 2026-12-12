@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { readFile, unlink } from 'node:fs/promises';
+import { unlink } from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -23,7 +23,7 @@ import { cageAutoReadSources, cageReturnOperation, cageUnknownPrefix, createAuto
 import { listRunningConversations, readConversationInfo } from './conversation-title.mjs';
 import { createDispatchQueue } from './dispatch-queue.mjs';
 import { createDiscussions, discussionTargets } from './discussions.mjs';
-import { discussionPage } from './discussion-page.mjs';
+import { interfacePages } from './interface.mjs';
 import { gitDispatchSummary, gitRunner } from './git-summary.mjs';
 import { reviewDispatch } from './review-dispatch.mjs';
 import { createHeartbeat } from './heartbeat.mjs';
@@ -33,7 +33,6 @@ import { bodyJson, isLoopbackHost, isLoopbackOrigin, listenLoopback, sendJson, t
 import { dashboardUrlFor, defaultDashboardPort, runtimeName, runtimeUrl, startOwnedSidecar, validPort } from './runtime.mjs';
 import { applySamples, initialSnapshot, latestQuota, originTrackingMs, quotaSummary, recordDispatch, returnRoutes, watchIds } from './snapshot.mjs';
 
-const uiPath = new URL('./ui.html', import.meta.url);
 const activeConversationMs = 10 * 60_000;
 const matchingRetryMs = 2 * 60_000;
 const originReservationMs = 120_000;
@@ -114,11 +113,10 @@ export async function startSidecar({
   remove = unlink, listen = server => server.listen({ host: '127.0.0.1', port })
 } = {}) {
   const load = name => read(name, { directory });
-  const [previous, savedPrefs, ui, savedQueue, savedDiscussions, discussionTemplate] = await Promise.all([
-    load('state.json'), load('prefs.json').then(value => value ?? load('preferences.json')), readFile(uiPath, 'utf8'),
-    load('dispatch-queue.json'), load('discussions.json'), readFile(new URL('./discussion.html', import.meta.url), 'utf8')
+  const [previous, savedPrefs, { dashboard: ui, discussion: discussionUi }, savedQueue, savedDiscussions] = await Promise.all([
+    load('state.json'), load('prefs.json').then(value => value ?? load('preferences.json')), interfacePages(),
+    load('dispatch-queue.json'), load('discussions.json')
   ]);
-  const discussionUi = discussionPage(ui, discussionTemplate);
   const targets = [...bridgeTargets, ...optionalTargets.filter(target => adapters[target])];
   const cage = adapters['cage-claude'];
   const hasDsh = targets.some(target => dshTargets.includes(target));
@@ -1249,7 +1247,7 @@ export async function runSidecar(env = process.env, options = {}) {
   if (app.reused) {
     if (app.port === port) return app;
     app = await startHostProxy({
-      port, directory, uiToken, uiPath, start, warn,
+      port, directory, uiToken, start, warn,
       callbacks: {
         running: options.lookupRunning ?? (() => listRunningConversations({ env })),
         conversation: options.lookupConversation ?? (options.lookupTitle
