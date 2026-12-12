@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
-test('DSH 原生侧栏按会话单例打开，切换时换新面板，卸载时取消监听', () => {
+for (const embed of ['dsh', '101-dsh']) test(embed + ' 侧栏按会话单例打开，切换时换新面板，卸载时取消监听', () => {
   const script = readFileSync(new URL('../plugins/dsh/client.js', import.meta.url), 'utf8');
   const plugin = JSON.parse(readFileSync(new URL('../plugins/dsh/package.json', import.meta.url)));
   const react = { createElement: (type, props, ...children) => ({ type, props, children }),
@@ -20,7 +20,8 @@ test('DSH 原生侧栏按会话单例打开，切换时换新面板，卸载时�
     }
   };
   const window = { __ModuleLoader__: { load(value) { module = value; } } };
-  new Function('window', 'location', script)(window, { protocol: 'dsh-app:', host: 'app' });
+  const location = new URL(embed === 'dsh' ? 'dsh-app://app/' : 'http://127.0.0.1:3081/');
+  new Function('window', 'location', script)(window, location);
   assert.equal(module.id, plugin.name);
   const client = module.factory(name => { assert.equal(name, 'react'); return react; });
   client.apply({ get: name => name === 'betterSidebar' && sidebar, effect: fn => cleanup.push(fn()) });
@@ -29,7 +30,7 @@ test('DSH 原生侧栏按会话单例打开，切换时换新面板，卸载时�
   for (sessionId of ['one', 'one', 'two', undefined, 'one']) listener();
   assert.deepEqual(opened, ['one', 'two', 'one']);
   assert.notEqual(frame('one').key, frame('two').key);
-  assert.equal(frame('one').src, 'http://127.0.0.1:17788/?dashboard=1&embed=dsh');
+  assert.equal(frame('one').src, 'http://127.0.0.1:17788/?dashboard=1&embed=' + embed);
   const sent = [];
   frame('two').onLoad({ currentTarget: { contentWindow: { postMessage: (...args) => sent.push(args) } } });
   assert.deepEqual(sent, [[{ kind: 'dsh-conversation', sessionId: 'two' }, 'http://127.0.0.1:17788']]);

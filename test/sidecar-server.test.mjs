@@ -1022,6 +1022,14 @@ test('桌面侧栏只认宿主会话，忽略其他窗口和最近派单，固�
   assert.doesNotMatch(c.get('targets').textContent, /任务一/);
   const invalid = await panelFixture(snapshot, '', { dashboardToken: 'fixture', hash: '#codex=bad' });
   assert.equal(invalid.get('current-only').disabled, true);
+  snapshot.prefs.sessions[target + ':任务一'].mainSession.target = '101-dsh';
+  const web = await panelFixture(snapshot, '', { dashboardToken: 'fixture', locationSearch: '?embed=101-dsh', parent });
+  web.events.message({ data, source: parent, origin: 'dsh-app://app' });
+  assert.equal(web.get('current-only').disabled, true);
+  web.events.message({ data, source: parent, origin: 'http://127.0.0.1:3081' });
+  web.get('current-only').onclick();
+  assert.match(web.get('targets').textContent, /任务一.*小肥鱼/);
+  assert.doesNotMatch(web.get('targets').textContent, /任务二/);
 });
 
 test('桌面追加派单按新来源绑定，旧的 Cage 主会话不会收到新回执', async t => {
@@ -1045,27 +1053,31 @@ test('桌面追加派单按新来源绑定，旧的 Cage 主会话不会收到�
     operationId: randomUUID(), expectedWorkspace: 'E:/test' })).status, 409);
 });
 
-for (const client of ['win-dsh', 'win-codex']) {
+for (const client of ['win-dsh', 'win-codex', '101-dsh', '101-codex']) {
   test(client + ' 核对来源后创建、回推排队、原会话收信一次，失联时不派单', async t => {
     const desktopSource = { target: client, sessionId: randomUUID() };
     const received = [];
     let creates = 0, online = false, busy = true;
-    const f = await fixture(t, {}, 'win-dsh', { mode: 'standalone', adapterMethods: {
-      [client]: {
-        status: async () => online ? { ...desktopSource, workspacePath: 'E:/tasks', state: 'active' } : null,
+    const workspacePath = client.startsWith('101-') ? '/home/test/tasks' : 'E:/tasks';
+    const sourceAdapter = {
+        status: async () => online ? { ...desktopSource, workspacePath, state: 'active' } : null,
         send: async input => {
+          if (input.sessionId !== desktopSource.sessionId) assert.fail('目标端不能收到回推');
           if (busy) return { result: 'not_sent', reason: 'queue_waiting_for_idle' };
           received.push(input);
           return { result: 'accepted' };
         }
-      },
+      };
+    const f = await fixture(t, {}, client.endsWith('dsh') ? client : undefined, { mode: 'standalone', adapterMethods: {
+      [client]: sourceAdapter,
       [target]: {
+        ...(client === target && sourceAdapter),
         create: async () => {
           creates++;
           return { result: 'created', sessionId: id, workspacePath: '/mock',
             promptDelivery: { result: 'accepted', turnId: lastTurn } };
         },
-        send: async () => assert.fail('未核对来源不能追加派单')
+        send: client === target ? sourceAdapter.send : async () => assert.fail('未核对来源不能追加派单')
       }
     } });
     const input = { target, workspacePath: '/mock', prompt: '测试', desktopSource };
@@ -1086,7 +1098,7 @@ for (const client of ['win-dsh', 'win-codex']) {
     await probe(f);
     assert.equal(received.length, 1);
     assert.equal(received[0].sessionId, desktopSource.sessionId);
-    assert.equal(received[0].expectedWorkspace, 'E:/tasks');
+    assert.equal(received[0].expectedWorkspace, workspacePath);
     assert.match(received[0].prompt, /safe answer/);
     assert.equal(f.files.get('prefs.json').sessions[client + ':' + desktopSource.sessionId], undefined);
   });

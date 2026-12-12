@@ -22,6 +22,14 @@ codex plugin add agent-command-center@command-center-local
 
 在 Codex 插件列表确认已启用。验收时分别打开两条对话的面板，核对页头和“仅看当前对话”。选择测试会话派单，确认结果只回到发起线程。普通看板的“最近派单来源”不表示当前窗口。旧的 `--codex-link` 仅用于排查独立页面。
 
+### 101 的对话面板
+
+101 Web 版 DSH 在 Windows 通过原快捷方式打开，使用 `http://127.0.0.1:3081`。把 `plugins/dsh` 打包安装到 101 的 web 配置，已适配 Better Sidebar 0.28.2。面板只接受与入口匹配的父窗口，来源为 `101-dsh`。Windows 桌面版继续使用 `win-dsh`。
+
+101 Codex 通过 `npm run build:codex -- <市场目录> /home/<用户名>` 单独生成 Linux 安装包，随后在 101 本地注册市场和安装插件。它使用 DSH 自带的 Node.js，来源为 `101-codex`。
+
+经确认后，在 101 用户的 `~/.local/share/agent-command-center` 准备权限为 700 的目录。在 Windows 指挥中心配置的 `remote` 中增加 `panelHome`，值为该用户的绝对主目录。看板重启时通过已有的 `sshTarget` 连接，转发到 101 的私有 Unix 套接字。该账号能使用本机看板的操作权限。连接中断后每 15 秒重连，未配置时关闭此功能。101 两端可派单和收回执，讨论室成员范围保持不变。
+
 ## 独立看板
 
 在源码目录或已安装的插件目录中运行以下任一命令。PowerShell 脚本在后台启动看板，可关闭启动终端。

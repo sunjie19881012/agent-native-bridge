@@ -42,6 +42,9 @@ test('普通看板拒绝嵌入，仅 DSH 专用页允许本地桌面宿主', asy
     const page = await fetch(root + route + '?dashboard=1&embed=dsh');
     assert.equal(page.headers.get('content-security-policy'), 'frame-ancestors dsh-app://app');
     assert.ok(tokenFrom(await page.text()));
+    const web = await fetch(root + route + '?dashboard=1&embed=101-dsh');
+    assert.equal(web.headers.get('content-security-policy'), 'frame-ancestors http://127.0.0.1:3081');
+    assert.ok(tokenFrom(await web.text()));
   }
 });
 

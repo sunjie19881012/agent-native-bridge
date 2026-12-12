@@ -1008,7 +1008,7 @@ for (const control of document.querySelectorAll('[data-picker]')) {
   control.addEventListener('click', () => $(control.dataset.picker).click());
 }
 const locationQuery = nativePanel?.query ?? new URLSearchParams(location.search);
-const embed = locationQuery.get('embed') === 'dsh' ? '&embed=dsh' : '';
+const embed = ['101-dsh', 'dsh'].includes(locationQuery.get('embed')) ? '&embed=' + locationQuery.get('embed') : '';
 const codex = new URLSearchParams((location.hash || '').slice(1)).get('codex');
 const panelScope = embed || (codex === null ? '' : '#codex=' + encodeURIComponent(codex));
 if (nativePanel) {

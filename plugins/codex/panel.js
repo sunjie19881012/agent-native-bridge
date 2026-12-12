@@ -34,7 +34,7 @@ async function navigate(page, query = new URLSearchParams()) {
       { status, code: data.error });
     return data;
   };
-  window.codexCommandCenter = { threadId: instance.threadId, query, request, navigate, listenerOptions: { signal } };
+  window.codexCommandCenter = { threadId: instance.threadId, target: instance.target, query, request, navigate, listenerOptions: { signal } };
   const poll = (fn, ms) => {
     if (signal.aborted) return;
     const timer = window.setInterval(() => {

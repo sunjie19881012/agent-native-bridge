@@ -24,13 +24,26 @@ export async function panelHtml() {
     + '<script type="module">\n' + scripts.join('\n') + '\n</script></body></html>';
 }
 
-export async function buildMarketplace(root) {
+export async function buildMarketplace(root, remoteHome) {
   const plugin = path.join(root, 'plugins', name);
   const catalog = path.join(root, '.agents', 'plugins');
   await mkdir(plugin, { recursive: true });
   await mkdir(catalog, { recursive: true });
   for (const file of ['plugin.json', 'mcp.json', 'server.mjs']) {
     await copyFile(new URL(file, source), path.join(plugin, file));
+  }
+  if (remoteHome) {
+    if (!/^\/home\/[a-z_][a-z0-9_-]*$/.test(remoteHome)) throw new Error('请提供 101 用户主目录');
+    const config = JSON.parse(await readFile(new URL('mcp.json', source), 'utf8'));
+    const server = config.mcpServers['command-center'];
+    // Codex requires a bare executable or a plugin-relative path. Desktop
+    // sessions on 101 do not inherit the interactive shell's nvm PATH.
+    server.command = 'sh';
+    server.args = ['./launch.sh'];
+    await writeFile(path.join(plugin, 'launch.sh'),
+      '#!/bin/sh\nexec "$HOME/.local/share/deepseek-harness/bin/node" "$(dirname "$0")/server.mjs"\n');
+    server.env = { AGENT_COMMAND_CENTER_SOCKET_DIR: remoteHome + '/.local/share/agent-command-center' };
+    await writeFile(path.join(plugin, 'mcp.json'), JSON.stringify(config, null, 2) + '\n');
   }
   await writeFile(path.join(plugin, 'panel.html'), await panelHtml());
   await writeFile(path.join(catalog, 'marketplace.json'), JSON.stringify({
@@ -41,5 +54,5 @@ export async function buildMarketplace(root) {
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   if (!process.argv[2]) throw new Error('请指定本地插件市场的输出目录');
-  await buildMarketplace(path.resolve(process.argv[2]));
+  await buildMarketplace(path.resolve(process.argv[2]), process.argv[3]);
 }

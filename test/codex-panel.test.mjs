@@ -6,9 +6,11 @@ import path from 'node:path';
 import test from 'node:test';
 import { createPanelServer } from '../plugins/codex/server.mjs';
 import { buildMarketplace } from '../scripts/build-codex-panel.mjs';
+import { EventEmitter } from 'node:events';
+import { startRemotePanel } from '../src/sidecar/remote-panel.mjs';
 
-async function fixture(request, html) {
-  const handle = createPanelServer({ request, html });
+async function fixture(request, html, target) {
+  const handle = createPanelServer({ request, html, target });
   let id = 0;
   const rpc = async (method, params) => (await handle({ jsonrpc: '2.0', id: ++id, method, params })).result;
   await rpc('initialize', { protocolVersion: '2025-11-25' });
@@ -77,6 +79,51 @@ test('面板仅使用宿主线程，拒绝跨线程、伪造来源、无身份�
     const input = JSON.parse(calls.at(-1).options.body);
     assert.deepEqual(input.desktopSource, { target: 'win-codex', sessionId: id });
   }
+});
+
+test('101 插件使用 Codex 允许的命令和包内启动脚本', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'codex-101-'));
+  await buildMarketplace(root, '/home/test');
+  const read = file => readFile(path.join(root, 'plugins/agent-command-center', file), 'utf8');
+  const server = JSON.parse(await read('mcp.json')).mcpServers['command-center'];
+  assert.equal(server.command, 'sh');
+  assert.match(await read(server.args[0]), /deepseek-harness\/bin\/node/);
+  assert.equal(server.env.AGENT_COMMAND_CENTER_SOCKET_DIR, '/home/test/.local/share/agent-command-center');
+});
+
+test('101 面板只接受 101 的线程来源，要求新版看板并保留发起端', async () => {
+  const calls = [], id = randomUUID();
+  const { send, open } = await fixture(async (url, options) => {
+    if (url.includes('dashboard-session')) return Response.json({
+      token: 'd'.repeat(64), desktopBinding: true, remoteBinding: true });
+    calls.push(JSON.parse(options.body));
+    return Response.json({ ok: true });
+  }, undefined, '101-codex');
+  const panel = await open(id);
+  assert.equal((await send(panel, id, '/api/create', { prompt: 'test',
+    desktopSource: { target: 'win-codex', sessionId: id } })).isError, true);
+  await send(panel, id, '/api/create', { prompt: 'test' });
+  assert.deepEqual(calls, [{ prompt: 'test', desktopSource: { target: '101-codex', sessionId: id } }]);
+  const legacy = await fixture(dashboard([]), undefined, '101-codex');
+  assert.equal((await legacy.send(await legacy.open(id), id, '/api/state')).isError, true);
+});
+
+test('反向连接仅在明确配置后启动，绑定私有套接字，随看板退出', () => {
+  const server = new EventEmitter(), child = new EventEmitter();
+  let ended = false;
+  child.stdin = { end() { ended = true; } };
+  startRemotePanel(server, 17788, {}, assert.fail);
+  const remote = { panelHome: '/home/test', sshTarget: 'fixture' };
+  startRemotePanel(server, 17788, remote, (bin, argv) => {
+    assert.equal(bin, 'ssh');
+    assert.match(argv[argv.indexOf('-R') + 1], /^\/home\/test\/\.local\/share\/agent-command-center\/panel-[a-f0-9]{16}\.sock:127\.0\.0\.1:17788$/);
+    assert.equal(argv.at(-2), 'fixture');
+    assert.match(argv.at(-1), /:700/);
+    return child;
+  });
+  server.emit('close');
+  assert.ok(ended);
+  child.emit('close');
 });
 
 test('旧版看板不允许静默丢失回推，网络失败不会重发派单', async () => {

@@ -1,9 +1,30 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 
 const name = 'agent-command-center';
+// SSH publishes a new socket name on each connection. Resolve it on every
+// request so a reconnect never requires restarting the Codex MCP process.
+export function socketRequest(directory) {
+  return async (url, options) => {
+    const socket = readFileSync(join(directory, 'current'), 'utf8').trim();
+    if (!/^panel-[0-9a-f]{16}\.sock$/.test(socket)) throw new Error('101 指挥中心连接尚未就绪');
+    return new Promise((resolve, reject) => {
+      const req = httpRequest(url, { socketPath: join(directory, socket), method: options.method,
+        signal: options.signal, headers: options.headers, agent: false }, response => {
+        const chunks = [];
+        response.on('data', chunk => chunks.push(chunk));
+        response.on('error', reject);
+        response.on('end', () => resolve(new Response(Buffer.concat(chunks), { status: response.statusCode })));
+      });
+      req.on('error', reject);
+      req.end(options.body);
+    });
+  };
+}
 const resource = { name: 'Agent 指挥中心', uri: 'ui://command-center/panel.html', mimeType: 'text/html;profile=mcp-app' };
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 const readRoutes = ['/api/state', '/api/summary', '/api/projects'];
@@ -26,7 +47,8 @@ const tools = [
 ];
 
 // Keep the dashboard token in the local stdio process. Never fetch a URL supplied by the app.
-export function createPanelServer({ port = 17788, request = fetch, html } = {}) {
+export function createPanelServer({ port = 17788, request = fetch, html, target = 'win-codex' } = {}) {
+  if (!['win-codex', '101-codex'].includes(target)) throw new Error('Codex 来源无效');
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('本机指挥中心端口无效');
   const base = 'http://127.0.0.1:' + port;
   const panels = new Map();
@@ -37,7 +59,9 @@ export function createPanelServer({ port = 17788, request = fetch, html } = {}) 
   async function connect() {
     const data = await local('/api/dashboard-session?dashboard=1&desktop=1').then(r => r.json());
     if (!/^[a-f0-9]{64}$/.test(data.token)) throw new Error('指挥中心暂未就绪');
-    if (data.desktopBinding !== true) throw new Error('请先更新本机指挥中心，当前版本还不支持 Codex 对话绑定');
+    if (data.desktopBinding !== true || target === '101-codex' && data.remoteBinding !== true) {
+      throw new Error('请先更新本机指挥中心，当前版本还不支持 Codex 对话绑定');
+    }
     return data.token;
   }
 
@@ -52,11 +76,11 @@ export function createPanelServer({ port = 17788, request = fetch, html } = {}) 
     }
     if ((!owner.threadId || !threadId) && body !== undefined) throw new Error('未取得 Codex 线程 ID，面板只读');
     if (body && ['/api/create', '/api/dispatch-queue'].includes(route)) {
-      if (body.desktopSource && (body.desktopSource.sessionId !== owner.threadId || body.desktopSource.target !== 'win-codex')) {
+      if (body.desktopSource && (body.desktopSource.sessionId !== owner.threadId || body.desktopSource.target !== target)) {
         throw new Error('派单来源与当前 Codex 对话不一致');
       }
       if (route === '/api/dispatch-queue' || body.prompt?.trim()) {
-        body.desktopSource = { target: 'win-codex', sessionId: owner.threadId };
+        body.desktopSource = { target, sessionId: owner.threadId };
       }
     }
     const send = key => local(path, { method: body ? 'POST' : 'GET',
@@ -100,7 +124,7 @@ export function createPanelServer({ port = 17788, request = fetch, html } = {}) 
     if (params?.name === 'command_center') {
       if (Object.keys(params.arguments ?? {}).length) return error(-32602, 'No arguments expected');
       const panel = randomUUID();
-      const owner = { threadId: typeof threadId === 'string' && uuid.test(threadId) ? threadId : null };
+      const owner = { target, threadId: typeof threadId === 'string' && uuid.test(threadId) ? threadId : null };
       if (panels.size >= 256) panels.delete(panels.keys().next().value);
       panels.set(panel, owner);
       return ok({ content: [{ type: 'text', text: 'Agent 指挥中心' }], _meta: { panel, ...owner } });
@@ -110,6 +134,7 @@ export function createPanelServer({ port = 17788, request = fetch, html } = {}) 
       return ok({ content: [], _meta: await action(params.arguments ?? {}, threadId) });
     } catch (e) {
       const text = e.name === 'TimeoutError' ? '请求超时，请先核对派单状态'
+        : target === '101-codex' && e.code ? '101 与 Windows 指挥中心的连接已断开，恢复后自动重连'
         : e instanceof TypeError ? '本机指挥中心连接失败，请检查 17788' : e.message;
       return ok({ isError: true, content: [{ type: 'text', text }] });
     }
@@ -117,7 +142,10 @@ export function createPanelServer({ port = 17788, request = fetch, html } = {}) 
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  const handle = createPanelServer({ port: Number(process.env.AGENT_NATIVE_BRIDGE_PORT || 17788) });
+  const directory = process.env.AGENT_COMMAND_CENTER_SOCKET_DIR;
+  const handle = createPanelServer(directory
+    ? { target: '101-codex', request: socketRequest(directory) }
+    : { port: Number(process.env.AGENT_NATIVE_BRIDGE_PORT || 17788) });
   const write = value => { if (value) process.stdout.write(JSON.stringify(value) + '\n'); };
   createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', line => {
     let message;

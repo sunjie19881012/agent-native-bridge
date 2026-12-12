@@ -15,7 +15,7 @@ import { thinkingLevels, workspaceProjects } from '../shared/creation.mjs';
 import { getDeepSeekPricingTier, readDshUsageSummary } from '../shared/dsh-usage.mjs';
 import { errorDetails } from '../shared/errors.mjs';
 import { workspaceKey } from '../shared/state.mjs';
-import { cageTargets, dshTargets, optionalTargets } from '../shared/targets.mjs';
+import { cageTargets, codexTargets, dshTargets, optionalTargets } from '../shared/targets.mjs';
 import { cleanPairText, validHostId } from '../shared/pairing.mjs';
 import { antigravityCatalogTarget, createAntigravityCatalog } from './antigravity-catalog.mjs';
 import { readAntigravityQuota } from './antigravity-quota.mjs';
@@ -26,6 +26,7 @@ import { createDiscussions, discussionTargets } from './discussions.mjs';
 import { gitDispatchSummary, gitRunner } from './git-summary.mjs';
 import { reviewDispatch } from './review-dispatch.mjs';
 import { createHeartbeat } from './heartbeat.mjs';
+import { startRemotePanel } from './remote-panel.mjs';
 import { startHostProxy } from './host-proxy.mjs';
 import { bodyJson, isLoopbackHost, isLoopbackOrigin, listenLoopback, sendJson, tokenMatches } from './http.mjs';
 import { dashboardUrlFor, defaultDashboardPort, runtimeName, runtimeUrl, startOwnedSidecar, validPort } from './runtime.mjs';
@@ -653,7 +654,7 @@ export async function startSidecar({
   // local adapter before dispatch and pin that workspace for the return trip.
   async function desktopDestination(body, fromDashboard) {
     const { target, sessionId } = body.desktopSource ?? {};
-    if (!fromDashboard || !['win-dsh', 'win-codex'].includes(target) || !isSession(sessionId)
+    if (!fromDashboard || !(dshTargets.includes(target) || codexTargets.includes(target)) || !isSession(sessionId)
         || !adapters[target]?.send || body.cageSessionId !== undefined || body.proof !== undefined
         || (body.target === target && body.sessionId === sessionId)) return null;
     const row = await Promise.resolve().then(() => adapters[target].status(sessionId)).catch(() => null);
@@ -810,8 +811,10 @@ export async function startSidecar({
       if (request.headers.origin && (dashboardPage || (!uiToken && !relayed)) && !isLoopbackOrigin(request.headers.origin)) {
         return answer(403, { error: 'invalid_origin' });
       }
-      const dshFrame = dashboardPage && url.searchParams.get('embed') === 'dsh';
-      const dshPolicy = { 'Content-Security-Policy': 'frame-ancestors dsh-app://app' };
+      const embed = url.searchParams.get('embed');
+      const dshFrame = dashboardPage && (embed === 'dsh' || embed === '101-dsh');
+      const dshPolicy = { 'Content-Security-Policy': embed === '101-dsh'
+        ? 'frame-ancestors http://127.0.0.1:3081' : 'frame-ancestors dsh-app://app' };
       if (request.method === 'GET' && url.pathname === '/discussion.html' && dashboardPage) {
         response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
           'X-Content-Type-Options': 'nosniff', ...(dshFrame ? dshPolicy : { 'Content-Security-Policy': "frame-ancestors 'self'" }) });
@@ -827,7 +830,7 @@ export async function startSidecar({
       if (request.method === 'GET' && url.pathname === '/api/dashboard-session') {
         if (!dashboardPage) return answer(404, { error: 'not_found' });
         return answer(closing ? 503 : 200, closing ? { error: 'unavailable' } : {
-          token: dashboardToken, ...(url.searchParams.get('desktop') === '1' && { desktopBinding: true })
+          token: dashboardToken, ...(url.searchParams.get('desktop') === '1' && { desktopBinding: true, remoteBinding: true })
         });
       }
       if (request.method === 'GET' && url.pathname === '/api/health') {
@@ -1185,6 +1188,7 @@ export async function startSidecar({
     if (!primary) server.close();
     throw error;
   }
+  if (fixedPort && config.remote?.panelHome) startRemotePanel(server, fixedPort, config.remote);
   primary?.setHandler(handle);
   refreshDshUsage();
   heartbeat.start();

@@ -296,7 +296,9 @@
   const byId = id => document.getElementById(id);
   const dashboardToken = '';
   const nativePanel = window.codexCommandCenter;
-  const embeddedDsh = Boolean(dashboardToken) && new URLSearchParams(location.search).get('embed') === 'dsh';
+  const embed = new URLSearchParams(location.search).get('embed');
+  const embeddedDsh = Boolean(dashboardToken) && (embed === 'dsh' || embed === '101-dsh');
+  const dshOrigin = embed === '101-dsh' ? 'http://127.0.0.1:3081' : 'dsh-app://app';
   const codexId = nativePanel ? nativePanel.threadId || ''
     : dashboardToken && !embeddedDsh ? new URLSearchParams((location.hash || '').slice(1)).get('codex') : null;
   const desktopMode = embeddedDsh || codexId !== null;
@@ -304,7 +306,7 @@
     if (new URLSearchParams(location.hash.slice(1)).get('codex') !== codexId) location.reload();
   });
   function discussionUrl(query) {
-    if (embeddedDsh) query.set('embed', 'dsh');
+    if (embeddedDsh) query.set('embed', embed);
     return '/discussion.html?' + query + (codexId !== null ? '#codex=' + encodeURIComponent(codexId) : '');
   }
   const discussionButton = byId('open-discussions');
@@ -353,14 +355,15 @@
   const validCageId = value => typeof value === 'string' && value.length === 36
     && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value);
 
-  let desktopSource = validCageId(codexId) ? { target: 'win-codex', sessionId: codexId } : null;
+  const codexTarget = nativePanel?.target === '101-codex' ? '101-codex' : 'win-codex';
+  let desktopSource = validCageId(codexId) ? { target: codexTarget, sessionId: codexId } : null;
   if (embeddedDsh) window.addEventListener('message', event => {
-    if (event.source !== window.parent || event.origin !== 'dsh-app://app' || event.data?.kind !== 'dsh-conversation') return;
+    if (event.source !== window.parent || event.origin !== dshOrigin || event.data?.kind !== 'dsh-conversation') return;
     const { sessionId } = event.data;
     if (typeof sessionId !== 'string' || !sessionId.trim() || sessionId.length > 200) return;
     // A new DSH tab scope mounts a new frame. Never move an open draft to another owner.
     if (desktopSource && desktopSource.sessionId !== sessionId) return;
-    desktopSource = { target: 'win-dsh', sessionId };
+    desktopSource = { target: embed === '101-dsh' ? '101-dsh' : 'win-dsh', sessionId };
     window.parent.postMessage({ kind: 'bridge-panel-ready', sessionId }, event.origin);
     updateCreateSubmit();
     if (state) update(state);
@@ -748,7 +751,8 @@
 
   function mainSessionLabel(source) {
     if (!source) return '';
-    const host = ({ 'cage-claude': '克小姐', 'win-dsh': '大肥鱼', 'win-codex': '约翰' })[source.target] || '吉米尼';
+    const host = ({ 'cage-claude': '克小姐', 'win-dsh': '大肥鱼', 'win-codex': '约翰',
+      '101-dsh': '小肥鱼', '101-codex': '马克' })[source.target] || '吉米尼';
     const title = source.title || (source.target === 'cage-claude'
       ? state.cageDestinations?.find(row => row.sessionId === source.sessionId)?.title : undefined);
     return host + ' · ' + (title || source.sessionId);
@@ -1313,7 +1317,8 @@
       const owner = info && desktopSource && mergedSessions(info).get(desktopSource.sessionId);
       banner.hidden = false;
       banner.textContent = desktopSource
-        ? (embeddedDsh ? '当前 DSH 对话' : nativePanel ? '当前 Codex 对话' : '固定 Codex 对话') + ' · ' + (owner?.title || desktopSource.sessionId)
+        ? (desktopSource.target.startsWith('101-') ? '101 · ' : '')
+          + (embeddedDsh ? '当前 DSH 对话' : nativePanel ? '当前 Codex 对话' : '固定 Codex 对话') + ' · ' + (owner?.title || desktopSource.sessionId)
         : nativePanel ? 'Codex 未提供线程 ID，当前仅可查看' : '尚未关联来源会话，暂不能派单';
       banner.title = currentId;
     }
