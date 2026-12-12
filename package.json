@@ -7,7 +7,8 @@
   "bin": { "agent-native-bridge": "./bin/install.mjs" },
   "files": ["bin/install.mjs", "bin/dashboard.mjs", "configs", "docs", "hooks.json", "logo.svg", "mcp_config.json", "plugin.json",
     "scripts/doctor.ps1", "scripts/install-codex-hook.ps1", "scripts/101-turn-watcher.mjs", "scripts/101-local-relay.mjs", "scripts/install.ps1",
-    "scripts/start-dashboard.ps1", "scripts/cage-origin-mcp.sh", "scripts/wsl-origin-mcp.sh", "plugins/dsh", "sidecars", "skills", "src"],
-  "scripts": { "test": "node --test test/*.test.mjs" },
+    "scripts/start-dashboard.ps1", "scripts/cage-origin-mcp.sh", "scripts/wsl-origin-mcp.sh", "scripts/build-codex-panel.mjs",
+    "plugins/dsh", "plugins/codex", "sidecars", "skills", "src"],
+  "scripts": { "test": "node --test test/*.test.mjs", "build:codex": "node scripts/build-codex-panel.mjs" },
   "dependencies": { "ws": "8.21.3" }
 }

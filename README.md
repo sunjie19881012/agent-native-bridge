@@ -6,9 +6,21 @@ Agent指挥中心（插件 ID 和命令 `agent-native-bridge`）可作为独立�
 
 DSH 桌面端使用 Better Sidebar 0.33.0 的原生右栏。先更新本机 17788 看板，再在 `plugins/dsh` 中用 `npm pack` 打包，使用 DSH 的 desktop 配置安装本地包。插件随会话打开单例标签，可以从侧栏的加号菜单重新打开。只允许 `dsh-app://app` 嵌入专用页面。普通看板仍拒绝嵌入。
 
-Codex 对话中运行 `node bin/dashboard.mjs --codex-link`，用内置浏览器打开输出的本机链接。页头标明固定的 Codex 对话，切到别的对话需要从那条对话打开对应链接。命令仅读取当前进程的 `CODEX_THREAD_ID`，不会启动服务。普通看板的“最近派单来源”不代表当前窗口。
+Codex 使用本地插件 **Agent 指挥中心**。在目标对话中打开插件的对话面板。每条对话有自己的面板实例，入口由用户打开，插件不会强制展开右栏。派单来源取自 Codex 调用的 `_meta.threadId`。缺少线程 ID 时只能查看，不能使用最近派单的会话代替。看板和讨论室打包成一个 MCP App 资源，面板通过本地 stdio 服务访问 17788，页面不持有看板令牌。
 
 这两个入口按会话 ID 筛选。填写首条消息后选择“创建并绑定”，或在目标卡片选择“派单并绑定到本对话”。看板先通过本机适配器核实来源 ID 和工作区，再派单。结果在来源空闲后回推，绑定信息不作为 MCP 身份凭证。没有首条消息时只创建。
+
+### 安装 Codex 插件
+
+先更新本机指挥中心。旧版不支持对话绑定，插件会提示先更新。在项目目录中将插件生成到一个专用的本地市场目录，保留该目录供后续更新。需要 Node.js 22.13 以上版本。
+
+~~~powershell
+npm run build:codex -- ..\..\tmp\command-center-market
+codex plugin marketplace add ..\..\tmp\command-center-market
+codex plugin add agent-command-center@command-center-local
+~~~
+
+在 Codex 插件列表确认已启用。验收时分别打开两条对话的面板，核对页头和“仅看当前对话”。选择测试会话派单，确认结果只回到发起线程。普通看板的“最近派单来源”不表示当前窗口。旧的 `--codex-link` 仅用于排查独立页面。
 
 ## 独立看板
 

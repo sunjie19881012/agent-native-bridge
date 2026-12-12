@@ -1,0 +1,129 @@
+import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+import { pathToFileURL } from 'node:url';
+
+const name = 'agent-command-center';
+const resource = { name: 'Agent 指挥中心', uri: 'ui://command-center/panel.html', mimeType: 'text/html;profile=mcp-app' };
+const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
+const readRoutes = ['/api/state', '/api/summary', '/api/projects'];
+const writeRoutes = ['/api/refresh', '/api/prefs', '/api/create', '/api/dispatch-queue', '/api/dispatch-queue/edit',
+  '/api/review-triage', '/api/answer', '/api/agy-cli', '/api/discussions', '/api/cage-quota/reset'];
+const tools = [
+  {
+    name: 'command_center', title: resource.name, description: '在当前对话打开 Agent 指挥中心。',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+    _meta: { ui: { resourceUri: resource.uri }, 'openai/ui': { entrypoints: [{ type: 'thread' }] } }
+  },
+  {
+    name: 'panel_request', title: '指挥中心面板操作', description: '仅供指挥中心面板使用。',
+    inputSchema: { type: 'object', properties: {
+      panel: { type: 'string' }, path: { type: 'string' }, body: { type: 'object' }
+    }, required: ['panel', 'path'], additionalProperties: false },
+    _meta: { ui: { visibility: ['app'] } }
+  }
+];
+
+// Keep the dashboard token in the local stdio process. Never fetch a URL supplied by the app.
+export function createPanelServer({ port = 17788, request = fetch, html } = {}) {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('本机指挥中心端口无效');
+  const base = 'http://127.0.0.1:' + port;
+  const panels = new Map();
+  let token;
+  async function local(path, options = {}) {
+    return request(base + path, { ...options, signal: AbortSignal.timeout(45000), redirect: 'error' });
+  }
+  async function connect() {
+    const data = await local('/api/dashboard-session?dashboard=1&desktop=1').then(r => r.json());
+    if (!/^[a-f0-9]{64}$/.test(data.token)) throw new Error('指挥中心暂未就绪');
+    if (data.desktopBinding !== true) throw new Error('请先更新本机指挥中心，当前版本还不支持 Codex 对话绑定');
+    return data.token;
+  }
+
+  async function action(args, threadId) {
+    const { panel, path, body } = args;
+    const owner = panels.get(panel);
+    if (!owner || (threadId !== undefined && threadId !== owner.threadId)) throw new Error('对话已变化，请重新打开指挥中心');
+    const route = typeof path === 'string' && path.split('?')[0];
+    if (!(body === undefined ? readRoutes : writeRoutes).includes(route)
+        || (body !== undefined && (!body || typeof body !== 'object' || Array.isArray(body)))) {
+      throw new Error('无效的面板操作');
+    }
+    if ((!owner.threadId || !threadId) && body !== undefined) throw new Error('未取得 Codex 线程 ID，面板只读');
+    if (body && ['/api/create', '/api/dispatch-queue'].includes(route)) {
+      if (body.desktopSource && (body.desktopSource.sessionId !== owner.threadId || body.desktopSource.target !== 'win-codex')) {
+        throw new Error('派单来源与当前 Codex 对话不一致');
+      }
+      if (route === '/api/dispatch-queue' || body.prompt?.trim()) {
+        body.desktopSource = { target: 'win-codex', sessionId: owner.threadId };
+      }
+    }
+    const send = key => local(path, { method: body ? 'POST' : 'GET',
+      headers: { 'X-Sidecar-Token': key, 'Content-Type': 'application/json' },
+      ...(body && { body: JSON.stringify(body) }) });
+    token ??= await connect();
+    let response = await send(token);
+    if (response.status === 401 && (await response.clone().json()).error === 'invalid_token') {
+      token = await connect();
+      response = await send(token);
+    }
+    return { status: response.status, data: await response.json() };
+  }
+
+  let initialized = false;
+  return async function handle(message) {
+    const { method, params, id } = message ?? {};
+    const ok = result => ({ jsonrpc: '2.0', id, result });
+    const error = (code, message) => ({ jsonrpc: '2.0', id: id ?? null, error: { code, message } });
+    if (message?.jsonrpc !== '2.0' || typeof method !== 'string') return error(-32600, 'Invalid request');
+    if (id === undefined) return;
+    if (method === 'initialize') {
+      initialized = true;
+      return ok({ protocolVersion: ['2025-11-25', '2025-06-18', '2025-03-26'].includes(params?.protocolVersion)
+        ? params.protocolVersion : '2025-11-25', capabilities: { resources: {}, tools: {} },
+        serverInfo: { name, version: '0.1.0' } });
+    }
+    if (method === 'ping') return ok({});
+    if (!initialized) return error(-32002, 'Server not initialized');
+    if (method === 'tools/list') return ok({ tools });
+    if (method === 'resources/list') return ok({ resources: [resource] });
+    if (method === 'resources/templates/list') return ok({ resourceTemplates: [] });
+    if (method === 'resources/read') {
+      if (params?.uri !== resource.uri) return error(-32002, 'Unknown resource');
+      return ok({ contents: [{ uri: resource.uri, mimeType: resource.mimeType,
+        text: html ?? readFileSync(new URL('panel.html', import.meta.url), 'utf8'),
+        _meta: { ui: { prefersBorder: false, csp: { connectDomains: [], resourceDomains: [] } } } }] });
+    }
+    if (method !== 'tools/call') return error(-32601, 'Method not found');
+    const threadId = params?._meta?.threadId;
+    if (params?.name === 'command_center') {
+      if (Object.keys(params.arguments ?? {}).length) return error(-32602, 'No arguments expected');
+      const panel = randomUUID();
+      const owner = { threadId: typeof threadId === 'string' && uuid.test(threadId) ? threadId : null };
+      if (panels.size >= 256) panels.delete(panels.keys().next().value);
+      panels.set(panel, owner);
+      return ok({ content: [{ type: 'text', text: 'Agent 指挥中心' }], _meta: { panel, ...owner } });
+    }
+    if (params?.name !== 'panel_request') return error(-32602, 'Unknown tool');
+    try {
+      return ok({ content: [], _meta: await action(params.arguments ?? {}, threadId) });
+    } catch (e) {
+      const text = e.name === 'TimeoutError' ? '请求超时，请先核对派单状态'
+        : e instanceof TypeError ? '本机指挥中心连接失败，请检查 17788' : e.message;
+      return ok({ isError: true, content: [{ type: 'text', text }] });
+    }
+  };
+}
+
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  const handle = createPanelServer({ port: Number(process.env.AGENT_NATIVE_BRIDGE_PORT || 17788) });
+  const write = value => { if (value) process.stdout.write(JSON.stringify(value) + '\n'); };
+  createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', line => {
+    let message;
+    try { message = JSON.parse(line); }
+    catch { return write({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }); }
+    handle(message).then(write, () => write({ jsonrpc: '2.0', id: message?.id ?? null,
+      error: { code: -32603, message: '指挥中心插件异常' } }));
+  });
+}

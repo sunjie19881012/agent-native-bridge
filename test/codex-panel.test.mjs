@@ -1,0 +1,97 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { createPanelServer } from '../plugins/codex/server.mjs';
+import { buildMarketplace } from '../scripts/build-codex-panel.mjs';
+
+async function fixture(request, html) {
+  const handle = createPanelServer({ request, html });
+  let id = 0;
+  const rpc = async (method, params) => (await handle({ jsonrpc: '2.0', id: ++id, method, params })).result;
+  await rpc('initialize', { protocolVersion: '2025-11-25' });
+  const open = async threadId => (await rpc('tools/call', {
+    name: 'command_center', arguments: {}, _meta: { threadId }
+  }))._meta.panel;
+  const send = (panel, threadId, route, body) => rpc('tools/call', {
+    name: 'panel_request', arguments: { panel, path: route, body }, _meta: { threadId }
+  });
+  return { rpc, open, send, handle };
+}
+
+test('Codex 本地市场包含线程入口、内置看板和讨论室，面板请求工具不向模型开放', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'codex-market-'));
+  await buildMarketplace(root);
+  const read = file => readFile(path.join(root, file), 'utf8');
+  const { plugins: [entry] } = JSON.parse(await read('.agents/plugins/marketplace.json'));
+  const base = entry.source.path;
+  assert.equal(JSON.parse(await read(base + '/plugin.json')).name, entry.name);
+  const server = JSON.parse(await read(base + '/mcp.json')).mcpServers['command-center'];
+  assert.equal(server.type, 'stdio');
+  assert.match(await read(path.join(base, server.args[0])), /createPanelServer/);
+  const html = await read(base + '/panel.html');
+  const { rpc } = await fixture(assert.fail, html);
+  const [open, request] = (await rpc('tools/list')).tools;
+  assert.deepEqual(open._meta['openai/ui'].entrypoints, [{ type: 'thread' }]);
+  assert.deepEqual(request._meta.ui.visibility, ['app']);
+  const [resource] = (await rpc('resources/read', { uri: open._meta.ui.resourceUri })).contents;
+  assert.equal(resource.mimeType, 'text/html;profile=mcp-app');
+  assert.match(resource.text, /function dashboardView/);
+  assert.match(resource.text, /function discussionView/);
+  assert.doesNotMatch(resource.text, /<iframe|http:\/\/127\.0\.0\.1:17788/);
+  assert.deepEqual(resource._meta.ui.csp.connectDomains, []);
+});
+
+function dashboard(calls, version = true) {
+  return async (url, options) => {
+    const route = new URL(url).pathname;
+    calls.push({ route, options });
+    if (route === '/api/dashboard-session') return Response.json({ token: 'd'.repeat(64), desktopBinding: version });
+    return Response.json({ ok: true });
+  };
+}
+
+test('面板仅使用宿主线程，拒绝跨线程、伪造来源、无身份写入和非看板接口', async () => {
+  const calls = [];
+  const { open, send, handle } = await fixture(dashboard(calls));
+  const a = randomUUID(), b = randomUUID();
+  const first = await open(a), second = await open(b), missing = await open(undefined);
+  const prompt = { prompt: '测试' };
+  assert.equal((await send(first, b, '/api/state')).isError, true);
+  assert.equal((await send(first, a, '/api/create', { ...prompt,
+    desktopSource: { target: 'win-codex', sessionId: b } })).isError, true);
+  assert.equal((await send(missing, undefined, '/api/create', prompt)).isError, true);
+  assert.equal((await send(first, undefined, '/api/refresh', {})).isError, true);
+  for (const url of ['/api/shutdown', '/api/dashboard-session', '/api/../api/nudge', '//example.org/']) {
+    assert.equal((await send(first, a, url, {})).isError, true);
+  }
+  await handle({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'panel_request', _meta: { threadId: a },
+    arguments: { panel: first, path: '/api/create', body: prompt } } });
+  assert.equal(calls.length, 0);
+  for (const [panel, id, route] of [[first, a, '/api/create'], [second, b, '/api/dispatch-queue']]) {
+    const response = await send(panel, id, route, { ...prompt });
+    assert.equal(response._meta.status, 200);
+    assert.ok(!JSON.stringify(response).includes('d'.repeat(64)));
+    const input = JSON.parse(calls.at(-1).options.body);
+    assert.deepEqual(input.desktopSource, { target: 'win-codex', sessionId: id });
+  }
+});
+
+test('旧版看板不允许静默丢失回推，网络失败不会重发派单', async () => {
+  const calls = [];
+  const id = randomUUID();
+  const legacy = await fixture(dashboard(calls, false));
+  const unsupported = await legacy.send(await legacy.open(id), id, '/api/create', { prompt: 'test' });
+  assert.match(unsupported.content[0].text, /请先更新/);
+  assert.deepEqual(calls.map(c => c.route), ['/api/dashboard-session']);
+  let writes = 0;
+  const current = await fixture((url, options) => {
+    if (options.method === 'POST') { writes++; throw new TypeError('offline'); }
+    return dashboard(calls)(url, options);
+  });
+  const result = await current.send(await current.open(id), id, '/api/create', { prompt: 'test' });
+  assert.equal(result.isError, true);
+  assert.equal(writes, 1);
+});

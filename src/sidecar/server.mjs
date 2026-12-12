@@ -826,7 +826,9 @@ export async function startSidecar({
       if (!url.pathname.startsWith('/api/')) return answer(404, { error: 'not_found' });
       if (request.method === 'GET' && url.pathname === '/api/dashboard-session') {
         if (!dashboardPage) return answer(404, { error: 'not_found' });
-        return answer(closing ? 503 : 200, closing ? { error: 'unavailable' } : { token: dashboardToken });
+        return answer(closing ? 503 : 200, closing ? { error: 'unavailable' } : {
+          token: dashboardToken, ...(url.searchParams.get('desktop') === '1' && { desktopBinding: true })
+        });
       }
       if (request.method === 'GET' && url.pathname === '/api/health') {
         if (request.headers['x-bridge-token'] !== undefined

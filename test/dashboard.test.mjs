@@ -58,6 +58,7 @@ test('桌面看板可以在服务重启后重新获取回环会话', async t => 
   assert.equal((await state(before)).status, 401);
   const endpoint = browser + '/api/dashboard-session';
   const renewed = await fetch(endpoint);
+  assert.equal((await fetch(endpoint + '?dashboard=1&desktop=1').then(r => r.json())).desktopBinding, true);
   assert.equal(renewed.headers.get('cache-control'), 'no-store');
   const { token } = await renewed.json();
   assert.notEqual(token, before);

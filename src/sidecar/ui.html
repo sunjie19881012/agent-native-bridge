@@ -295,8 +295,10 @@
   };
   const byId = id => document.getElementById(id);
   const dashboardToken = '';
+  const nativePanel = window.codexCommandCenter;
   const embeddedDsh = Boolean(dashboardToken) && new URLSearchParams(location.search).get('embed') === 'dsh';
-  const codexId = dashboardToken && !embeddedDsh ? new URLSearchParams((location.hash || '').slice(1)).get('codex') : null;
+  const codexId = nativePanel ? nativePanel.threadId || ''
+    : dashboardToken && !embeddedDsh ? new URLSearchParams((location.hash || '').slice(1)).get('codex') : null;
   const desktopMode = embeddedDsh || codexId !== null;
   if (dashboardToken && !embeddedDsh) window.addEventListener('hashchange', () => {
     if (new URLSearchParams(location.hash.slice(1)).get('codex') !== codexId) location.reload();
@@ -306,9 +308,13 @@
     return '/discussion.html?' + query + (codexId !== null ? '#codex=' + encodeURIComponent(codexId) : '');
   }
   const discussionButton = byId('open-discussions');
-  if (dashboardToken && discussionButton) {
+  function openDiscussions(query) {
+    if (nativePanel) return nativePanel.navigate('discussion', query);
+    location.assign(discussionUrl(query));
+  }
+  if ((dashboardToken || nativePanel) && discussionButton) {
     discussionButton.hidden = false;
-    discussionButton.addEventListener('click', () => location.assign(discussionUrl(new URLSearchParams('dashboard=1'))));
+    discussionButton.addEventListener('click', () => openDiscussions(new URLSearchParams('dashboard=1')));
   }
   let token = dashboardToken || new URLSearchParams(location.search).get('token') || window.sidecar?.token || '';
   let dashboardReconnect;
@@ -334,7 +340,7 @@
   let pendingTheme;
   // Undefined identifies a browser without a Cage host. Null is an explicit clear.
   let cageConversation;
-  const dashboardMode = () => Boolean(dashboardToken) || state?.mode === 'standalone';
+  const dashboardMode = () => Boolean(nativePanel || dashboardToken) || state?.mode === 'standalone';
 
   function hostConversation() {
     if (dashboardMode()) return '';
@@ -560,6 +566,7 @@
   }
 
   async function request(path, body, extraHeaders) {
+    if (nativePanel) return nativePanel.request(path, body);
     const headers = { ...extraHeaders };
     const conversationId = hostConversation();
     if (validHostId(conversationId)) {
@@ -721,7 +728,7 @@
 
   function discussionFromSession(row) {
     const query = new URLSearchParams({ dashboard: '1', hostTarget: row.target, hostSession: row.sessionId });
-    location.assign(discussionUrl(query));
+    openDiscussions(query);
   }
 
   function canHostDiscussion(row) {
@@ -1306,8 +1313,8 @@
       const owner = info && desktopSource && mergedSessions(info).get(desktopSource.sessionId);
       banner.hidden = false;
       banner.textContent = desktopSource
-        ? (embeddedDsh ? '当前 DSH 对话' : '固定 Codex 对话') + ' · ' + (owner?.title || desktopSource.sessionId)
-        : '尚未关联来源会话，暂不能派单';
+        ? (embeddedDsh ? '当前 DSH 对话' : nativePanel ? '当前 Codex 对话' : '固定 Codex 对话') + ' · ' + (owner?.title || desktopSource.sessionId)
+        : nativePanel ? 'Codex 未提供线程 ID，当前仅可查看' : '尚未关联来源会话，暂不能派单';
       banner.title = currentId;
     }
     const { pairedVisibleCount, outsideApprovalCount, otherPairedApprovalCount, effectiveOnlyCurrent } =
@@ -1387,7 +1394,10 @@
     const unfocused = background && typeof document.hasFocus === 'function' && !document.hasFocus();
     const headers = unfocused ? { 'X-Agy-Background-Poll': '1' } : undefined;
     try { update(await request('/api/state', undefined, headers)); }
-    catch { if (!state) feedback(dashboardMode() ? '等待 Agent指挥中心连接' : '等待插件侧栏服务连接'); }
+    catch (error) {
+      if (nativePanel) feedback(error.message);
+      else if (!state) feedback(dashboardMode() ? '等待 Agent指挥中心连接' : '等待插件侧栏服务连接');
+    }
   }
 
   const createPanel = byId('create-panel');
@@ -1571,7 +1581,7 @@
   byId('notifications').onclick = () => state && setPrefs({ notifications: !state.prefs.notifications });
   const themeToggle = byId('theme-toggle');
   applyTheme(document.documentElement.dataset.theme);
-  systemTheme?.addEventListener?.('change', () => { if (theme === 'auto') applyTheme(theme); });
+  systemTheme?.addEventListener?.('change', () => { if (theme === 'auto') applyTheme(theme); }, nativePanel?.listenerOptions);
   themeToggle.onclick = async () => {
     if (pendingTheme) return;
     const previousTheme = theme;
@@ -1611,8 +1621,8 @@
     applySearch('');
     searchInput.focus();
   });
-  document.addEventListener('visibilitychange', onFocus);
-  window.addEventListener('focus', onFocus);
+  document.addEventListener('visibilitychange', onFocus, nativePanel?.listenerOptions);
+  window.addEventListener('focus', onFocus, nativePanel?.listenerOptions);
   setInterval(() => { if (document.visibilityState === 'visible') void readState({ background: true }); }, 5000);
   void readState();
 </script>
