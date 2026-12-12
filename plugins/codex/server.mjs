@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { join } from 'node:path';
@@ -25,17 +25,25 @@ export function socketRequest(directory) {
     });
   };
 }
-const resource = { name: 'Agent 指挥中心', uri: 'ui://command-center/panel.html', mimeType: 'text/html;profile=mcp-app' };
+const panelName = 'Agent 指挥中心';
+const panelMime = 'text/html;profile=mcp-app';
+// Restored tabs may still request an older build or the original unversioned URL.
+// These aliases always read the same local file. Never resolve paths from client input.
+const panelUri = /^ui:\/\/command-center\/panel(?:-[a-f0-9]{16})?\.html$/;
+function panelResource(text) {
+  const version = createHash('sha256').update(text).digest('hex').slice(0, 16);
+  return { name: panelName, uri: 'ui://command-center/panel-' + version + '.html', mimeType: panelMime };
+}
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 const readRoutes = ['/api/state', '/api/summary', '/api/projects'];
 const writeRoutes = ['/api/refresh', '/api/prefs', '/api/create', '/api/dispatch-queue', '/api/dispatch-queue/edit',
   '/api/review-triage', '/api/answer', '/api/agy-cli', '/api/discussions', '/api/cage-quota/reset'];
-const tools = [
+const panelTools = resourceUri => [
   {
-    name: 'command_center', title: resource.name, description: '在当前对话打开 Agent 指挥中心。',
+    name: 'command_center', title: panelName, description: '在当前对话打开 Agent 指挥中心。',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: true, openWorldHint: false },
-    _meta: { ui: { resourceUri: resource.uri }, 'openai/ui': { entrypoints: [{ type: 'thread' }] } }
+    _meta: { ui: { resourceUri }, 'openai/ui': { entrypoints: [{ type: 'thread' }] } }
   },
   {
     name: 'panel_request', title: '指挥中心面板操作', description: '仅供指挥中心面板使用。',
@@ -52,6 +60,7 @@ export function createPanelServer({ port = 17788, request = fetch, html, target 
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('本机指挥中心端口无效');
   const base = 'http://127.0.0.1:' + port;
   const panels = new Map();
+  const readPanel = () => html ?? readFileSync(new URL('panel.html', import.meta.url), 'utf8');
   let token;
   async function local(path, options = {}) {
     return request(base + path, { ...options, signal: AbortSignal.timeout(45000), redirect: 'error' });
@@ -110,13 +119,15 @@ export function createPanelServer({ port = 17788, request = fetch, html, target 
     }
     if (method === 'ping') return ok({});
     if (!initialized) return error(-32002, 'Server not initialized');
-    if (method === 'tools/list') return ok({ tools });
-    if (method === 'resources/list') return ok({ resources: [resource] });
+    if (method === 'tools/list' || method === 'resources/list') {
+      const resource = panelResource(readPanel());
+      return method === 'tools/list' ? ok({ tools: panelTools(resource.uri) }) : ok({ resources: [resource] });
+    }
     if (method === 'resources/templates/list') return ok({ resourceTemplates: [] });
     if (method === 'resources/read') {
-      if (params?.uri !== resource.uri) return error(-32002, 'Unknown resource');
-      return ok({ contents: [{ uri: resource.uri, mimeType: resource.mimeType,
-        text: html ?? readFileSync(new URL('panel.html', import.meta.url), 'utf8'),
+      const uri = params?.uri;
+      if (typeof uri !== 'string' || !panelUri.test(uri)) return error(-32002, 'Unknown resource');
+      return ok({ contents: [{ uri, mimeType: panelMime, text: readPanel(),
         _meta: { ui: { prefersBorder: false, csp: { connectDomains: [], resourceDomains: [] } } } }] });
     }
     if (method !== 'tools/call') return error(-32601, 'Method not found');

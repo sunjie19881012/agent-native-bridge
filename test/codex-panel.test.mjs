@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { pathToFileURL } from 'node:url';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -49,6 +50,39 @@ test('Codex 本地市场包含线程入口、内置看板和讨论室，面板�
   assert.match(resource.text, /function setupGallery/);
   assert.doesNotMatch(resource.text, /<iframe|http:\/\/127\.0\.0\.1:17788/);
   assert.deepEqual(resource._meta.ui.csp.connectDomains, []);
+});
+
+test('Codex 面板原地更新时变更资源地址，已打开的线程和重连的旧标签仍能读取新版', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'codex-panel-update-'));
+  await buildMarketplace(root);
+  const dir = path.join(root, 'plugins', 'agent-command-center');
+  const { createPanelServer } = await import(pathToFileURL(path.join(dir, 'server.mjs')));
+  const connect = async () => {
+    const handle = createPanelServer();
+    const rpc = (method, params = {}) => handle({ jsonrpc: '2.0', id: 1, method, params });
+    await rpc('initialize');
+    return rpc;
+  };
+  const rpc = await connect();
+  const resourceUri = async () => (await rpc('tools/list')).result.tools[0]._meta.ui.resourceUri;
+  const first = await resourceUri();
+  assert.match(first, /^ui:\/\/command-center\/panel-[a-f0-9]{16}\.html$/);
+  assert.equal(first, await resourceUri());
+  const updated = '<html>更新后的会话面板</html>';
+  await writeFile(path.join(dir, 'panel.html'), updated);
+  const next = await resourceUri();
+  assert.notEqual(next, first);
+  assert.equal((await rpc('resources/list')).result.resources[0].uri, next);
+  for (const client of [rpc, await connect()]) {
+    for (const uri of ['ui://command-center/panel.html', first, next]) {
+      const [page] = (await client('resources/read', { uri })).result.contents;
+      assert.equal(page.uri, uri);
+      assert.equal(page.text, updated);
+    }
+    for (const uri of [next + '?x', 'ui://command-center/../server.mjs', 'ui://other/panel.html', [next]]) {
+      assert.equal((await client('resources/read', { uri })).error.code, -32002);
+    }
+  }
 });
 
 function dashboard(calls, version = true) {
