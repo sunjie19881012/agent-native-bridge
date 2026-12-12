@@ -146,8 +146,51 @@ textarea { resize: vertical; min-height: 72px; width: 100%; }
 dialog { width: min(710px, calc(100% - 20px)); max-height: 93vh; overflow: auto; color: var(--ink); background: var(--surface);
   border: 1px solid var(--line); border-radius: 14px; padding: 15px; }
 dialog::backdrop { background: #09101c80; }
-#results, .host-results { max-height: 245px; overflow: auto; display: grid; gap: 5px; }
-#results button, .host-results button { text-align: left; }
+.results, .host-results { max-height: 245px; overflow: auto; display: grid; gap: 5px; }
+.results button, .host-results button { text-align: left; }
+#post-file-list { overflow-wrap: anywhere; }
+#send-hint { font-size: 11px; }
+#dispatch-dialog { width: min(1160px, calc(100% - 20px)); padding: 0; overflow: hidden; }
+#dispatch-dialog[open] { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; height: min(820px, 93dvh); }
+#dispatch-dialog:not(.with-notes) { max-width: 710px; }
+#dispatch-dialog :is(header,footer) { padding: 10px 16px; }
+#dispatch-dialog header { border-bottom: 1px solid var(--line); }
+#dispatch-dialog footer { border-top: 1px solid var(--line); }
+#dispatch-heading { margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#dispatch-body { display: grid; grid-template-columns: minmax(0,1fr); min-height: 0; }
+#dispatch-notes, #draft-pane { min-width: 0; padding: 16px; overflow: auto; }
+#dispatch-notes { background: var(--background); border-right: 1px solid var(--line); }
+#dispatch-notes, #view-notes, #blank-dispatch { display: none; }
+.with-notes #blank-dispatch { display: inline-block; }
+#notes-drawer { inset: 0 0 0 auto; width: min(520px, 96vw); height: 100dvh; max-height: 100dvh; margin: 0; }
+#notes-drawer > .row { position: sticky; top: -15px; padding: 10px 0; background: var(--surface); }
+#draft-tabs { padding-bottom: 14px; }
+#draft-tabs button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+#draft-tabs button[aria-pressed=true] { background: var(--tint); border-color: var(--accent); color: var(--accent); }
+.draft, .tasks, .existing-session { display: grid; gap: 9px; min-width: 0; }
+.draft { padding: 0; margin: 0; border: 0; grid-template-columns: minmax(0,1fr); }
+.draft .grid :is(select,input), .session-search { min-width: 0; width: 100%; }
+.destination, #dispatch-status { overflow-wrap: anywhere; }
+.task { padding: 9px 10px; background: var(--background); border-radius: var(--radius); }
+.task label { display: flex; gap: 5px; align-items: center; margin-bottom: 5px; }
+.task textarea { display: block; min-height: 76px; }
+.task input { flex: none; }
+.task textarea:disabled { opacity: .65; }
+.results { max-height: 175px; grid-template-columns: minmax(0,1fr); }
+.results button { white-space: normal; overflow-wrap: anywhere; }
+@media (min-width: 901px) {
+  .with-notes #dispatch-body { grid-template-columns: minmax(0, 43fr) minmax(0, 57fr); }
+  .with-notes #dispatch-notes { display: block; }
+}
+@media (max-width: 900px) {
+  .with-notes #view-notes { display: inline-block; }
+}
+@media (max-width: 540px) {
+  #dispatch-dialog :is(header,footer), #draft-pane { padding: 9px; }
+  #dispatch-status { flex-basis: 100%; }
+  #dispatch-heading { flex-basis: 100%; }
+  #send-hint { order: 1; width: 100%; text-align: right; }
+}
 .status { margin: 0; padding: 2px 14px; }
 body > .status { grid-row: 2; }
 .status:empty { display: none; }
@@ -192,14 +235,16 @@ body > .status { grid-row: 2; }
     <section id="stream" aria-label="讨论消息" tabindex="0"></section>
     <form id="post" hidden>
       <div class="drop" id="post-drop">
-        <textarea id="message" aria-label="发言" placeholder="输入发言，键入 @ 选择成员" maxlength="24000"></textarea>
+        <textarea id="message" aria-label="发言" aria-describedby="send-hint" placeholder="输入发言，键入 @ 选择成员" maxlength="24000"></textarea>
         <div class="row" id="mentions" hidden aria-label="提及成员"></div>
         <div class="row">
           <button class="small-button" type="button" data-picker="post-images">图片</button>
           <button class="small-button" type="button" data-picker="post-files">文件</button>
           <input id="post-images" type="file" accept="image/*" multiple hidden>
           <input id="post-files" type="file" multiple hidden>
-          <small class="grow" id="post-file-list"></small><button class="primary" type="submit">发送</button>
+          <small class="grow" id="post-file-list"></small>
+          <small id="send-hint">Ctrl + Enter 发送，Enter 换行</small>
+          <button id="send-message" class="primary" type="submit" aria-keyshortcuts="Control+Enter">发送</button>
         </div>
       </div>
     </form>
@@ -234,34 +279,56 @@ body > .status { grid-row: 2; }
     <p class="muted" id="create-status" role="status"></p>
   </form>
 </dialog>
-<dialog id="dispatch-dialog">
-  <form id="dispatch">
-    <h2>派单</h2>
-    <div class="row"><button id="existing-mode" type="button">选择已有会话</button><button id="new-mode" type="button">新建会话</button></div>
-    <section id="existing-session">
-      <div class="row" id="filters"></div>
-      <input id="session-search" type="search" placeholder="搜索标题、工作区或端" aria-label="搜索现有会话">
-      <div id="results"></div>
+<dialog id="dispatch-dialog" aria-labelledby="dispatch-heading">
+  <header class="row">
+    <h2 id="dispatch-heading" class="grow">派单</h2>
+    <button id="view-notes" class="small-button">查看纪要</button>
+    <button id="blank-dispatch" class="small-button">＋ 自定义派单</button>
+    <button data-close="dispatch-dialog" class="ghost" aria-label="关闭派单">✕</button>
+  </header>
+  <div id="dispatch-body">
+    <aside id="dispatch-notes"></aside>
+    <section id="draft-pane">
+      <div id="draft-tabs" class="row" aria-label="按负责人切换派单"></div>
+      <div id="drafts"></div>
     </section>
-    <section id="new-session" class="grid" hidden>
-      <label>目标端 <select id="dispatch-target"></select></label>
-      <label>工作区 <input id="dispatch-workspace" list="dispatch-projects"><datalist id="dispatch-projects"></datalist></label>
-      <label class="full">会话标题 <input id="dispatch-title" maxlength="120"></label>
+  </div>
+  <footer class="row">
+    <span id="dispatch-status" class="grow muted" role="status"></span>
+    <button id="send-one">确认派单</button>
+    <button id="send-all" class="primary">确认全部派出</button>
+  </footer>
+</dialog>
+<dialog id="notes-drawer" aria-label="讨论纪要">
+  <div class="row"><strong class="grow">讨论纪要</strong><button data-close="notes-drawer">返回派单</button></div>
+  <div id="drawer-preview"></div>
+</dialog>
+<template id="draft-template">
+  <fieldset class="draft">
+    <div class="row"><strong class="grow">派单内容</strong><small class="destination"></small></div>
+    <div class="tasks"></div>
+    <div class="row"><button class="existing-mode">选择已有会话</button><button class="new-mode">新建会话</button></div>
+    <section class="existing-session">
+      <div class="row filters"></div>
+      <input class="session-search" type="search" placeholder="搜索标题、工作区或端" aria-label="搜索现有会话">
+      <div class="results"></div>
+    </section>
+    <section class="new-session grid" hidden>
+      <label>目标端 <select class="target"></select></label>
+      <label>工作区 <input class="workspace" placeholder="工作区绝对路径"><datalist></datalist></label>
+      <label class="full">会话标题 <input class="title" maxlength="120"></label>
     </section>
     <div class="grid">
-      <label>模型 <input id="dispatch-model" maxlength="128" placeholder="沿用默认"></label>
-      <label>思考强度 <select id="dispatch-thinking"></select></label>
-      <label class="full">派单内容 <textarea id="dispatch-prompt" required maxlength="110000"></textarea></label>
+      <label>模型 <input class="model" maxlength="128" placeholder="沿用默认"></label>
+      <label>思考强度 <select class="thinking"></select></label>
     </div>
-    <div class="row" id="dispatch-extras">
-      <label><input type="checkbox" id="include-summary">附纪要</label>
-      <label><input type="checkbox" id="include-attachments">附原始附件</label>
-      <label><input type="checkbox" id="return-to-host">完成后回推给主持人</label>
+    <div class="row extras">
+      <label><input type="checkbox" class="include-summary">附纪要</label>
+      <label><input type="checkbox" class="include-attachments">附原始附件</label>
+      <label><input type="checkbox" class="return-to-host">完成后回推给主持人</label>
     </div>
-    <p class="muted" id="dispatch-status" role="status"></p>
-    <div class="row"><button type="button" data-close="dispatch-dialog">取消</button><button class="primary" type="submit">提交派单</button></div>
-  </form>
-</dialog>
+  </fieldset>
+</template>
 <script type="module">
 const dashboardToken = '';
 const nativePanel = window.codexCommandCenter;
@@ -280,12 +347,8 @@ let activeRoom;
 let renderKey;
 let targets = {};
 let localDiscussionTargets = [];
-let selectedTarget = '';
-let selectedSession;
 let dispatchRoom;
-let usingNew = false;
 let createId;
-let dispatchId;
 let refreshing = false;
 const catalogs = new Map();
 
@@ -311,7 +374,7 @@ async function api(url, body) {
   if (nativePanel) return nativePanel.request(url, body);
   const res = await fetch(url, body ? { method: 'POST', headers, body: JSON.stringify(body) } : { headers });
   const result = await res.json();
-  if (!res.ok || result.error) throw new Error(result.message ?? result.error?.message ?? result.error ?? '操作失败');
+  if (!res.ok || result.error) throw Object.assign(new Error(result.message ?? result.error?.message ?? result.error ?? '操作失败'), { status: res.status });
   return result;
 }
 const discuss = body => api('/api/discussions', body);
@@ -727,6 +790,14 @@ const createFiles = fileControls('create');
 const postFiles = fileControls('post');
 const message = $('message');
 
+message.addEventListener('keydown', event => {
+  if (event.key !== 'Enter' || !event.ctrlKey || event.altKey || event.shiftKey || event.metaKey
+      || event.isComposing || event.keyCode === 229) return;
+  event.preventDefault();
+  const submit = $('send-message');
+  if (!event.repeat && !submit.disabled && !$('post').hidden) $('post').requestSubmit(submit);
+});
+
 message.addEventListener('input', () => {
   const found = /(?<![a-z0-9._%+-])[@＠]([^\s@＠]*)$/iu.exec(message.value.slice(0, message.selectionStart));
   const picker = $('mentions');
@@ -937,10 +1008,6 @@ function sessions() {
     return [...rows.values()].filter(row => row.workspacePath && row.sessionId).map(row => ({ ...row, target }));
   });
 }
-function updateDispatchOverrides() {
-  const target = usingNew ? $('dispatch-target').value : selectedSession?.target;
-  $('dispatch-model').disabled = $('dispatch-thinking').disabled = !target?.endsWith('-codex');
-}
 function renderChoices({ filters, search, list, filter, selection, chooseFilter, chooseSession, allowed = configuredTargets() }) {
   const choices = sessions().filter(row => allowed.includes(row.target));
   filters.replaceChildren(...['', ...allowed].map(target =>
@@ -954,76 +1021,258 @@ function renderChoices({ filters, search, list, filter, selection, chooseFilter,
     row.target === selection?.target && row.sessionId === selection.sessionId)));
   if (!filtered.length) list.append(node('small', '没有匹配的会话'));
 }
-function renderSessionChoices() {
-  renderChoices({ filters: $('filters'), search: $('session-search'), list: $('results'), filter: selectedTarget,
-    selection: selectedSession, chooseFilter: value => { selectedTarget = value; renderSessionChoices(); },
-    chooseSession: value => { selectedSession = value; renderSessionChoices(); updateDispatchOverrides(); } });
+let drafts = [];
+let currentDraft;
+let sending = false;
+
+function refreshDrafts() {
+  let count = 0;
+  for (const draft of drafts) {
+    const selected = draft.count();
+    if (selected && !draft.locked) count++;
+    draft.tab.textContent = draft.name + ' · ' + (draft.receipt || (selected ? selected + ' 项' : '未选'));
+    draft.tab.setAttribute('aria-pressed', draft === currentDraft);
+    draft.editor.hidden = draft !== currentDraft;
+  }
+  $('send-one').disabled = sending || currentDraft.locked || !currentDraft.count();
+  $('send-one').textContent = drafts.length > 1 ? '仅派当前' : '确认派单';
+  $('send-one').classList.toggle('primary', drafts.length === 1);
+  $('send-all').hidden = drafts.length === 1;
+  $('send-all').disabled = sending || !count;
+  $('send-all').textContent = '确认派出 ' + count + ' 份';
+  $('dispatch-status').textContent = currentDraft.notice || (dispatchRoom ? '已选 ' + count + ' 份派单' : '');
 }
-async function loadDispatchProjects() {
-  const target = $('dispatch-target').value;
-  updateDispatchOverrides();
-  $('dispatch-workspace').value = '';
-  try {
-    const data = await catalog(target);
-    if ($('dispatch-target').value !== target) return;
-    $('dispatch-projects').replaceChildren(...data.projects.map(item => option(item.path, item.label)));
-    $('dispatch-workspace').value ||= data.projects.length === 1 ? data.projects[0].path : '';
-  } catch (error) { status(error.message, 'dispatch-status'); }
+
+function chooseDraft(draft) {
+  currentDraft = draft;
+  refreshDrafts();
+  $('draft-pane').scrollTop = 0;
 }
-function setMode(value) {
-  usingNew = value;
-  $('new-session').hidden = !value;
-  $('existing-session').hidden = value;
-  $('new-mode').setAttribute('aria-pressed', value);
-  $('existing-mode').setAttribute('aria-pressed', !value);
-  updateDispatchOverrides();
+
+function addDraft(name, member, tasks) {
+  const editor = $('draft-template').content.firstElementChild.cloneNode(true);
+  const field = cls => editor.querySelector('.' + cls);
+  const host = dispatchRoom?.members.find(row => row.role === 'host');
+  const target = field('target');
+  const workspace = field('workspace');
+  const back = field('return-to-host');
+  const match = configuredTargets().includes(member?.target) ? member : undefined;
+  const draft = { name, editor, tab: button('', () => chooseDraft(draft)), operationId: crypto.randomUUID() };
+  const entries = tasks.map((task, index) => {
+    const box = node('div', undefined, 'task');
+    const check = node('input');
+    check.type = 'checkbox';
+    check.checked = !task.suggested;
+    const caption = task.suggested ? '从纪要提取，核对后勾选' : '任务 ' + (index + 1);
+    const label = node('label');
+    label.append(check, document.createTextNode(caption));
+    const text = node('textarea');
+    text.maxLength = 110000;
+    text.placeholder = '填写需要执行的任务和验收要求';
+    text.setAttribute('aria-label', name + ' · ' + caption);
+    text.value = task.prompt;
+    text.rows = Math.min(10, Math.max(3, task.prompt.split('\n').length));
+    check.onchange = refreshDrafts;
+    box.append(label, text);
+    field('tasks').append(box);
+    return { check, text };
+  });
+  draft.count = () => entries.filter(entry => entry.check.checked).length;
+  field('extras').hidden = !dispatchRoom;
+  field('include-summary').disabled = !dispatchRoom?.summary;
+  field('include-attachments').disabled = !dispatchRoom?.attachments?.length;
+  field('thinking').replaceChildren(option('', '沿用默认'), ...levels.map(level => option(level)));
+  target.replaceChildren(option('', '请选择目标端'), ...configuredTargets().map(id => option(id, labels[id] + ' · ' + id)));
+  target.value = match?.target ?? '';
+  workspace.value = match?.workspacePath ?? '';
+  const projectsId = 'projects-' + draft.operationId;
+  editor.querySelector('datalist').id = projectsId;
+  workspace.setAttribute('list', projectsId);
+  field('title').value = dispatchRoom ? (dispatchRoom.title + ' · ' + name).slice(0, 120) : '';
+
+  let filter = match?.target ?? '';
+  let selection = match?.existing && sessions().find(row => row.target === match.target && row.sessionId === match.sessionId
+    && row.workspacePath === match.workspacePath);
+  let usingNew;
+  function updateDestination() {
+    const id = usingNew ? target.value : selection?.target;
+    field('model').disabled = field('thinking').disabled = !id?.endsWith('-codex');
+    back.disabled = !host?.sessionId || (!usingNew && id === host.target && selection?.sessionId === host.sessionId);
+    if (back.disabled) back.checked = false;
+    field('destination').textContent = id ? (usingNew ? '新建 · ' : '已有 · ') + id
+      + (usingNew ? '' : ' · ' + (selection.title || selection.sessionId)) : '请选择执行会话';
+  }
+  function choices() {
+    renderChoices({ filters: field('filters'), search: field('session-search'), list: field('results'), filter, selection,
+      chooseFilter: value => { filter = value; choices(); },
+      chooseSession: value => { selection = value; choices(); updateDestination(); } });
+  }
+  async function projects() {
+    const id = target.value;
+    const list = editor.querySelector('datalist');
+    list.replaceChildren();
+    if (!id) return;
+    try {
+      const data = await catalog(id);
+      if (target.value !== id) return;
+      list.replaceChildren(...data.projects.map(item => option(item.path, item.label)));
+      if (data.projects.length === 1 && !workspace.value) workspace.value = data.projects[0].path;
+    } catch {
+      if (target.value === id && !workspace.value) workspace.placeholder = '未取得项目，请输入绝对路径';
+    }
+  }
+  function setMode(value) {
+    usingNew = value;
+    field('new-session').hidden = !value;
+    field('existing-session').hidden = value;
+    field('new-mode').setAttribute('aria-pressed', value);
+    field('existing-mode').setAttribute('aria-pressed', !value);
+    if (value) void projects();
+    else choices();
+    updateDestination();
+  }
+  field('session-search').oninput = choices;
+  field('existing-mode').onclick = () => setMode(false);
+  field('new-mode').onclick = () => setMode(true);
+  target.onchange = () => {
+    workspace.value = target.value === match?.target ? match.workspacePath : '';
+    updateDestination();
+    void projects();
+  };
+  // Dedicated discussion sessions were asked to participate read-only.
+  // Reuse a work session only when the room explicitly identifies it.
+  setMode(Boolean(match && !selection));
+  draft.request = () => {
+    const selected = entries.filter(entry => entry.check.checked).map(entry => entry.text.value.trim());
+    if (selected.some(text => !text)) throw Error('请填写或取消勾选空任务');
+    const prompt = selected.join('\n\n');
+    if (prompt.length > 110000) throw Error('派单内容超过 110000 字符，请精简');
+    if (!usingNew && !selection) throw Error('请选择现有会话或新建会话');
+    if (usingNew && (!target.value || !workspace.value.trim() || !field('title').value.trim())) {
+      throw Error('请填写目标端、工作区和会话标题');
+    }
+    if (usingNew && !(target.value.startsWith('win-') ? /^(?:[a-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/i : /^\//).test(workspace.value.trim())) {
+      throw Error('请填写目标端的工作区绝对路径');
+    }
+    return { action: 'dispatch', roomId: dispatchRoom?.id, operationId: draft.operationId,
+      target: usingNew ? target.value : selection.target,
+      workspacePath: usingNew ? workspace.value.trim() : selection.workspacePath,
+      sessionId: usingNew ? undefined : selection.sessionId, title: usingNew ? field('title').value.trim() : undefined,
+      model: field('model').disabled ? undefined : field('model').value.trim() || undefined,
+      thinking: field('thinking').disabled ? undefined : field('thinking').value || undefined,
+      prompt, includeSummary: field('include-summary').checked, includeAttachments: field('include-attachments').checked,
+      returnToHost: back.checked };
+  };
+  drafts.push(draft);
+  $('draft-tabs').append(draft.tab);
+  $('drafts').append(editor);
+  return draft;
 }
+
+function blankDraft() {
+  return addDraft(dispatchRoom ? '自定义 ' + (drafts.length + 1) : '独立派单', null, [{ prompt: '' }]);
+}
+
 async function openDispatch(value) {
   try {
     await refreshTargets();
+    if ($('dispatch-dialog').open) return;
     dispatchRoom = value;
-    dispatchId = crypto.randomUUID();
-    selectedTarget = '';
-    selectedSession = undefined;
-    $('dispatch').reset();
-    $('dispatch-target').replaceChildren(...configuredTargets().map(target => option(target)));
-    $('dispatch-thinking').replaceChildren(option('', '沿用默认'), ...levels.map(level => option(level)));
-    $('dispatch-extras').hidden = !value;
-    $('return-to-host').disabled = !value?.members.find(member => member.role === 'host')?.sessionId;
-    $('include-summary').disabled = !value?.summaryPath;
-    $('include-attachments').disabled = !value?.attachments.length;
-    $('dispatch-prompt').value = value?.summary ?? '';
-    $('dispatch-title').value = value ? ('讨论结论 · ' + value.title).slice(0, 120) : '';
-    status('', 'dispatch-status');
-    setMode(false);
-    renderSessionChoices();
+    drafts = [];
+    $('draft-tabs').replaceChildren();
+    $('drafts').replaceChildren();
+    $('dispatch-heading').textContent = value ? '派单 · ' + value.title : '独立派单';
+    $('dispatch-dialog').classList.toggle('with-notes', Boolean(value));
+    const notes = $('dispatch-notes');
+    notes.replaceChildren();
+    if (value) {
+      notes.append(node('h2', value.summary ? '主持人纪要' : '讨论中 · 主持人发言'), renderMarkdown(value.summary ?? value.hostNote));
+      if (value.attachments?.length) {
+        notes.append(node('h3', '原始附件'));
+        for (const file of value.attachments) notes.append(node('div', file.name, 'pre'));
+      }
+      const groups = new Map();
+      for (const task of value.tasks ?? []) {
+        const key = task.memberId ?? 'unassigned:' + task.owner;
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(task);
+      }
+      for (const tasks of groups.values()) {
+        const member = value.members.find(row => row.id === tasks[0].memberId);
+        addDraft(member ? displayName(member) : tasks[0].owner, member, tasks);
+      }
+    }
+    if (!drafts.length) {
+      const draft = blankDraft();
+      if (value) draft.notice = '没有识别到已确认任务，请参照纪要填写。';
+    }
+    chooseDraft(drafts[0]);
     $('dispatch-dialog').showModal();
   } catch (error) { status(error.message); }
 }
-$('dispatch-alone').addEventListener('click', () => openDispatch());
-$('existing-mode').addEventListener('click', () => setMode(false));
-$('new-mode').addEventListener('click', () => { setMode(true); void loadDispatchProjects(); });
-$('dispatch-target').addEventListener('change', loadDispatchProjects);
-$('session-search').addEventListener('input', renderSessionChoices);
-$('dispatch').addEventListener('submit', async event => {
-  event.preventDefault();
-  event.submitter.disabled = true;
-  try {
-    if (!usingNew && !selectedSession) throw new Error('请选择一个现有会话');
-    const result = await discuss({ action: 'dispatch', roomId: dispatchRoom?.id, operationId: dispatchId,
-      target: usingNew ? $('dispatch-target').value : selectedSession.target,
-      workspacePath: usingNew ? $('dispatch-workspace').value : selectedSession.workspacePath,
-      sessionId: usingNew ? undefined : selectedSession.sessionId, title: usingNew ? $('dispatch-title').value : undefined,
-      model: $('dispatch-model').disabled ? undefined : $('dispatch-model').value || undefined,
-      thinking: $('dispatch-thinking').disabled ? undefined : $('dispatch-thinking').value || undefined,
-      prompt: $('dispatch-prompt').value, includeSummary: $('include-summary').checked, includeAttachments: $('include-attachments').checked,
-      returnToHost: $('return-to-host').checked });
-    if (!['accepted', 'queued', 'created'].includes(result.result)) throw new Error(result.reason ?? '派单回执未知，请核对目标会话');
+$('dispatch-alone').onclick = () => openDispatch(room?.summary || room?.hostNote ? room : undefined);
+$('blank-dispatch').onclick = () => chooseDraft(blankDraft());
+$('view-notes').onclick = () => {
+  $('drawer-preview').replaceChildren(...Array.from($('dispatch-notes').children, child => child.cloneNode(true)));
+  $('notes-drawer').showModal();
+};
+
+async function submitDrafts(all) {
+  if (sending) return;
+  const batch = [];
+  for (const draft of all ? drafts : [currentDraft]) {
+    if (draft.locked || !draft.count()) continue;
+    try { batch.push([draft, draft.request()]); }
+    catch (error) {
+      draft.notice = error.message;
+      chooseDraft(draft);
+      return;
+    }
+  }
+  if (!batch.length) return;
+  sending = true;
+  $('dispatch-body').inert = true;
+  $('blank-dispatch').disabled = true;
+  $('dispatch-dialog').querySelector('[data-close]').disabled = true;
+  refreshDrafts();
+  let failed;
+  for (const [draft, body] of batch) {
+    $('dispatch-status').textContent = '正在派给 ' + draft.name + '…';
+    try {
+      const result = await discuss(body);
+      const delivery = result.result === 'created' && result.promptDelivery ? result.promptDelivery : result;
+      if (['created', 'accepted', 'queued'].includes(delivery.result)) {
+        draft.receipt = delivery.result === 'queued' ? '已排队' : '已受理';
+        draft.notice = draft.receipt;
+        draft.locked = true;
+      } else {
+        const reason = result.result === 'created' ? '会话已创建，请核对首条消息' : delivery.reason || '请核对原会话';
+        throw Object.assign(Error(reason), { rejected: result.result === 'not_sent' });
+      }
+    } catch (error) {
+      failed ??= draft;
+      // A lost response may conceal a successful creation. Only a definite
+      // rejection may be edited and retried with a new operation ID.
+      draft.locked = !error.rejected && error.status !== 400;
+      if (!draft.locked) draft.operationId = crypto.randomUUID();
+      draft.receipt = draft.locked ? '待核对' : '未完成';
+      draft.notice = draft.locked ? '请核对目标会话，避免重复派单。' + readableError(error.message) : readableError(error.message);
+    }
+    draft.editor.disabled = !!draft.locked;
+  }
+  sending = false;
+  $('dispatch-body').inert = false;
+  $('blank-dispatch').disabled = false;
+  $('dispatch-dialog').querySelector('[data-close]').disabled = false;
+  chooseDraft(failed ?? drafts.find(draft => !draft.locked && draft.count()) ?? currentDraft);
+  if (!failed && drafts.every(draft => draft.locked && draft.receipt !== '待核对')) {
     $('dispatch-dialog').close();
-    status(result.result === 'queued' ? '派单已排队' : '派单已受理');
-  } catch (error) { status(error.message, 'dispatch-status'); }
-  finally { event.submitter.disabled = false; }
-});
+    status(drafts.map(draft => draft.name + ' · ' + draft.receipt).join('，'));
+  }
+}
+$('dispatch-dialog').oncancel = event => { if (sending) event.preventDefault(); };
+$('send-one').onclick = () => submitDrafts(false);
+$('send-all').onclick = () => submitDrafts(true);
 for (const control of document.querySelectorAll('[data-close]')) {
   control.addEventListener('click', () => $(control.dataset.close).close());
 }

@@ -177,11 +177,14 @@ test('discussion isolates round one, resumes durable member turns and closes wit
   await engine.tick();
   await engine.tick();
   assert.match(native.calls.at(-1).prompt, /讨论已收尾/);
-  native.finish('cage-claude', '## 共识\n可以实行。');
+  assert.match(native.calls.at(-1).prompt, /负责人 \| 任务内容 \| 交付物 \| 验收标准/);
+  native.finish('cage-claude', '## 共识\n可以实行。\n## 已确认任务\n- 约翰：补测试\n## 待老板拍板\n- 小深：上线');
   await engine.tick();
   await engine.tick();
   const final = await view();
   assert.equal(final.state, 'finished');
+  assert.deepEqual(final.tasks, [{ memberId: final.members[1].id, owner: '约翰', prompt: '补测试' }]);
+  assert.equal((await view(participant)).tasks, undefined);
   assert.match(await readFile(final.summaryPath, 'utf8'), /首轮议题[\s\S]*可以实行/);
   assert.equal((await engine.action({ action: 'read', roomId, full: true }, participant)).room.messages.length, 6);
   await engine.close();

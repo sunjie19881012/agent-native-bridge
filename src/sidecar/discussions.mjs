@@ -4,6 +4,7 @@ import path from 'node:path';
 import { thinkingLevels } from '../shared/creation.mjs';
 import { workspaceKey } from '../shared/state.mjs';
 import { hasDispatchedTurn } from '../shared/conversation.mjs';
+import { discussionTasks } from './discussion-tasks.mjs';
 
 const roles = ['host', 'lead', 'participant'];
 export const discussionTargets = ['win-codex', 'win-antigravity', 'win-dsh', 'cage-claude'];
@@ -214,7 +215,11 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       const positions = room.members.map(member => member.name + '：'
         + (room.messages.findLast(row => row.author === member.id)?.content.slice(0, 1600) ?? '未取得答复')).join('\n');
       return [identity, original, '各方最后一次发言：\n' + positions, transcript.slice(-64_000),
-        '讨论已收尾。请用 Markdown 给出议题原文、共识、分歧、各方最终立场和待老板决定的事项。'].join('\n\n');
+        '讨论已收尾。请用 Markdown 给出议题原文、共识、分歧、各方最终立场和待老板决定的事项。',
+        '如有已确认的执行任务，另写“## 已确认任务”，严格使用下表，每项一行，同一人可有多项。'
+        + '负责人填写单个成员原名（' + room.members.map(row => row.name).join('、') + '），未指定时填“待分配”。'
+        + '未约定的交付物和验收标准留空。提议、分歧和待拍板事项不得列入。没有已确认任务时写“## 已确认任务”并在下一行写“无”。不要自行派单。'
+        + '\n\n| 负责人 | 任务内容 | 交付物 | 验收标准 |\n|---|---|---|---|'].join('\n\n');
     }
     return [identity, bounds, '第 ' + job.round + ' 轮。主持人纪要：\n' + (room.hostNote ?? '暂无'),
       '增量消息及发给你的提及：\n' + (transcript || '暂无'), '还需全文时可从讨论室读取。'].join('\n\n');
@@ -562,7 +567,10 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       const room = locate(body.roomId);
       const projection = room && publicRoom(room, viewer, body.full === true);
       if (!projection) throw Object.assign(new Error('讨论不存在或当前会话没有权限'), { status: 404 });
-      if (body.action === 'read') return { room: projection };
+      if (body.action === 'read') {
+        if (!viewer && room.summary) projection.tasks = discussionTasks(room.summary, projection.members);
+        return { room: projection };
+      }
       if (body.action === 'confirm-ready' && canManage(room, viewer) && room.phase === 'approve' && room.state === 'running') {
         room.phase = 'discussion';
         if (host(room).existing) {
