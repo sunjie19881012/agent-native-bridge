@@ -825,10 +825,13 @@ async function panelFixture(snapshot, conversationId, { systemDark = false, cach
   const ids = ['views','view-list','view-title','album','filters','filter','session-info','group-mode','board','sync-status', 'synced', 'usage', 'refresh', 'pause', 'reset-cage-quota', 'notifications', 'theme-toggle', 'current-only',
     'target-tabs', 'controller', 'outside-approvals', 'feedback', 'targets', 'search', 'clear-search', 'new-session', 'create-panel',
     'create-target', 'create-thinking', 'create-model', 'create-model-input', 'create-workspace', 'create-workspace-input', 'create-title', 'create-prompt',
-    'create-submit', 'create-cancel', 'desktop-source'];
+    'create-submit', 'create-cancel', 'desktop-source', 'direct-message'];
   const nodes = new Map(ids.map(id => [id, testNode(id)]));
   const get = id => id.startsWith('icon-') ? { content: { cloneNode: () => testNode('svg') } } : nodes.get(id);
   get('create-panel').hidden = true;
+  const direct = get('direct-message');
+  direct.showModal = () => { direct.open = true; };
+  direct.close = () => { direct.open = false; };
   const requests = [];
   const storage = new Map(cachedTheme ? [['agent-native-bridge.theme', cachedTheme]] : []);
   storage.set('agent-native-bridge.grouped', String(grouped));
@@ -1057,7 +1060,7 @@ test('桌面侧栏只认宿主会话，忽略其他窗口和最近派单，固�
   assert.doesNotMatch(web.get('targets').textContent, /任务二/);
 });
 
-test('桌面追加派单按新来源绑定，旧的 Cage 主会话不会收到新回执', async t => {
+test('桌面卡片直接发消息按新来源绑定，旧的 Cage 主会话不会收到新回执', async t => {
   const desktopSource = { target: 'win-dsh', sessionId: 'desktop' };
   const f = await fixture(t, { 'prefs.json': { sessions: {
     [autoReadKey]: { mainSession: { target: 'cage-claude', sessionId: randomUUID() } }
@@ -1069,7 +1072,7 @@ test('桌面追加派单按新来源绑定，旧的 Cage 主会话不会收到�
     [target]: { send: async () => ({ result: 'accepted', turnId: lastTurn }) }
   } });
   const input = { target, sessionId: id, expectedWorkspace: '/mock', prompt: '接续', gitSummary: false,
-    desktopSource, operationId: randomUUID() };
+    desktopSource, directMessage: true, operationId: randomUUID() };
   const result = await f.request('POST', '/api/dispatch-queue', input);
   assert.equal(result.body.result, 'accepted');
   assert.equal(autoReadPref(f).mainSession.target, 'win-dsh');
@@ -1376,7 +1379,7 @@ test('近期会话前 8 条直接展示，余项折叠，紧凑行可复制与�
   let prevented = false;
   await copy.events.contextmenu({ preventDefault() { prevented = true; } });
   assert.equal(prevented, true);
-  assert.equal(copied.at(-1), '请使用 win-codex 会话 idle-0（标题：idle-0，工作区：/mock/workspace）：');
+  assert.equal(copied.at(-1), '请只读查看 win-codex 会话 idle-0（标题：idle-0，工作区：/mock/workspace），不要派单或绑定。');
   expand.events.click();
   assert.equal(compact().length, 7);
   f.update({ ...snapshot, sampledAt: new Date(2000).toISOString() });
@@ -1767,7 +1770,8 @@ test('搜索到其他对话卡片后，更多面板及其展开状态跨刷新�
   assert.equal(more.attributes['aria-expanded'], 'true');
   f.update({ ...snapshot, sampledAt: new Date(2000).toISOString() });
   assert.equal(panel().hidden, false);
-  const [visibility] = panel().children;
+  const [direct, visibility] = panel().children;
+  assert.equal(direct.textContent, '直接发消息');
   assert.equal(visibility.textContent, '隐藏');
   await visibility.events.click();
   assert.deepEqual(JSON.parse(f.requests.at(-1)[1].body), { target: row.target, sessionId: row.sessionId, hidden: true });
@@ -1798,7 +1802,7 @@ test('「读会话」展开现有摘要，切换收起内容时不重新请求',
     ['/api/state', '/api/summary?target=win-codex&sessionId=fixture-summary', '/api/state']);
 });
 
-test('「引用」左键复制 JSON，右键禁止菜单并复制可续写提示词', async () => {
+test('「引用」左键复制定位 JSON，右键只读提示词，两者均不派单、不改变绑定', async () => {
   const row = { ...panelRow('win-codex', 'fixture-reference', 'active'),
     title: ' \x00Draft\nreview\x7f ', workspacePath: '\t/mock/a\tb\r ', activeTurnId: 'fixture-turn' };
   const snapshot = { maxAutoReads: 5, targets: { [row.target]: panelTarget([row]) },
@@ -1808,7 +1812,8 @@ test('「引用」左键复制 JSON，右键禁止菜单并复制可续写提示
   const copy = () => f.get('targets').children[0].children.find(node => node.tag === 'article')
     .children.find(node => node.className === 'actions').children[0].children[1];
   assert.equal(copy().textContent, '引用');
-  assert.equal(copy().title, '左键复制引用 JSON；右键复制可续写提示词');
+  assert.equal(copy().title, '左键复制会话引用，右键复制只读提示词。均不绑定会话');
+  const before = f.requests.length;
   await copy().events.click();
   assert.deepEqual(JSON.parse(writes.at(-1)), { target: row.target, sessionId: row.sessionId,
     expectedWorkspace: row.workspacePath, expectedTurnId: row.activeTurnId });
@@ -1817,18 +1822,19 @@ test('「引用」左键复制 JSON，右键禁止菜单并复制可续写提示
   let prevented = 0;
   const contextmenu = () => copy().events.contextmenu({ preventDefault() { prevented++; } });
   await contextmenu();
-  assert.equal(writes.at(-1), '请使用 win-codex 会话 fixture-reference（标题：Draft review，工作区：/mock/a b，当前轮次：fixture-turn）：');
-  assert.equal(f.get('feedback').textContent, '已复制可续写提示词，粘贴到对话框即可补充需求');
+  assert.equal(writes.at(-1), '请只读查看 win-codex 会话 fixture-reference（标题：Draft review，工作区：/mock/a b，当前轮次：fixture-turn），不要派单或绑定。');
+  assert.equal(f.get('feedback').textContent, '已复制只读提示词');
+  assert.equal(f.requests.length, before);
 
   const partial = { ...row, title: '\n\x7f', workspacePath: '/mock/workspace', activeTurnId: null };
   f.update({ ...snapshot, targets: { [row.target]: panelTarget([partial]) } });
   await contextmenu();
-  assert.equal(writes.at(-1), '请使用 win-codex 会话 fixture-reference（工作区：/mock/workspace）：');
+  assert.equal(writes.at(-1), '请只读查看 win-codex 会话 fixture-reference（工作区：/mock/workspace），不要派单或绑定。');
   await copy().events.click();
   assert.equal('expectedTurnId' in JSON.parse(writes.at(-1)), false);
   f.update({ ...snapshot, targets: { [row.target]: panelTarget([{ ...partial, workspacePath: undefined }]) } });
   await contextmenu();
-  assert.equal(writes.at(-1), '请使用 win-codex 会话 fixture-reference：');
+  assert.equal(writes.at(-1), '请只读查看 win-codex 会话 fixture-reference，不要派单或绑定。');
   assert.equal(prevented, 3);
 });
 
@@ -2011,6 +2017,108 @@ test('等待审批每轮只提醒一次，既不读正文也不计数，中断�
 
 const cageRecipient = { target: 'cage-claude', sessionId: 'cage-discussion',
   title: '克小姐调度会话', workspacePath: '/cage/myWork', state: 'idle' };
+
+test('卡片直接发消息：已完成会话可发送，心跳保留草稿，切换 Cage 会话不能误发', async () => {
+  assert.doesNotMatch(pages.dashboard, /dispatch-alone|追加派单/);
+  const row = { ...panelRow(target, id), outcome: 'completed' };
+  const snapshot = { mode: 'standalone', prefs: { sessions: { [autoReadKey]: { starred: true } } },
+    targets: { [target]: panelTarget([row]) } };
+  const messages = [];
+  const f = await panelFixture(snapshot, '', { dashboardToken: 'test', webView: true, requestOverride(route, options) {
+    if (route === '/api/dispatch-queue') {
+      messages.push(JSON.parse(options.body));
+      return Response.json({ result: 'queued' });
+    }
+  } });
+  const sessionId = randomUUID();
+  const select = sessionId => f.hostMessage({ kind: 'cage-wsl-conversation', sessionId });
+  select(sessionId);
+  f.get('search').value = row.title;
+  f.get('search').events.input();
+  const card = f.get('targets').children.find(node => node.tag === 'section').children.find(node => node.tag === 'article');
+  const direct = card.children.find(node => node.className === 'more-panel').children[0];
+  direct.events.click();
+  const dialog = f.get('direct-message');
+  const prompt = dialog.children.find(node => node.tag === 'textarea');
+  prompt.value = '只读检查';
+  f.update({ ...snapshot, sampledAt: new Date(2000).toISOString() });
+  assert.equal(dialog.children.find(node => node.tag === 'textarea').value, '只读检查');
+  const send = dialog.children.at(-1).children.at(-1);
+  assert.equal(send.textContent, '发送并绑定');
+  select(randomUUID());
+  await send.events.click();
+  assert.match(dialog.textContent, /已切换/);
+  assert.equal(messages.length, 0);
+  select(sessionId);
+  await send.events.click();
+  assert.equal(dialog.open, false);
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].cageSessionId, sessionId);
+  assert.equal(messages[0].sessionId, id);
+  assert.equal(messages[0].prompt, '只读检查');
+  assert.equal(messages[0].directMessage, true);
+});
+
+test('独立看板仅发送，不借用最近派单来源或目标上一次的绑定', async t => {
+  const old = { target: 'cage-claude', sessionId: randomUUID() };
+  const prefs = { sessions: { [autoReadKey]: { mainSession: old } } };
+  const snapshot = { mode: 'standalone', prefs, currentInitiator: old,
+    targets: { [target]: panelTarget([panelRow(target, id)]) } };
+  const f = await fixture(t, { 'prefs.json': prefs }, undefined, { mode: 'standalone',
+    adapterMethods: { [target]: { send: async () => ({ result: 'accepted', turnId: lastTurn }) } } });
+  const panel = await panelFixture(snapshot, '', { dashboardToken: 'fixture', async requestOverride(path, options) {
+    if (path !== '/api/dispatch-queue') return;
+    const result = await f.request('POST', path, JSON.parse(options.body));
+    return Response.json(result.body, { status: result.status });
+  } });
+  const card = panel.get('targets').children.find(node => node.tag === 'section').children.find(node => node.tag === 'article');
+  card.children.find(node => node.className === 'more-panel').children[0].events.click();
+  const dialog = panel.get('direct-message');
+  assert.match(dialog.textContent, /本次仅发送/);
+  dialog.children.find(node => node.tag === 'textarea').value = '独立消息';
+  await dialog.children.at(-1).children.at(-1).events.click();
+  assert.equal(dialog.open, false);
+  assert.equal(autoReadPref(f).mainSession, null);
+});
+
+test('Antigravity 卡片消息必须与宿主当前会话一致才能绑定', async t => {
+  const f = await fixture(t, {}, undefined, { adapterMethods: {
+    [target]: { send: async () => ({ result: 'accepted', turnId: lastTurn }) }
+  } });
+  const message = { target, sessionId: id, expectedWorkspace: '/mock', operationId: randomUUID(),
+    directMessage: true, conversationId: 'current_chat', prompt: '接续', gitSummary: false };
+  const send = value => f.request('POST', '/api/dispatch-queue', message, { 'X-Agy-Conversation-Id': value });
+  assert.equal((await send('other_chat')).status, 409);
+  assert.equal((await send('current_chat')).body.result, 'accepted');
+  assert.equal(autoReadPref(f).mainSession.sessionId, 'current_chat');
+});
+
+test('Cage 卡片发往 101 时只认当前来源，拒绝失联来源，忙时排队并把回复送回新来源', async t => {
+  const owner = { ...cageRecipient, sessionId: randomUUID(), canSend: true };
+  const returns = [];
+  let busy = true;
+  const old = { target: 'win-dsh', sessionId: 'other' };
+  const f = await fixture(t, { 'prefs.json': { sessions: { [autoReadKey]: { mainSession: old } } } }, 'cage-claude',
+    { mode: 'standalone', adapterMethods: {
+      'cage-claude': { status: async key => key === owner.sessionId ? owner : null,
+        sendReturn: async args => { returns.push(args); return { result: 'accepted' }; } },
+      [target]: { send: async () => busy ? { result: 'not_sent', reason: 'queue_waiting_for_idle' }
+        : { result: 'accepted', turnId: lastTurn } }
+    } });
+  const input = { target, sessionId: id, expectedWorkspace: '/mock', operationId: randomUUID(),
+    directMessage: true, prompt: '核对结果', gitSummary: false };
+  const send = fields => f.request('POST', '/api/dispatch-queue', { ...input, ...fields });
+  assert.equal((await send({})).status, 409);
+  assert.equal((await send({ cageSessionId: randomUUID() })).status, 409);
+  assert.equal((await send({ cageSessionId: owner.sessionId })).body.result, 'queued');
+  assert.equal(autoReadPref(f).mainSession.sessionId, old.sessionId);
+  busy = false;
+  await probe(f);
+  assert.equal(autoReadPref(f).mainSession.sessionId, owner.sessionId);
+  f.conclude();
+  await probe(f);
+  assert.deepEqual(returns.map(row => row.sessionId), [owner.sessionId]);
+});
 
 test('Cage 右栏创建 101 会话时绑定已就绪的主会话，并将首轮结果推回该会话', async t => {
   const recipient = { ...cageRecipient, sessionId: randomUUID(), canSend: true };

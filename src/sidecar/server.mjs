@@ -673,6 +673,15 @@ export async function startSidecar({
 
   const desktopUnavailable = { error: 'desktop_source_unavailable', message: '无法核对来源会话或目标与来源相同，本次操作未执行' };
 
+  // A dashboard return address is not a credential for MCP dispatch.
+  async function cageDestination(sessionId) {
+    const destination = await Promise.resolve().then(() => cage?.status(sessionId)).catch(() => null);
+    if (destination?.sessionId !== sessionId || destination.canSend !== true
+        || typeof destination.workspacePath !== 'string' || !path.posix.isAbsolute(destination.workspacePath)) return null;
+    return { target: 'cage-claude', sessionId, expectedWorkspace: destination.workspacePath,
+      title: cleanPairText(destination.title, 80) };
+  }
+
   async function createSession(body, uiConversationId, answer, hostView, fromDashboard) {
     const { target, workspacePath, thinking } = body;
     if (!isTarget(target) || !adapters[target]?.create) return answer(400, { error: 'invalid_target', message: '请选择已配置的目标端' });
@@ -710,14 +719,10 @@ export async function startSidecar({
           || !prompt || !cageAutoReadSources.includes(target)) {
         return answer(400, { error: 'invalid_create_binding', message: '请选择支持回推的目标端并填写首条消息' });
       }
-      // The dashboard chooses a return destination. MCP dispatch identity still requires its own proof.
-      const destination = await Promise.resolve().then(() => cage?.status(sessionId)).catch(() => null);
-      if (destination?.sessionId !== sessionId || destination.canSend !== true
-          || typeof destination.workspacePath !== 'string' || !path.posix.isAbsolute(destination.workspacePath)) {
+      source = await cageDestination(sessionId);
+      if (!source) {
         return answer(409, { error: 'cage_create_binding_unavailable', message: '当前 Cage 会话暂不可接收回推，尚未创建目标会话' });
       }
-      source = { target: 'cage-claude', sessionId, expectedWorkspace: destination.workspacePath,
-        title: cleanPairText(destination.title, 80) };
     }
     const operationId = source && prompt !== undefined ? randomUUID() : undefined;
     const dispatchStartedAt = clock();
@@ -1020,11 +1025,29 @@ export async function startSidecar({
         const destination = proof === undefined ? undefined : await verifyOrigin(proof);
         if (proof !== undefined && !destination) return answer(200, { result: 'not_sent', reason: 'cage_origin_unavailable' });
         const desktop = body.desktopSource !== undefined;
-        const source = desktop ? await desktopDestination(body, queueViaUi && fromDashboard)
-          : destination ? { ...destination, target: 'cage-claude' }
-          : queueViaUi ? preference(target + ':' + sessionId).mainSession ?? null
-          : validHostId(conversationId) ? { target: 'antigravity', sessionId: conversationId, projectId } : null;
-        if (desktop && !source) return answer(409, desktopUnavailable);
+        let source;
+        if (desktop) {
+          source = await desktopDestination(body, queueViaUi && fromDashboard);
+          if (!source) return answer(409, desktopUnavailable);
+        } else if (body.directMessage === true || body.cageSessionId !== undefined) {
+          // Never inherit an earlier sender when writing from a session card.
+          if (!queueViaUi || proof !== undefined || body.directMessage !== true) return answer(403, desktopUnavailable);
+          if (body.cageSessionId !== undefined) {
+            if (!fromDashboard || !cageAutoReadSources.includes(target) || typeof body.cageSessionId !== 'string'
+                || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(body.cageSessionId)) return answer(400, desktopUnavailable);
+            source = await cageDestination(body.cageSessionId);
+            if (!source) return answer(409, { error: 'cage_source_unavailable', message: '当前 Cage 会话暂不可接收回推，消息未发送' });
+          } else if (validHostId(uiConversationId) && uiConversationId === conversationId) {
+            source = { target: 'antigravity', sessionId: uiConversationId,
+              projectId: validHostId(uiProjectId) ? uiProjectId : undefined };
+          } else if (fromDashboard && body.unbound === true && conversationId === undefined) {
+            source = null;
+          } else return answer(409, desktopUnavailable);
+        } else {
+          source = destination ? { ...destination, target: 'cage-claude' }
+            : queueViaUi ? preference(target + ':' + sessionId).mainSession ?? null
+            : validHostId(conversationId) ? { target: 'antigravity', sessionId: conversationId, projectId } : null;
+        }
         const reviewer = reviewTarget === undefined ? undefined
           : { target: reviewTarget, sessionId: reviewSessionId, workspacePath: reviewWorkspace };
         if (reviewer && (!source || !adapters[reviewer.target]?.send || !isSession(reviewer.sessionId)

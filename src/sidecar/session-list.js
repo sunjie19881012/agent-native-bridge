@@ -110,10 +110,6 @@ function sessionDetail(item) {
   const content = info.readOnly ? compactSession(row, info.reachable, state.prefs.sessions, watched, true)
     : card(row, info.reachable, state.prefs.sessions, watched);
   const focused = detail.contains(document.activeElement) ? document.activeElement : null;
-  const dispatch = content.querySelector('details.workspace');
-  const old = detail.dataset.key === key && detail.querySelector('details.workspace');
-  // Keep an unsent follow-up (including reviewer selection) through heartbeat updates.
-  if (dispatch && old && dispatch.dataset.binding === old.dataset.binding && (old.open || old.querySelector('textarea').value)) dispatch.replaceWith(old);
   if (detail.dataset.key !== key) detail.scrollTop = 0;
   detail.dataset.key = key;
   detail.replaceChildren(identity, content);
