@@ -171,6 +171,7 @@
   .actions-end button { font-size: 14px; color: var(--muted); }
   .actions-end .star-button[aria-pressed="true"] { color: #f59e0b; }
   .auto-read-error { margin-top: 6px; color: var(--failure); font-size: 11px; }
+  .return-queue { margin-top: 5px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
   .more-panel { display: grid; gap: 5px; margin-top: 7px; padding-top: 6px; border-top: 1px dashed var(--border); }
   .summary { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; padding: 7px 0 0;
     border-top: 1px solid var(--border); margin-top: 7px; }
@@ -761,6 +762,25 @@
     return host + ' · ' + (title || source.sessionId);
   }
 
+  function showReturnQueue(container, key) {
+    const groups = new Map();
+    for (const job of state.dispatchQueue ?? []) {
+      if (!job.returnFor) continue;
+      const destination = job.target + ':' + job.sessionId;
+      if (job.returnFor !== key && destination !== key) continue;
+      if (!groups.has(destination)) groups.set(destination, []);
+      groups.get(destination).push(job);
+    }
+    for (const jobs of groups.values()) {
+      const first = jobs[0];
+      const reason = first.waitReason ? ' · ' + first.waitReason : '';
+      const label = '回推排队中 · 第 ' + first.position + ' 位，共 ' + first.total + ' 条';
+      const status = el('div', 'return-queue', label + reason);
+      status.title = '本会话待回推 ' + jobs.length + ' 条，队列位置：' + jobs.map(job => job.position).join('、');
+      container.append(status);
+    }
+  }
+
   function card(row, reachable, preferences, isMonitored = true, collapse) {
     const key = row.target + ':' + row.sessionId;
     const pref = preferences[key] || {};
@@ -894,7 +914,7 @@
       node.append(waiting);
     }
     for (const job of state.dispatchQueue ?? []) {
-      if (job.target !== row.target || job.sessionId !== row.sessionId) continue;
+      if (job.returnFor || job.target !== row.target || job.sessionId !== row.sessionId) continue;
       const queueRow = el('div', 'actions');
       queueRow.append(el('span', 'workspace', job.status === 'queued' ? '排队中 · 第 ' + job.position + ' 位'
         : job.status === 'sending' ? '正在派单' : job.status === 'unknown' ? '派单结果待核对' : '派单失败'));
@@ -996,6 +1016,7 @@
     secondary.append(star, more);
     options.append(primary, secondary);
     node.append(options, panel);
+    showReturnQueue(node, key);
     if (row.returnExpiredAt) node.append(el('p', 'auto-read-error', '回推已过期，请在原会话查看'));
     if (pref.returnError) node.append(el('p', 'auto-read-error', pref.returnError));
     if (pref.returnNotice) node.append(el('p', 'muted', pref.returnNotice));
@@ -1174,6 +1195,7 @@
       badge.title = badge.textContent;
       main.append(badge);
     }
+    showReturnQueue(main, key);
     if (row.returnExpiredAt) main.append(el('span', 'compact-sub', '回推已过期，请在原会话查看'));
     const actions = el('div', 'compact-actions');
     actions.append(copyButton(row, '引用'));

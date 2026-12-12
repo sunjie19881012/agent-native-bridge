@@ -6,7 +6,7 @@ const fingerprint = (target, input, source, notice) => createHash('sha256')
     notice?.reviewer, notice?.gitSummary, notice?.autoReadOnFinish])).digest('hex');
 const resultFor = job => job.result ?? { result: 'queued', operationId: job.operationId };
 
-export function createDispatchQueue({ previous, save, deliver, accepted }) {
+export function createDispatchQueue({ previous, save, deliver, accepted, deliverCageReturn }) {
   const jobs = Array.isArray(previous?.jobs) ? previous.jobs.filter(job => job?.operationId) : [];
   for (const job of jobs) {
     if (job.status === 'sending') {
@@ -31,6 +31,19 @@ export function createDispatchQueue({ previous, save, deliver, accepted }) {
     if (active.has(key)) return;
     const pending = (async () => {
       if (job.status === 'accepted') return flushAccepted(job);
+      if (job.notice?.cageReturn) {
+        // Keep the original route on disk until auto-read has committed the
+        // receipt. Cage reconciles an interrupted attempt by stable request ID.
+        const outcome = await deliverCageReturn(job.notice.cageReturn);
+        if (outcome?.result === 'queued') {
+          if (job.waitReason === outcome.reason) return;
+          job.waitReason = outcome.reason;
+        } else {
+          jobs.splice(jobs.indexOf(job), 1);
+        }
+        await persist();
+        return;
+      }
       job.status = 'sending';
       await persist();
       let result;
@@ -78,23 +91,25 @@ export function createDispatchQueue({ previous, save, deliver, accepted }) {
       const wait = jobs.some(row => belongs(row, job) && ['queued', 'sending', 'accepted'].includes(row.status));
       jobs.push(job);
       await persist();
-      if (!wait) await run(job);
+      if (!wait && !notice?.cageReturn) await run(job);
       return resultFor(job);
     },
-    async tick({ discussionsOnly = false } = {}) {
+    async tick({ discussionsOnly = false, returnsOnly = false } = {}) {
       const next = new Map();
       for (const job of jobs) {
         if (!['queued', 'accepted'].includes(job.status)) continue;
         const key = job.target + ':' + job.sessionId;
         if (!next.has(key)) next.set(key, job);
       }
-      const ready = [...next.values()].filter(job => !discussionsOnly || job.notice?.roomId);
+      const ready = [...next.values()].filter(job => (!discussionsOnly || job.notice?.roomId)
+        && (!returnsOnly || job.notice?.cageReturn));
       await Promise.allSettled(ready.map(run));
     },
     async edit(operationId, action) {
       const index = jobs.findIndex(job => job.operationId === operationId && job.status === 'queued');
       if (index < 0) return false;
       const job = jobs[index];
+      if (job.notice?.cageReturn) return false;
       if (action === 'cancel') {
         job.status = 'cancelled';
         job.result = { result: 'not_sent', reason: 'queue_cancelled', operationId };
@@ -102,7 +117,7 @@ export function createDispatchQueue({ previous, save, deliver, accepted }) {
       } else {
         const matching = jobs.filter(row => belongs(row, job) && row.status === 'queued');
         const other = jobs.indexOf(matching[matching.indexOf(job) + (action === 'up' ? -1 : 1)]);
-        if (other < 0) return false;
+        if (other < 0 || jobs[other].notice?.cageReturn) return false;
         [jobs[index], jobs[other]] = [jobs[other], jobs[index]];
       }
       await persist();
@@ -110,6 +125,12 @@ export function createDispatchQueue({ previous, save, deliver, accepted }) {
     },
     view() {
       const positions = new Map();
+      const totals = new Map();
+      for (const job of jobs) {
+        if (job.status !== 'queued') continue;
+        const key = job.target + ':' + job.sessionId;
+        totals.set(key, (totals.get(key) ?? 0) + 1);
+      }
       return jobs.filter(row => ['queued', 'sending', 'unknown', 'failed'].includes(row.status)).map(job => {
         const { target, sessionId, operationId, status } = job;
         const key = target + ':' + sessionId;
@@ -118,7 +139,9 @@ export function createDispatchQueue({ previous, save, deliver, accepted }) {
           position = (positions.get(key) ?? 0) + 1;
           positions.set(key, position);
         }
-        return { target, sessionId, operationId, status, position, reason: job.result?.reason };
+        const receipt = job.notice?.cageReturn;
+        return { target, sessionId, operationId, status, position, reason: job.result?.reason,
+          ...(receipt && { returnFor: receipt.sessionKey, total: totals.get(key), waitReason: job.waitReason }) };
       });
     },
     async close() { await Promise.allSettled(active.values()); }

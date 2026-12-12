@@ -113,10 +113,11 @@ function readPublicTurn(page, event) {
 const deliveredTags = preference => Array.isArray(preference.returnHistory) ? preference.returnHistory : [];
 
 export function createAutoRead({
-  getPreference, updatePreference, read, sendMessage, sendCage, sendModerator, sendDesktop, allowHost, approvalPending,
+  getPreference, updatePreference, read, sendMessage, sendCage, cageQueue, sendModerator, sendDesktop, allowHost, approvalPending,
   markRead, complete, clock, timers, paused
 }) {
   const jobs = new Map();
+  const quotaTimers = new Map();
   let stopped = false;
   let quotaRevision = 0;
 
@@ -138,20 +139,19 @@ export function createAutoRead({
     return updatePreference(job.sessionKey, preference => ({ ...preference, returnError: message }));
   }
 
-  function scheduleRetry(job, message, waitMs, quota = false) {
+  function retry(job, message) {
+    if (job.event.source.target === 'cage-claude') {
+      return { result: 'queued', reason: message === cageErrors.queue_waiting_for_idle ? undefined : message };
+    }
     if (!stopped && clock() < job.deadline) {
-      job.waitingOnQuota = quota;
       job.timer = timers.setTimeout(() => {
         job.timer = undefined;
-        job.waitingOnQuota = false;
         wake(job);
-      }, Math.min(waitMs, job.deadline - clock()));
-      return report(job, message);
+      }, Math.min(cooldownMs, job.deadline - clock()));
+      return report(job, message + '，30 秒后重新检查');
     }
     return record(job, '回推已过期，请在原会话查看');
   }
-
-  const retry = (job, error) => scheduleRetry(job, error + '，30 秒后重新检查', cooldownMs);
 
   async function deliver(job) {
     const { event, approval } = job;
@@ -177,8 +177,8 @@ export function createAutoRead({
       }
       catch { return retry(job, '自动读取公开问答失败'); }
     }
-    if (stopped || (approval && event.kind === 'waiting_approval' && approvalPending && !approvalPending(event))) return;
-    if (paused()) return;
+    if (approval && event.kind === 'waiting_approval' && approvalPending && !approvalPending(event)) return;
+    if (stopped || paused()) return { result: 'queued' };
     const prompt = approval ? approvalMessage(event) : terminalMessage(event, messages);
     if (dshTargets.includes(source.target) || codexTargets.includes(source.target)) {
       const id = 'desktop-return-' + createHash('sha256').update(job.key).digest('hex');
@@ -218,7 +218,11 @@ export function createAutoRead({
         if (result?.reason === 'cage_rate_limit_exceeded') {
           const delay = startingQuotaRevision !== quotaRevision ? 0 : Number.isFinite(result.retryAtMs)
             ? Math.max(250, result.retryAtMs - clock()) : cooldownMs;
-          return scheduleRetry(job, 'Cage 5 小时额度已用完，回推等待额度恢复', delay, true);
+          if (!stopped) quotaTimers.set(job.key, timers.setTimeout(() => {
+            quotaTimers.delete(job.key);
+            void cageQueue.tick({ returnsOnly: true });
+          }, Math.min(delay, Math.max(0, job.deadline - clock()))));
+          return { result: 'queued', reason: '等待额度恢复' };
         }
         if (cageRetryReasons.has(result?.reason)) return retry(job, cageErrors[result.reason]);
         if (result?.result === 'unknown') return record(job,
@@ -247,6 +251,14 @@ export function createAutoRead({
   }
 
   return {
+    async deliverCageReturn(job) {
+      if (stopped || paused() || !sendCage || quotaTimers.has(job.key)) {
+        return { result: 'queued', reason: quotaTimers.has(job.key) ? '等待额度恢复' : undefined };
+      }
+      if (!job.retryUnknown && getPreference(job.sessionKey).unknownReturns?.[job.key]) return;
+      try { return await deliver(job); }
+      catch { return { result: 'queued', reason: '回推状态保存失败，等待重新核对' }; }
+    },
     offer(events, retryUnknown = false) {
       for (const event of events) {
         const { source } = event;
@@ -266,23 +278,36 @@ export function createAutoRead({
           continue;
         }
         const job = { event, sessionKey, key, approval, deadline: (source.acceptedAt ?? clock()) + originTrackingMs };
+        if (source.target === 'cage-claude') {
+          // Reserve the FIFO slot before reading the public turn. Different
+          // agents can finish reading in a different order than they replied.
+          const operationId = cageReturnOperation(event.target, key);
+          void cageQueue.enqueue({ target: source.target,
+            input: { sessionId: source.sessionId, expectedWorkspace: source.expectedWorkspace, operationId },
+            notice: { cageReturn: { ...job, retryUnknown } }
+          }).then(result => {
+            if (result.result === 'not_sent') return report(job, '回推未能入队，等待重新核对');
+          }).catch(() => report(job, '回推队列保存失败').catch(() => {}));
+          continue;
+        }
         jobs.set(key, job);
         run(job);
       }
+      if (retryUnknown && events.length) void cageQueue.tick({ returnsOnly: true });
     },
     resume() { for (const job of jobs.values()) run(job); },
     resetCageQuota() {
       quotaRevision++;
-      for (const job of jobs.values()) {
-        if (!job.waitingOnQuota) continue;
-        timers.clearTimeout(job.timer);
-        job.timer = undefined;
-        job.waitingOnQuota = false;
-        wake(job);
+      if (quotaTimers.size) {
+        for (const timer of quotaTimers.values()) timers.clearTimeout(timer);
+        quotaTimers.clear();
+        void cageQueue.tick({ returnsOnly: true });
       }
     },
     stop() {
       stopped = true;
+      for (const timer of quotaTimers.values()) timers.clearTimeout(timer);
+      quotaTimers.clear();
       const pending = [];
       for (const job of jobs.values()) {
         if (job.timer !== undefined) timers.clearTimeout(job.timer);

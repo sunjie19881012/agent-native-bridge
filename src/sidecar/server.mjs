@@ -225,6 +225,10 @@ export async function startSidecar({
   const commit = next => { state = next; return save('state.json', next); };
   const dispatchQueue = createDispatchQueue({ previous: savedQueue,
     save: value => save('dispatch-queue.json', value),
+    async deliverCageReturn(job) {
+      await writes; // Do not call Cage until the route is durable.
+      return autoRead.deliverCageReturn(job);
+    },
     async deliver(job) {
       if (job.notice.roomId && discussions.paused(job.notice.roomId)) return { result: 'not_sent', reason: 'queue_waiting_for_idle' };
       const adapter = adapters[job.target];
@@ -336,7 +340,7 @@ export async function startSidecar({
     return nudgeConversation(body);
   }
   const autoRead = createAutoRead({
-    getPreference: preference, updatePreference,
+    getPreference: preference, updatePreference, cageQueue: dispatchQueue,
     read: (target, id, options) => adapters[target].read(id, options), markRead,
     sendMessage: (id, message, options) => callHost('send', sendMessage, [id, message, options], true),
     sendCage: cage && (args => typeof cage.sendReturn === 'function' ? cage.sendReturn(args) : cage.send(args)),
@@ -624,14 +628,17 @@ export async function startSidecar({
     }
     const currentInitiator = Object.values(prefs.sessions).reduce((latest, row) => row?.mainSession
       && (!latest || compareDispatch(dispatchRank(row.mainSession), dispatchRank(latest)) > 0) ? row.mainSession : latest, null);
-    const visiblePrefs = { ...prefs, sessions: Object.fromEntries(Object.entries(prefs.sessions).map(([key, { unknownReturns, ...pref }]) => [
-      key, pref.returnError === priorCageQuotaError ? { ...pref, returnError: null, returnNotice: historicalCageQuotaNotice } : pref
-    ])) };
+    const queue = dispatchQueue.view();
+    const visiblePrefs = { ...prefs, sessions: Object.fromEntries(Object.entries(prefs.sessions).map(([key, { unknownReturns, ...pref }]) => {
+      if (pref.returnError === priorCageQuotaError) return [key, { ...pref, returnError: null, returnNotice: historicalCageQuotaNotice }];
+      if (pref.returnError?.endsWith('，30 秒后重新检查') && queue.some(job => job.returnFor === key)) pref.returnError = null;
+      return [key, pref];
+    })) };
     return {
       ...state, prefs: visiblePrefs, mode: hostView ? 'antigravity' : mode, cageDestinations: cageDestinations(),
       antigravityConnected: hasHost(), currentInitiator, cageQuotaResetAvailable: typeof cage?.resetDispatchWindow === 'function',
       ...(hasDsh && { dshUsage: { ...dshUsage, pricingTier: getDeepSeekPricingTier(now) } }),
-      targets: visibleTargets, dispatchQueue: dispatchQueue.view()
+      targets: visibleTargets, dispatchQueue: queue
     };
   };
 

@@ -734,7 +734,7 @@ test('ListConversations 只读查询仅保留运行中的对话，脱敏，并�
   assert.equal(requests, 0);
 });
 
-function cardFixture() {
+function cardFixture(state = {}) {
   const html = readFileSync(new URL('../src/sidecar/ui.html', import.meta.url), 'utf8');
   const code = html.slice(html.indexOf('  function discussionFromSession('), html.indexOf('  function sessionDrawer('));
   const labelsCode = html.slice(html.indexOf('  const labels ='), html.indexOf('  const byId ='));
@@ -743,8 +743,9 @@ function cardFixture() {
   });
   let current = 'antigravity:chat_a';
   const { card, groupSessions } = new Function('el', 'currentConversation', 'button', 'createOption', 'summaries',
-    'drawers', 'draftPairs', 'hostConversation', 'state', 'dashboardMode', labelsCode + code + '\nreturn { card, groupSessions };')(
-    el, () => current, () => el('button'), () => el('option'), new Map(), new Set(), new Map(), () => current, {}, () => false
+    'drawers', 'draftPairs', 'hostConversation', 'state', 'dashboardMode', 'desktopMode', 'desktopSource',
+    labelsCode + code + '\nreturn { card, groupSessions };')(
+    el, () => current, () => el('button'), () => el('option'), new Map(), new Set(), new Map(), () => current, state, () => false, true, null
   );
   return { html, card, groupSessions, current: () => current, switchConversation: id => { current = 'antigravity:' + id; } };
 }
@@ -2053,7 +2054,7 @@ test('Cage 发起方收到核验失败回执，用户消息不能改变回执标
 const toCage = { autoRead: true, autoReadTarget: 'cage-claude', autoReadSessionId: cageRecipient.sessionId,
   autoReadWorkspacePath: cageRecipient.workspacePath };
 
-test('目标 Cage 忙碌或未就绪时保留轮次，冷却后复用同一请求编号且只计成功一次', async t => {
+test('目标 Cage 忙碌或未就绪时显示排位，心跳复用同一请求编号且只计成功一次', async t => {
   const sends = [];
   const results = ['queue_waiting_for_idle', 'bridge_not_ready', null];
   const f = await fixture(t, {}, 'cage-claude', { mode: 'standalone',
@@ -2067,21 +2068,137 @@ test('目标 Cage 忙碌或未就绪时保留轮次，冷却后复用同一请�
   await acceptCageDispatch(f);
   f.conclude();
   await probe(f);
-  for (const expected of [/正在处理/, /尚未就绪/]) {
+  for (const expected of [undefined, '克小姐会话的审批通道尚未就绪']) {
     assert.equal(autoReadPref(f).autoReadCount, undefined);
-    assert.match(autoReadPref(f).returnError, expected);
+    assert.equal(autoReadPref(f).returnError, null);
+    const { dispatchQueue } = (await f.request('GET', '/api/state')).body;
+    assert.equal(dispatchQueue.length, 1);
+    assert.equal(dispatchQueue[0].returnFor, autoReadKey);
+    assert.equal(dispatchQueue[0].waitReason, expected);
     assert.equal(f.files.get('state.json').targets[target].sessions[0].unread.turnId, lastTurn);
     f.tick(30_000);
-    const due = [...f.tasks].filter(([, job]) => job.delay === 30_000);
-    assert.ok(due.length);
-    for (const [key, job] of due) { f.tasks.delete(key); job.fn(); }
-    await flush();
+    await probe(f);
   }
   assert.equal(sends.length, 3);
   assert.equal(new Set(sends.map(args => args.operationId)).size, 1);
   assert.equal(f.files.get('state.json').targets[target].sessions[0].pendingReturns.length, 0);
   assert.equal(autoReadPref(f).returnError, null);
   assert.equal(f.files.get('state.json').targets[target].sessions[0].unread, null);
+});
+
+test('旧版三条待回推按顺序入队，重启后与主动派单共用队列，回执不另发派单', async t => {
+  const turns = [randomUUID(), randomUUID(), lastTurn];
+  let busy = true;
+  const received = [];
+  const at = 1_761_000_000_000;
+  const pendingReturns = turns.map((turnId, i) => ({
+    turnId, result: 'completed', workspacePath: '/mock', acceptedAt: at - 3000 + i,
+    source: { target: 'cage-claude', sessionId: cageRecipient.sessionId, expectedWorkspace: cageRecipient.workspacePath,
+      dispatchId: 'receipt-' + i, acceptedAt: at - 3000 + i, returnEnabled: true }
+  }));
+  const saved = {
+    'state.json': { targets: { [target]: { sessions: [{ target, sessionId: id, pendingReturns }] } } },
+    'prefs.json': { sessions: { [autoReadKey]: { returnError: '克小姐正在处理其他任务，30 秒后重新检查' } } }
+  };
+  const options = { mode: 'standalone',
+    readPage: turnId => ({ messages: [{ role: 'assistant', turnId, text: '本轮答复-' + turnId }] }),
+    adapterMethods: { 'cage-claude': {
+      sendReturn: async args => {
+        if (busy) return { result: 'not_sent', reason: 'queue_waiting_for_idle' };
+        received.push(args);
+        return { result: 'accepted' };
+      },
+      send: async args => { received.push(args); return { result: 'accepted', turnId: randomUUID() }; }
+    } } };
+  const first = await fixture(t, saved, 'cage-claude', options);
+  first.conclude();
+  await probe(first);
+  await probe(first);
+  const snapshot = (await first.request('GET', '/api/state')).body;
+  assert.equal(snapshot.prefs.sessions[autoReadKey].returnError, null);
+  assert.deepEqual(snapshot.dispatchQueue.map(job => [job.position, job.total]), [[1, 3], [2, 3], [3, 3]]);
+  assert.ok(first.reads.every(([, args]) => args.turnId === turns[0]));
+  assert.doesNotMatch(JSON.stringify(first.files.get('dispatch-queue.json')), /本轮答复/);
+  const { card } = cardFixture(snapshot);
+  for (const row of [{ target, sessionId: id, state: 'idle' }, cageRecipient]) {
+    const rendered = card(row, true, snapshot.prefs.sessions);
+    assert.deepEqual(rendered.children.filter(el => el.className === 'return-queue').map(el => el.text),
+      ['回推排队中 · 第 1 位，共 3 条']);
+    assert.equal(rendered.children.some(el => el.className === 'auto-read-error'), false);
+  }
+  const dispatch = { target: 'cage-claude', sessionId: cageRecipient.sessionId, expectedWorkspace: cageRecipient.workspacePath,
+    operationId: randomUUID(), prompt: '主动派单', gitSummary: false };
+  assert.equal((await first.request('POST', '/api/dispatch-queue', dispatch)).body.result, 'queued');
+  assert.equal((await first.request('POST', '/api/dispatch-queue/edit',
+    { operationId: snapshot.dispatchQueue[0].operationId, action: 'cancel' })).status, 409);
+  assert.equal(received.length, 0);
+  await first.app.close();
+  const second = await fixture(t, Object.fromEntries(first.files), 'cage-claude', options);
+  second.conclude();
+  busy = false;
+  for (let i = 0; i < 3; i++) {
+    await probe(second);
+    assert.equal(received.length, i + 1);
+    assert.equal(received[i].operationId, snapshot.dispatchQueue[i].operationId);
+    assert.equal(received[i].sessionId, cageRecipient.sessionId);
+    assert.ok(received[i].prompt.includes('本轮答复-' + turns[i]));
+    assert.equal(second.files.get('state.json').targets[target].sessions[0].pendingReturns.length, 2 - i);
+  }
+  assert.equal(second.files.get('prefs.json').sessions['cage-claude:' + cageRecipient.sessionId], undefined);
+  await probe(second);
+  await probe(second);
+  assert.equal(received.length, 4);
+  assert.equal(received[3].prompt, dispatch.prompt);
+  assert.equal(autoReadPref(second).returnHistory.length, 3);
+  assert.deepEqual((await second.request('GET', '/api/state')).body.dispatchQueue, []);
+});
+
+test('克小姐等待审批时保留回推，重启时已签收的旧队首不会再投一次', async t => {
+  const received = [];
+  const options = { mode: 'standalone', adapterMethods: { 'cage-claude': {
+    verifyOrigin: async () => ({ sessionId: cageRecipient.sessionId, expectedWorkspace: cageRecipient.workspacePath }),
+    sendReturn: async args => {
+      received.push(args.operationId);
+      return received.length === 1 ? { result: 'not_sent', reason: 'waiting_approval' } : { result: 'accepted' };
+    }
+  } } };
+  const first = await fixture(t, {}, 'cage-claude', options);
+  await acceptCageDispatch(first);
+  first.conclude();
+  await probe(first);
+  const staleQueue = first.files.get('dispatch-queue.json');
+  assert.match(staleQueue.jobs[0].waitReason, /等待.*审批/);
+  assert.equal(autoReadPref(first).returnError, null);
+  await probe(first);
+  assert.equal(received.length, 2);
+  assert.equal(received[0], received[1]);
+  await first.app.close();
+  const second = await fixture(t, { ...Object.fromEntries(first.files), 'dispatch-queue.json': staleQueue }, 'cage-claude', options);
+  second.conclude();
+  await probe(second);
+  assert.equal(received.length, 2);
+  assert.deepEqual((await second.request('GET', '/api/state')).body.dispatchQueue, []);
+});
+
+test('排队中的 Cage 审批通知在审批结束后失效，终态回执仍然送达', async t => {
+  const received = [];
+  const f = await fixture(t, {}, 'cage-claude', { mode: 'standalone', adapterMethods: { 'cage-claude': {
+    verifyOrigin: async () => ({ sessionId: cageRecipient.sessionId, expectedWorkspace: cageRecipient.workspacePath }),
+    sendReturn: async args => {
+      received.push(args.prompt);
+      return received.length === 1 ? { result: 'not_sent', reason: 'queue_waiting_for_idle' } : { result: 'accepted' };
+    }
+  } } });
+  await acceptCageDispatch(f);
+  f.observe('waiting_approval', lastTurn);
+  await probe(f);
+  assert.match(received[0], /等待审批/);
+  f.conclude();
+  await probe(f);
+  await probe(f);
+  assert.equal(received.length, 2);
+  assert.match(received[1], /本次派单回执/);
+  assert.deepEqual((await f.request('GET', '/api/state')).body.dispatchQueue, []);
 });
 
 test('Cage 回推遇到停用开关与未知回执时不会自动重发', async t => {
@@ -2160,7 +2277,8 @@ test('Cage 发送前断线的已登记终态在看板重开后用原请求编号
   first.conclude();
   await probe(first);
   assert.equal(attempts.length, 1);
-  assert.match(autoReadPref(first).returnError, /连接不可用.*重新检查/);
+  assert.equal(autoReadPref(first).returnError, null);
+  assert.match((await first.request('GET', '/api/state')).body.dispatchQueue[0].waitReason, /连接不可用/);
   assert.equal(first.files.get('state.json').targets[target].sessions[0].pendingReturns.length, 1);
   await first.app.close();
 
@@ -2194,7 +2312,8 @@ test('同源看板可一键重置并立刻续投等待 Cage 限额的原轮次',
   f.conclude();
   await probe(f);
   assert.deepEqual(sends.length, 1);
-  assert.match(autoReadPref(f).returnError, /等待额度恢复/);
+  assert.equal(autoReadPref(f).returnError, null);
+  assert.match((await f.request('GET', '/api/state')).body.dispatchQueue[0].waitReason, /等待额度恢复/);
   assert.equal(f.files.get('state.json').targets[target].sessions[0].pendingReturns.length, 1);
   assert.ok([...f.tasks.values()].some(task => task.delay === 3600_000));
   const route = '/api/cage-quota/reset';
