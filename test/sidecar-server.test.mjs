@@ -187,6 +187,22 @@ test('从 catalog 读取空闲会话的最近一轮，未知会话不会触发�
   assert.equal(f.reads.length, 1);
 });
 
+test('阅读面板保留近期多轮公开问答，分组摘要仍仅读取最近一轮', async t => {
+  const messages = [
+    { turnId: 'older', role: 'assistant', text: '此前的回答' },
+    { turnId: lastTurn, role: 'user', text: '请列出表格' },
+    { turnId: lastTurn, role: 'assistant', text: '## 结果' }
+  ];
+  const f = await fixture(t, {}, undefined, { readPage: () => ({ messages, pageTruncated: true }) });
+  await probe(f);
+  const route = '/api/summary?target=' + target + '&sessionId=' + id;
+  const record = await f.request('GET', route + '&view=reader');
+  assert.deepEqual(record.body, { messages, truncated: true });
+  assert.deepEqual(f.reads.at(-1)[1], { limit: 6, maxChars: 12_000, preserveBudget: true });
+  assert.deepEqual((await f.request('GET', route)).body.messages, messages.slice(1));
+  assert.equal(f.reads.at(-1)[1].maxChars, 1600);
+});
+
 test('工作区接口只接受已配置目标，探测失败从监控与目录去重并记录当前对话', async t => {
   const windows = 'win-dsh';
   const f = await fixture(t, { 'state.json': { targets: { [target]: {
@@ -920,6 +936,79 @@ test('新版会话列表按主会话、审批、星标和回推筛选，队列�
   f.update({ ...snapshot, dispatchQueue: [{ returnFor: 'win-codex:a', position: 2, total: 3 }] });
   assert.match(list()[0].textContent, /第 2 位/);
   assert.equal(f.requests.some(([route]) => route.startsWith('/api/summary')), false);
+});
+
+const descendants = node => [node, ...node.children.flatMap(descendants)];
+const readerButton = (panel, name) => descendants(panel.get('session-info'))
+  .find(node => node.tag === 'button' && (node.textContent === name || node.attributes['aria-label'] === name));
+
+test('点击会话自动读取并渲染 Markdown，切换信息和心跳不重复读取，关闭后释放正文', async () => {
+  const row = { ...panelRow('win-codex', 'demo'), runtime: { model: 'model-a', thinking: 'high' } };
+  const snapshot = { prefs: { sessions: {} }, targets: { [row.target]: panelTarget([row]) } };
+  const f = await panelFixture(snapshot, '', { grouped: false, dashboardToken: 'test', summary: { messages: [
+    { role: 'user', text: '**问题**' },
+    { role: 'assistant', text: '## 清单\n\n|应用|状态|\n|---|---|\n|Codex|就绪|\n\n```js\nrun()\n```\n\n<img src=x>' }
+  ], truncated: true } });
+  const reads = () => f.requests.filter(([route]) => route.startsWith('/api/summary'));
+  const detail = f.get('session-info');
+  assert.equal(reads().length, 0);
+  f.get('targets').children[0].events.click();
+  await flush();
+  assert.equal(reads()[0][0], '/api/summary?target=win-codex&sessionId=demo&view=reader');
+  const nodes = descendants(detail);
+  for (const tag of ['table', 'strong', 'pre', 'code']) assert.ok(nodes.some(n => n.tag === tag));
+  assert.equal(nodes.filter(n => n.tag === 'img').length, 1); // Only the profile picture.
+  assert.match(detail.textContent, /问题.*清单.*部分内容已截取/s);
+  assert.deepEqual(nodes.find(n => n.tag === 'footer').children[0].children.map(n => n.textContent),
+    ['引用', '拉讨论组', '直接发消息']);
+  assert.equal(readerButton(f, '读会话'), undefined);
+  readerButton(f, '基本信息').events.click();
+  assert.match(detail.textContent, /mock\/workspace.*model-a.*high/);
+  readerButton(f, '会话记录').events.click();
+  f.update({ ...snapshot, sampledAt: new Date(2000).toISOString() });
+  assert.ok(descendants(detail).includes(nodes.find(n => n.tag === 'table')));
+  assert.equal(reads().length, 1);
+  readerButton(f, '关闭会话详情').events.click();
+  assert.equal(detail.textContent, '');
+});
+
+test('离线及仅提供目录的会话可查基本信息，不请求历史或开放发消息入口', async () => {
+  for (const info of [{ reachable: false }, { readOnly: true }]) {
+    const f = await panelFixture({ prefs: { sessions: {} },
+      targets: { [target]: { ...panelTarget([panelRow(target, id)]), ...info } }
+    }, '', { grouped: false });
+    f.get('targets').children[0].events.click();
+    assert.equal(readerButton(f, '直接发消息'), undefined);
+    assert.match(f.get('session-info').textContent, /客户端离线|暂不支持读取/);
+    readerButton(f, '基本信息').events.click();
+    assert.match(f.get('session-info').textContent, /mock\/workspace/);
+    assert.equal(f.requests.some(([path]) => path.startsWith('/api/summary')), false);
+  }
+});
+
+test('快速切换时忽略旧会话的迟到回答，读取失败后可在当前面板重试', async () => {
+  const rows = [panelRow(target, 'first'), panelRow(target, 'second')];
+  const delayed = Promise.withResolvers();
+  let fail = true;
+  const reply = text => Response.json({ messages: [{ role: 'assistant', text }] });
+  const f = await panelFixture({ prefs: { sessions: {} }, targets: { [target]: panelTarget(rows) } }, '', {
+    grouped: false, requestOverride(route) {
+      if (!route.startsWith('/api/summary')) return;
+      if (route.includes('sessionId=first')) return delayed.promise;
+      return fail ? Response.json({}, { status: 503 }) : reply('当前回答');
+    }
+  });
+  const detail = f.get('session-info');
+  f.get('targets').children[0].events.click();
+  f.get('targets').children[1].events.click();
+  await flush();
+  assert.match(detail.textContent, /读取失败/);
+  fail = false;
+  await readerButton(f, '重新读取').events.click();
+  delayed.resolve(reply('旧回答'));
+  await flush();
+  assert.match(detail.textContent, /当前回答/);
+  assert.doesNotMatch(detail.textContent, /旧回答|读取失败/);
 });
 
 test('Cage 已配置时显示重置限额，按钮只提交一次本地重置', async () => {

@@ -907,11 +907,13 @@ export async function startSidecar({
         const selected = row.sessions.find(matches) ?? row.catalog?.sessions?.find(matches);
         if (!selected) return answer(404, { error: 'session_not_found' });
         const event = selected.unread;
-        const page = await adapters[target].read(id, selected.cli ? { limit: 20, maxChars: 12_000 } : { limit: 6, maxChars: 1600 });
+        const reader = url.searchParams.get('view') === 'reader';
+        const page = await adapters[target].read(id, selected.cli ? { limit: 20, maxChars: 12_000 }
+          : reader ? { limit: 6, maxChars: 12_000, preserveBudget: true } : { limit: 6, maxChars: 1600 });
         const turnId = selected.cli ? page.messages.at(-1)?.turnId ?? selected.latestTurn?.id
           : selected.latestTurn?.id ?? page.messages.at(-1)?.turnId;
-        const messages = page.messages.filter(message => message.turnId === turnId);
-        if (event && messages.length) await markRead({ target, sessionId: id, turnId }, event);
+        const messages = reader ? page.messages : page.messages.filter(message => message.turnId === turnId);
+        if (event && messages.some(message => message.turnId === turnId)) await markRead({ target, sessionId: id, turnId }, event);
         return answer(200, { messages, truncated: page.pageTruncated, ...(selected.cli && { turnId }),
           ...(page.steps && { steps: page.steps, cli: page.cli }),
           ...(page.toolCalls && { toolCalls: page.toolCalls }) });

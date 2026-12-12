@@ -2,7 +2,7 @@ const rail = byId('views');
 const detail = byId('session-info');
 const narrowBoard = window.matchMedia('(max-width:1100px)');
 let activeView = 'all';
-let selectedSession;
+let reader;
 let grouped = false;
 try { grouped = window.localStorage.getItem('agent-native-bridge.grouped') === 'true'; } catch { /* optional */ }
 
@@ -11,7 +11,11 @@ function syncLayout() {
     if (narrowBoard.matches) panel.setAttribute('popover', 'auto');
     else panel.removeAttribute('popover');
   }
+  if (narrowBoard.matches && reader) detail.showPopover();
 }
+detail.addEventListener('toggle', event => {
+  if (event.newState === 'closed' && narrowBoard.matches && reader && !detail.matches(':popover-open')) closeReader();
+});
 syncLayout();
 narrowBoard.addEventListener('change', syncLayout, nativePanel?.listenerOptions);
 setupGallery(byId('album'));
@@ -23,6 +27,7 @@ byId('filters').addEventListener('toggle', event => {
   panel.style.top = Math.max(0, Math.min(bounds.bottom + 4, window.innerHeight - panel.offsetHeight)) + 'px';
 });
 byId('group-mode').onclick = () => {
+  if (reader) closeReader();
   grouped = !grouped;
   activeView = 'all';
   try { window.localStorage.setItem('agent-native-bridge.grouped', String(grouped)); } catch { /* optional */ }
@@ -32,7 +37,7 @@ byId('group-mode').onclick = () => {
 function chooseView(view, target = 'all') {
   activeView = view;
   selectedTarget = target;
-  selectedSession = undefined;
+  reader = undefined;
   if (narrowBoard.matches) rail.hidePopover();
   byId('targets').scrollTop = 0;
   render();
@@ -72,8 +77,10 @@ function sessionButton(item, selected) {
   const { row, key, code, fresh, pref, queued, current } = item;
   const [person, client] = agentProfiles[row.target];
   const control = button('', () => {
-    selectedSession = key;
-    render();
+    if (reader?.key !== key) {
+      reader = { key, tab: 'messages', scroll: 0 };
+      void loadRecord(item);
+    }
     if (narrowBoard.matches) detail.showPopover();
   }, selected);
   control.className = 'session-item' + (current ? ' paired' : '');
@@ -95,25 +102,132 @@ function sessionButton(item, selected) {
   return control;
 }
 
+function closeReader() {
+  reader = undefined;
+  render();
+}
+
+// Only an explicit selection may read messages and acknowledge an unread turn.
+async function loadRecord({ row, info, key }) {
+  const current = reader;
+  if (current?.key !== key || current.loading) return;
+  current.tab = 'messages';
+  current.loading = true;
+  current.error = '';
+  render();
+  if (!info.readOnly && info.reachable) {
+    const params = new URLSearchParams({ target: row.target, sessionId: row.sessionId, view: 'reader' });
+    try {
+      const result = await request('/api/summary?' + params);
+      if (reader !== current) return;
+      current.result = { ...result, checkedAt: Date.now() };
+      current.history = null;
+      current.scroll = 0;
+      if (row.unread) void readState();
+    } catch {
+      if (reader !== current) return;
+      current.error = '读取失败，请重试';
+    }
+  }
+  current.loading = false;
+  render();
+}
+
+function readerInfo({ row, pref }) {
+  const meta = el('dl', 'reader-info');
+  const runtime = row.runtime ?? {};
+  for (const [label, value] of [
+    ['工作区', row.workspacePath], ['主会话', mainSessionLabel(pref.mainSession)],
+    ['模型', runtime.model], ['思考强度', runtime.thinking], ['阶段', runtime.stage],
+    ['耗时', elapsedTime(runtime)], ['Token', Number.isFinite(runtime.tokens) ? runtime.tokens.toLocaleString() : ''],
+    ['最后活动', row.updatedAt && new Date(row.updatedAt).toLocaleString('zh-CN')],
+    ['客户端', row.target], ['会话 ID', row.sessionId]
+  ]) {
+    if (value) meta.append(el('dt', '', label), el('dd', '', value));
+  }
+  return meta;
+}
+
 function sessionDetail(item) {
   if (!item) {
+    reader = undefined;
     detail.replaceChildren();
-    if (narrowBoard.matches) detail.hidePopover();
+    if (narrowBoard.matches && detail.matches(':popover-open')) detail.hidePopover();
     return;
   }
-  const { row, info, watched, key } = item;
+  const { row, info, key, pref, code } = item;
   const [person, client] = agentProfiles[row.target];
+  const head = el('div', 'reader-head');
   const identity = el('div', 'detail-header');
-  const close = button('×', () => detail.hidePopover());
+  const author = el('div', 'reader-author');
+  author.append(el('strong', '', person), el('small', '', client));
+  identity.append(portrait(row.target), author);
+  const close = button('×', closeReader);
   close.setAttribute('aria-label', '关闭会话详情');
-  identity.append(portrait(row.target), el('strong', '', person), el('small', '', client), close);
-  const content = info.readOnly ? compactSession(row, info.reachable, state.prefs.sessions, watched, true)
-    : card(row, info.reachable, state.prefs.sessions, watched);
-  const focused = detail.contains(document.activeElement) ? document.activeElement : null;
-  if (detail.dataset.key !== key) detail.scrollTop = 0;
-  detail.dataset.key = key;
-  detail.replaceChildren(identity, content);
-  if (focused?.isConnected) focused.focus({ preventScroll: true });
+  const title = el('h2', '', row.title || row.sessionId);
+  title.title = title.textContent;
+  const meta = el('div', 'reader-meta');
+  meta.append(sessionBadge(row, code, info.reachable));
+  const model = [row.runtime?.model, row.runtime?.thinking].filter(Boolean).join(' · ');
+  if (model) {
+    const engine = el('span', 'reader-model', model);
+    engine.title = model;
+    meta.append(engine);
+  }
+  if (row.workspacePath) {
+    const folder = el('span', 'reader-folder', row.workspacePath.split(/[\\/]+/).filter(Boolean).at(-1) || row.workspacePath);
+    folder.title = row.workspacePath;
+    meta.append(folder);
+  }
+  const duration = elapsedTime(row.runtime);
+  if (duration) meta.append(el('span', '', duration));
+  head.append(identity, title, meta);
+  const footer = el('footer', 'reader-footer');
+  if (!info.readOnly) {
+    const { primary, secondary, panel } = sessionActions(row, key, pref, info.reachable, code, true);
+    identity.append(secondary);
+    head.append(panel);
+    footer.append(primary);
+  } else footer.append(el('span', 'muted', '此端仅提供会话目录'));
+  identity.append(close);
+
+  const tabs = el('div', 'reader-tabs');
+  for (const [tab, label] of [['messages', '会话记录'], ['info', '基本信息']]) {
+    tabs.append(button(label, () => {
+      if (reader.tab === tab) return;
+      reader.tab = tab;
+      render();
+    }, reader.tab === tab));
+  }
+  if (!info.readOnly && reader.tab === 'messages') {
+    const reload = button(reader.loading ? '读取中…' : '重新读取', () => loadRecord(item));
+    reload.disabled = reader.loading || !info.reachable;
+    tabs.append(reload);
+  }
+  head.append(tabs);
+
+  const body = el('div', 'reader-body');
+  const reading = reader.tab === 'messages';
+  if (reading) {
+    if (!info.readOnly) {
+      appendActivity(body, row, key, pref, code, reader);
+      appendReturnStatus(body, row, key, pref);
+    }
+    const notice = info.readOnly ? '此端暂不支持读取对话' : !info.reachable ? '客户端离线，连接后可重新读取'
+      : reader.error || (reader.loading && !reader.result ? '正在读取最近的对话…' : '');
+    if (notice) body.append(el('p', 'reader-notice', notice));
+    if (reader.result) {
+      reader.history ??= summaryContent(reader.result, person);
+      body.append(reader.history);
+    }
+  } else body.append(readerInfo(item));
+  detail.replaceChildren(head, body, footer);
+  if (reading) {
+    body.scrollTop = reader.scroll;
+    body.onscroll = () => {
+      if (reader?.key === key && body.isConnected) reader.scroll = body.scrollTop;
+    };
+  }
 }
 
 function renderSessions(configured, currentId, onlyCurrent) {
@@ -156,8 +270,8 @@ function renderSessions(configured, currentId, onlyCurrent) {
     if (shownTarget === target) { title.textContent = label; results = matches; }
   }
   renderUsage(shownTarget);
-  const selected = results.find(i => i.key === selectedSession) ?? results[0];
-  selectedSession = selected?.key;
+  const selected = results.find(i => i.key === reader?.key);
+  byId('board').classList.toggle('reading', Boolean(selected));
   for (const item of results) list.append(sessionButton(item, item === selected));
   if (!results.length) {
     const empty = el('div', 'empty-scope');

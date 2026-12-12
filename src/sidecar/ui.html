@@ -173,8 +173,9 @@
     .card { padding: 7px; }
   }
   /* Session index, client filter and selected conversation */
-  #board { grid-row: 3; display: grid; grid-template-columns: var(--rail) minmax(0,1fr) var(--right); min-height: 0; }
-  #board.grouped { grid-template-columns: var(--rail) minmax(0,1fr); }
+  #board { grid-row: 3; display: grid; grid-template-columns: var(--rail) minmax(0,1fr) clamp(390px,34vw,620px); min-height: 0; }
+  #board:not(.reading), #board.grouped { grid-template-columns: var(--rail) minmax(0,1fr); }
+  #board:not(.reading) #session-info { display: none; }
   #board.grouped :is(#session-info,#view-list) { display: none; }
   #board main { height: 100%; width: 100%; min-width: 0; min-height: 0; max-width: none; padding: 0; }
   #board main > header { padding: 20px var(--pad) 0; max-height: 55dvh; overflow: auto; }
@@ -191,7 +192,7 @@
   #views .portrait { width: 28px; height: 28px; border-radius: 8px; }
   .board-heading, .detail-header { display: flex; align-items: center; gap: 8px; }
   #view-title { font-size: 20px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-  #view-picker, .detail-header button { display: none; }
+  #view-picker { display: none; }
   #refresh { border-color: transparent; color: var(--sub); }
   #usage:not([hidden]):not(:empty) { margin-top: 14px; gap: 9px; grid-template-columns: repeat(auto-fit,minmax(min(100%,160px),1fr)); }
   .quota-pill { padding: 10px; border-radius: 10px; font-size: 12px; }
@@ -231,20 +232,51 @@
   .badge { font-size: 11px; padding: 4px 8px; border-radius: 6px; }
   .badge::before { content: '● '; font-size: 9px; }
   .badge.queued { background: var(--violet); color: var(--purple); }
-  #session-info { border-left: 1px solid var(--line); padding: 22px 20px; }
-  .detail-header small { color: var(--sub); }
-  #session-info .card { border: none; box-shadow: none; padding: 0; }
-  #session-info .card-head, #session-info .card-meta { flex-direction: column; gap: 10px; margin: 16px 0; align-items: start; }
-  #session-info .status-dot { display: none; }
-  #session-info h3 { display: block; font-size: 17px; }
-  #session-info .workspace, #session-info .pair-badge { white-space: normal; overflow-wrap: anywhere; max-width: 100%; font: inherit; font-size: 13px; }
-  #session-info .actions { flex-wrap: wrap; margin-block: 14px; }
-  #session-info .actions-main { flex: 1 1 100%; }
-  #session-info .actions-main button { flex: 1; }
-  #session-info .actions-end { margin-left: auto; }
-  #session-info .actions-end button { width: 32px; }
-  #session-info .summary-role { font-size: 13px; }
-  #session-info .message { max-height: none; font-size: 13px; border: 0; padding: 0; }
+  #session-info { --gutter: clamp(14px, 3vw, 21px); border-left: 1px solid var(--line); padding: 0;
+    min-height: 0; overflow: hidden; grid-template: auto minmax(0,1fr) auto / minmax(0,1fr); }
+  #session-info:not([popover]), #session-info:popover-open { display: grid; }
+  .reader-head { position: relative; padding: 16px var(--gutter) 0; border-bottom: 1px solid var(--line); }
+  .detail-header { gap: 5px; }
+  .reader-author { flex: 1; display: grid; margin-left: 5px; min-width: 0; }
+  .reader-author small, .reader-folder, .reader-model { color: var(--sub); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .detail-header button { border: 0; width: 30px; min-height: 30px; font-size: 18px; background: transparent; color: var(--sub); }
+  .detail-header button:hover, .detail-header button[aria-expanded=true] { background: var(--soft); color: var(--blue); }
+  .reader-head .more-panel { position: absolute; z-index: 1; top: 48px; right: 48px; padding: 5px; border-radius: 10px;
+    background: var(--paper); border: 1px solid var(--line); box-shadow: 0 6px 20px #0611251a; min-width: 116px; }
+  .reader-head .more-panel button { border: none; }
+  .reader-head h2 { margin: 12px 0 8px; font-size: 17px; line-height: 1.4; overflow-wrap: anywhere; overflow: hidden;
+    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+  .reader-meta, .reader-tabs { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--sub); }
+  .reader-meta > span { flex: none; }
+  .reader-meta :is(.reader-folder,.reader-model) { flex: 0 1 auto; }
+  .reader-meta .reader-folder { margin-left: auto; }
+  .reader-tabs { gap: 16px; margin-top: 8px; }
+  .reader-tabs button { background: transparent; border: 0; border-radius: 0; color: var(--sub); padding: 9px 0; }
+  .reader-tabs button[aria-pressed=true] { box-shadow: inset 0 -2px var(--blue); color: var(--blue); font-weight: 650; }
+  .reader-tabs button:not([aria-pressed]) { margin-left: auto; font-size: 12px; }
+  .reader-tabs button:hover { color: var(--blue); }
+  .reader-body { overflow: auto; overscroll-behavior: contain; padding: 16px var(--gutter); overflow-wrap: anywhere; }
+  .reader-body .workspace { white-space: normal; max-width: 100%; font: inherit; font-size: 13px; }
+  .reader-body .actions { flex-wrap: wrap; margin: 0 0 12px; }
+  .reader-body textarea { flex-basis: 100%; min-height: 82px; }
+  .reader-body .summary { gap: 20px; border: 0; padding: 0; margin: 0; }
+  .reader-entry { min-width: 0; }
+  .reader-entry.question { background: var(--soft); border-radius: 12px; padding: 11px 14px; }
+  .reader-entry .summary-role { display: block; font-size: 12px; color: var(--blue); margin-bottom: 5px; }
+  .reader-entry.reply .summary-role { color: var(--sub); }
+  .reader-entry .message { max-height: none; overflow: visible; font-size: 14px; line-height: 1.7; border: 0; padding: 0; }
+  .reader-entry .message :is(h1,h2,h3,h4):not(:first-child) { margin-top: 14px; }
+  .reader-entry .message pre, .reader-entry .md-table { border-radius: 8px; }
+  .reader-entry .md-table table { min-width: 100%; font-size: 13px; }
+  .reader-entry .md-table :is(th,td) { min-width: 6em; padding: 6px 9px; }
+  .reader-info { display: grid; grid-template-columns: auto minmax(0,1fr); gap: 16px; margin: 0; font-size: 13px; }
+  .reader-info dt, .reader-notice { color: var(--sub); }
+  .reader-info dd { margin: 0; }
+  .reader-footer { padding: 12px var(--gutter); border-top: 1px solid var(--line); }
+  .reader-footer .actions-main { display: flex; gap: 7px; }
+  .reader-footer button { min-height: 36px; padding: 6px 10px; }
+  .reader-footer button.primary { margin-left: auto; padding-inline: 16px; }
+  @media (max-height: 460px) { .reader-head { max-height: 40dvh; overflow: auto; } }
   #session-info .return-queue { background: var(--violet); color: var(--purple); border-radius: 8px; padding: 10px; }
   #direct-message { width: min(480px,94vw); max-height: 92vh; background: var(--paper); color: var(--ink);
     border: 1px solid var(--line); border-radius: 16px; padding: 20px; box-shadow: 0 16px 56px #06112530; }
@@ -262,12 +294,12 @@
   #board .card :is(select,textarea) { width: 100%; font: inherit; background: var(--base); color: var(--ink); border: 1px solid var(--strong); border-radius: 8px; padding: 7px; margin-block: 5px; }
   #board .card textarea { min-height: 85px; resize: vertical; }
   @media (max-width:1100px) {
-    #board, #board.grouped { grid-template-columns: minmax(0,1fr); }
-    #view-picker, .detail-header button { display: inline-flex; order: 1; margin-left: auto; }
+    #board, #board:not(.reading), #board.grouped { grid-template-columns: minmax(0,1fr); }
+    #view-picker { display: inline-flex; order: 1; margin-left: auto; }
     .board-heading > :not(#view-title,#view-picker) { order: 2; }
     #views, #session-info { margin: 0; height: 100%; max-height: 100%; border: 0; width: min(400px,95vw); }
     #views { width: min(270px,95vw); inset: 0 auto 0 0; }
-    #session-info { inset: 0 0 0 auto; }
+    #session-info { inset: 0 0 0 auto; width: min(520px,100vw); max-width: 100vw; box-shadow: -12px 0 48px #0611251a; }
     #views::backdrop, #session-info::backdrop { background: #06112580; }
     #board main > header { padding-top: 12px; }
     #usage:not([hidden]):not(:empty) { margin-top: 9px; gap: 7px; }
@@ -707,7 +739,8 @@
     const now = Date.now();
     const antigravity = next.targets['win-antigravity'];
     if (antigravity) for (const row of [...antigravity.sessions ?? [], ...antigravity.catalog?.sessions ?? []]) {
-      const box = summaries.get(row.target + ':' + row.sessionId);
+      const key = row.target + ':' + row.sessionId;
+      const box = reader?.key === key ? reader.result : summaries.get(key);
       if (box && !box.pending && !box.updating && row.cli &&
           now - box.checkedAt >= 5000 && (box.cli?.stepCount !== row.cli.stepCount || row.state === 'active'
             || row.latestTurn?.id && box.turnId !== row.latestTurn.id)) {
@@ -801,7 +834,9 @@
     box.checkedAt = Date.now();
     try {
       const params = new URLSearchParams({ target: row.target, sessionId: row.sessionId });
+      if (reader?.result === box) params.set('view', 'reader');
       Object.assign(box, await request('/api/summary?' + params), { failed: false });
+      if (reader?.result === box) reader.history = null;
       render();
     } catch { /* Preserve the last readable CLI steps during a temporary lock. */ }
     finally { box.updating = false; }
@@ -877,16 +912,7 @@
     const title = el('h3', '', row.title || row.sessionId);
     title.title = title.textContent;
     heading.append(dot, title);
-    let statusLabel = labels[code] || labels.unknown;
-    if (row.target === 'cage-claude' && reachable) {
-      if (row.approvalTimedOut) statusLabel = 'Cage 审批超时';
-      else if (code === 'waiting_approval') statusLabel = '待 Cage 网页审批';
-      else if (row.receipt === 'accepted') statusLabel = '已受理';
-      else if (row.receipt === 'received') statusLabel = '会话已收到';
-      else if (row.receipt === 'completed' && ['idle', 'unknown'].includes(code)) statusLabel = '已完成';
-    }
-    const badge = el('span', 'badge ' + code, statusLabel + (hasNewReply(row, code) ? ' · 新回复' : ''));
-    head.append(heading, badge);
+    head.append(heading, sessionBadge(row, code, reachable));
     node.append(head);
     const meta = el('div', 'card-meta');
     const owner = mainSessionLabel(pref.mainSession);
@@ -901,13 +927,42 @@
       meta.append(workspace);
     }
     if (meta.children.length) node.append(meta);
+    appendActivity(node, row, key, pref, code);
+    const { primary, secondary, panel } = sessionActions(row, key, pref, reachable, code, false, collapse);
+    const options = el('div', 'actions');
+    options.append(primary, secondary);
+    node.append(options, panel);
+    appendReturnStatus(node, row, key, pref);
+    if (summaries.has(key)) node.append(summaryContent(summaries.get(key)));
+    return node;
+  }
+
+  function sessionBadge(row, code, reachable) {
+    let statusLabel = labels[code] || labels.unknown;
+    if (row.target === 'cage-claude' && reachable) {
+      if (row.approvalTimedOut) statusLabel = 'Cage 审批超时';
+      else if (code === 'waiting_approval') statusLabel = '待 Cage 网页审批';
+      else if (row.receipt === 'accepted') statusLabel = '已受理';
+      else if (row.receipt === 'received') statusLabel = '会话已收到';
+      else if (row.receipt === 'completed' && ['idle', 'unknown'].includes(code)) statusLabel = '已完成';
+    }
+    return el('span', 'badge ' + code, statusLabel + (hasNewReply(row, code) ? ' · 新回复' : ''));
+  }
+
+  function elapsedTime({ startedAt, endedAt } = {}) {
+    if (!Number.isFinite(startedAt)) return '';
+    const seconds = Math.max(0, Math.floor(((endedAt ?? Date.now()) - startedAt) / 1000));
+    return seconds < 60 ? seconds + ' 秒' : Math.floor(seconds / 60) + ' 分 ' + seconds % 60 + ' 秒';
+  }
+
+  function appendActivity(node, row, key, pref, code, reader) {
     if (row.cli) {
       const cli = el('div', 'actions');
-      const stepCount = Math.max(summaries.get(key)?.cli?.stepCount ?? 0, row.cli.stepCount ?? 0);
+      const stepCount = Math.max((reader?.result ?? summaries.get(key))?.cli?.stepCount ?? 0, row.cli.stepCount ?? 0);
       cli.append(el('span', 'workspace', '后台 CLI 会话' + (stepCount ? ' · ' + stepCount + ' 步' : '')));
       if (!row.cli.connected) cli.append(el('span', 'muted', '控制权已断开'));
       if (row.cli.stopping) cli.append(el('span', 'muted', '等待中断确认'));
-      cli.append(button('打开记录', () => toggleSummary(row, key)));
+      if (!reader) cli.append(button('打开记录', () => toggleSummary(row, key)));
       if (row.cli.directory) {
         const location = button('复制记录路径', () => copyText(row.cli.directory, '已复制 CLI 记录路径'));
         location.title = row.cli.directory;
@@ -970,11 +1025,9 @@
       }
       node.append(triage);
     }
-    if (row.runtime) {
-      const { model, thinking, tokens, stage, startedAt, endedAt } = row.runtime;
-      const elapsed = Number.isFinite(startedAt) ? Math.max(0, Math.floor(((endedAt ?? Date.now()) - startedAt) / 1000)) : null;
-      const values = [model, thinking, Number.isFinite(tokens) && tokens.toLocaleString() + ' Token', stage,
-        elapsed !== null && (elapsed < 60 ? elapsed + ' 秒' : Math.floor(elapsed / 60) + ' 分 ' + elapsed % 60 + ' 秒')].filter(Boolean);
+    if (!reader && row.runtime) {
+      const { model, thinking, tokens, stage } = row.runtime;
+      const values = [model, thinking, Number.isFinite(tokens) && tokens.toLocaleString() + ' Token', stage, elapsedTime(row.runtime)].filter(Boolean);
       if (values.length) node.append(el('p', 'workspace', values.join(' · ')));
     }
     if (code === 'waiting_approval') {
@@ -1016,12 +1069,14 @@
       }
       node.append(queueRow);
     }
-    const options = el('div', 'actions');
+  }
+
+  function sessionActions(row, key, pref, reachable, code, reader, collapse) {
     const primary = el('div', 'actions-main');
     const secondary = el('div', 'actions-end');
     const change = values => setPrefs({ target: row.target, sessionId: row.sessionId, ...values });
-    primary.append(button(summaries.has(key) ? '收起内容' : '读会话', () => toggleSummary(row, key), summaries.has(key)),
-      copyButton(row, '引用'));
+    if (!reader) primary.append(button(summaries.has(key) ? '收起内容' : '读会话', () => toggleSummary(row, key), summaries.has(key)));
+    primary.append(copyButton(row, '引用'));
     if (canHostDiscussion(row)) primary.append(button('拉讨论组', () => discussionFromSession(row)));
     const star = button(pref.starred ? '★' : '☆', () => change({ starred: !pref.starred }), !!pref.starred);
     star.className = 'icon-button star-button';
@@ -1030,7 +1085,10 @@
     const panel = el('div', 'more-panel');
     if (reachable && row.workspacePath && !state.targets[row.target]?.readOnly && code !== 'offline'
         && !(row.cli && !row.cli.connected) && key !== messageOwner()?.key) {
-      panel.append(button('直接发消息', () => openMessage(row)));
+      const send = button('直接发消息', () => openMessage(row));
+      if (reader) send.className = 'primary';
+      const destination = reader ? primary : panel;
+      destination.append(send);
     }
     panel.append(button(pref.hidden ? '恢复显示' : '隐藏', () => change({ hidden: !pref.hidden })));
     panel.id = 'card-more-' + encodeURIComponent(key);
@@ -1050,45 +1108,51 @@
     more.setAttribute('aria-controls', panel.id);
     if (collapse) secondary.append(button('收起', collapse));
     secondary.append(star, more);
-    options.append(primary, secondary);
-    node.append(options, panel);
+    return { primary, secondary, panel };
+  }
+
+  function appendReturnStatus(node, row, key, pref) {
     showReturnQueue(node, key);
     if (row.returnExpiredAt) node.append(el('p', 'auto-read-error', '回推已过期，请在原会话查看'));
     if (pref.returnError) node.append(el('p', 'auto-read-error', pref.returnError));
     if (pref.returnNotice) node.append(el('p', 'muted', pref.returnNotice));
-    if (summaries.has(key)) {
-      const result = summaries.get(key);
-      const detail = el('div', 'summary');
-      if (result.steps?.length) {
-        const steps = el('details');
-        steps.open = true;
-        steps.append(el('summary', '', '后台 CLI · 最近步骤'));
-        const list = el('ol');
-        for (const step of result.steps) list.append(el('li', '', '第 ' + (step.index + 1) + ' 步 · ' + step.label + ' · ' + step.status));
-        steps.append(list);
-        detail.append(steps);
-      }
-      if (result.toolCalls?.length) {
-        const tools = el('details');
-        tools.open = true;
-        tools.append(el('summary', '', '工具调用'));
-        const list = el('ul');
-        const stages = { pending: '等待', in_progress: '执行中', completed: '完成', failed: '失败' };
-        for (const tool of result.toolCalls) list.append(el('li', '', tool.title + ' · ' + (stages[tool.status] ?? '待确认')));
-        tools.append(list);
-        detail.append(tools);
-      }
-      if (result.pending || result.failed || !result.messages?.length) {
-        detail.append(el('p', 'muted', result.pending ? '读取中…' : result.failed ? '读取失败，收起后可重试' : '本轮暂无公开问答'));
-      } else {
-        for (const message of result.messages) {
-          detail.append(el('strong', 'summary-role', message.role === 'user' ? '用户' : '会话回复'), renderMarkdown(message.text));
-        }
-        if (result.truncated) detail.append(el('p', 'muted', '部分内容已截取'));
-      }
-      node.append(detail);
+  }
+
+  function summaryContent(result, person) {
+    const detail = el('div', 'summary');
+    if (result.steps?.length) {
+      const steps = el('details');
+      steps.open = true;
+      steps.append(el('summary', '', '后台 CLI · 最近步骤'));
+      const list = el('ol');
+      for (const step of result.steps) list.append(el('li', '', '第 ' + (step.index + 1) + ' 步 · ' + step.label + ' · ' + step.status));
+      steps.append(list);
+      detail.append(steps);
     }
-    return node;
+    if (result.toolCalls?.length) {
+      const tools = el('details');
+      tools.open = true;
+      tools.append(el('summary', '', '工具调用'));
+      const list = el('ul');
+      const stages = { pending: '等待', in_progress: '执行中', completed: '完成', failed: '失败' };
+      for (const tool of result.toolCalls) list.append(el('li', '', tool.title + ' · ' + (stages[tool.status] ?? '待确认')));
+      tools.append(list);
+      detail.append(tools);
+    }
+    if (result.pending || result.failed || !result.messages?.length) {
+      detail.append(el('p', 'muted', result.pending ? '读取中…' : result.failed ? '读取失败，收起后可重试' : '本轮暂无公开问答'));
+    } else {
+      for (const message of result.messages) {
+        if (person) {
+          const user = message.role === 'user';
+          const entry = el('div', 'reader-entry ' + (user ? 'question' : 'reply'));
+          entry.append(el('strong', 'summary-role', user ? '用户' : person), renderMarkdown(message.text));
+          detail.append(entry);
+        } else detail.append(el('strong', 'summary-role', message.role === 'user' ? '用户' : '会话回复'), renderMarkdown(message.text));
+      }
+      if (result.truncated) detail.append(el('p', 'muted', '部分内容已截取'));
+    }
+    return detail;
   }
 
   // The standalone dashboard's recent initiator is a filter, never a sender.
