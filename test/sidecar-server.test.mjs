@@ -836,7 +836,7 @@ const pages = await interfacePages();
 
 async function panelFixture(snapshot, conversationId, { systemDark = false, cachedTheme, saveTheme = async () => true,
   summary, clipboard, focused = true, now = Date.now, createRoute, prefsRoute, savedDrafts, locationSearch = '',
-  projectId, grouped = true, dashboardToken = '', requestOverride, webView = false, hash = '', parent } = {}) {
+  projectId, grouped = true, dashboardToken = '', requestOverride, webView = false, hash = '', parent, native } = {}) {
   const html = pages.dashboard;
   const ids = ['views','view-list','view-title','album','filters','filter','session-info','group-mode','board','sync-status', 'synced', 'usage', 'refresh', 'pause', 'reset-cage-quota', 'notifications', 'theme-toggle', 'current-only',
     'target-tabs', 'controller', 'outside-approvals', 'feedback', 'targets', 'search', 'clear-search', 'new-session', 'create-panel',
@@ -858,6 +858,10 @@ async function panelFixture(snapshot, conversationId, { systemDark = false, cach
   const hostEvents = {};
   const window = {
     parent,
+    codexCommandCenter: native && { ...native, request: async path => {
+      requests.push([path]);
+      return snapshot;
+    } },
     addEventListener(name, fn) { events[name] = fn; },
     ...(webView && { chrome: { webview: { addEventListener(name, fn) { hostEvents[name] = fn; } } } }),
     localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
@@ -968,7 +972,9 @@ test('点击会话自动读取并渲染 Markdown，切换信息和心跳不重�
   f.update({ ...snapshot, sampledAt: new Date(2000).toISOString() });
   assert.ok(descendants(detail).includes(nodes.find(n => n.tag === 'table')));
   assert.equal(reads().length, 1);
-  readerButton(f, '关闭会话详情').events.click();
+  assert.ok(readerButton(f, '隐藏'));
+  assert.equal(readerButton(f, '更多操作'), undefined);
+  readerButton(f, '← 返回').events.click();
   assert.equal(detail.textContent, '');
 });
 
@@ -1063,6 +1069,57 @@ const panelRow = (target, sessionId, state = 'idle') => ({
   target, sessionId, state, title: sessionId, workspacePath: '/mock/workspace'
 });
 const panelTarget = (sessions, catalog = []) => ({ reachable: true, sessions, catalog: { sessions: catalog } });
+
+test('六端仅禁用当前会话，其他端同 ID 会话仍可选，分组、目录和普通列表一致', async () => {
+  const threadId = randomUUID();
+  const parent = { postMessage() {} };
+  for (const client of ['win-codex', '101-codex', 'win-dsh', '101-dsh', 'cage-claude', 'win-antigravity']) {
+    const other = client === 'win-codex' ? '101-codex' : 'win-codex';
+    const remote = client.startsWith('101-');
+    const agy = client === 'win-antigravity';
+    const dsh = client.endsWith('dsh');
+    const cage = client === 'cage-claude';
+    const row = panelRow(client, threadId);
+    for (const grouped of [false, true]) {
+      const f = await panelFixture({ prefs: { sessions: {} }, targets: {
+        [client]: agy ? panelTarget([], [row]) : panelTarget([row]),
+        [other]: panelTarget([panelRow(other, threadId)])
+      } }, agy ? threadId : '', {
+        grouped, parent, webView: cage, dashboardToken: cage || dsh ? 'test' : '',
+        locationSearch: dsh ? '?embed=' + (remote ? '101-dsh' : 'dsh') : '',
+        native: client.endsWith('codex') && { target: client, threadId }
+      });
+      if (dsh) f.events.message({ source: parent, origin: remote ? 'http://127.0.0.1:3081' : 'dsh-app://app',
+        data: { kind: 'dsh-conversation', sessionId: threadId } });
+      if (cage) f.hostMessage({ kind: 'cage-wsl-conversation', sessionId: threadId.toUpperCase() });
+      const rows = descendants(f.get('targets'));
+      const own = rows.filter(n => n.attributes?.['aria-current'] === 'true');
+      assert.equal(own.length, 1, client);
+      assert.match(own[0].textContent, /当前会话/);
+      assert.equal(own[0].events.click, undefined);
+      if (grouped) assert.ok(!descendants(own[0]).some(n => n.tag === 'button'));
+      else {
+        assert.equal(own[0].disabled, true);
+        assert.equal(f.get('targets').children.filter(n => !n.disabled).length, 1);
+      }
+      assert.equal(f.requests.some(([path]) => path.startsWith('/api/summary')), false);
+    }
+  }
+});
+
+test('独立看板最近派单来源仍可打开，切换到同一 Cage 会话立即关闭阅读面板', async () => {
+  const row = panelRow('cage-claude', randomUUID());
+  const f = await panelFixture({ mode: 'standalone', currentInitiator: row, prefs: { sessions: {} },
+    targets: { [row.target]: panelTarget([row]) } }, '', { grouped: false, webView: true, dashboardToken: 'test', summary: { messages: [] } });
+  f.get('targets').children[0].events.click();
+  await flush();
+  assert.ok(readerButton(f, '隐藏'));
+  f.hostMessage({ kind: 'cage-wsl-conversation', sessionId: row.sessionId });
+  assert.equal(f.get('session-info').textContent, '');
+  assert.equal(f.get('targets').children[0].disabled, true);
+  f.hostMessage({ kind: 'cage-wsl-conversation', sessionId: randomUUID() });
+  assert.ok(f.get('targets').children[0].events.click);
+});
 
 test('浏览器看板显示 Cage 授权范围和吉米尼只读来源，只读会话没有派发入口', async () => {
   const target = 'win-antigravity';
@@ -1162,6 +1219,9 @@ test('桌面卡片直接发消息按新来源绑定，旧的 Cage 主会话不�
   } });
   const input = { target, sessionId: id, expectedWorkspace: '/mock', prompt: '接续', gitSummary: false,
     desktopSource, directMessage: true, operationId: randomUUID() };
+  const review = await f.request('POST', '/api/dispatch-queue', { ...input, reviewTarget: desktopSource.target,
+    reviewSessionId: desktopSource.sessionId, reviewWorkspace: 'E:/test' });
+  assert.equal(review.body.reason, 'invalid_review_target');
   const result = await f.request('POST', '/api/dispatch-queue', input);
   assert.equal(result.body.result, 'accepted');
   assert.equal(autoReadPref(f).mainSession.target, 'win-dsh');

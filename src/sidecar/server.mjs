@@ -1050,10 +1050,13 @@ export async function startSidecar({
             : queueViaUi ? preference(target + ':' + sessionId).mainSession ?? null
             : validHostId(conversationId) ? { target: 'antigravity', sessionId: conversationId, projectId } : null;
         }
+        const sourceTarget = source?.target === 'antigravity' ? antigravityCatalogTarget : source?.target;
+        if (sourceTarget === target && source.sessionId === sessionId) return answer(409, desktopUnavailable);
         const reviewer = reviewTarget === undefined ? undefined
           : { target: reviewTarget, sessionId: reviewSessionId, workspacePath: reviewWorkspace };
         if (reviewer && (!source || !adapters[reviewer.target]?.send || !isSession(reviewer.sessionId)
-            || !workspaceKey(reviewer.target, reviewer.workspacePath) || reviewer.target === target && reviewer.sessionId === sessionId)) {
+            || !workspaceKey(reviewer.target, reviewer.workspacePath) || reviewer.target === target && reviewer.sessionId === sessionId
+            || reviewer.target === sourceTarget && reviewer.sessionId === source.sessionId)) {
           return answer(200, { result: 'not_sent', reason: 'invalid_review_target' });
         }
         const result = await dispatchQueue.enqueue({ target, source,

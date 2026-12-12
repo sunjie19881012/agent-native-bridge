@@ -9,6 +9,27 @@ const people = [
 ];
 const page = await readFile(new URL('../src/sidecar/discussion.html', import.meta.url), 'utf8');
 
+test('批量派单途中切换到下一单的目标会话，跳过该单并允许改派', async () => {
+  const controls = await readFile(new URL('../src/sidecar/interface.js', import.meta.url), 'utf8');
+  const submitCode = page.slice(page.indexOf('async function submitDrafts'), page.indexOf("$('dispatch-dialog').oncancel"));
+  const dispatchSource = { target: 'cage-claude', sessionId: 'start' };
+  const drafts = ['one', 'two'].map(sessionId => ({ editor: {}, count: () => 1,
+    request: () => ({ target: 'cage-claude', sessionId }) }));
+  const calls = [];
+  const send = async body => {
+    calls.push(body.sessionId);
+    dispatchSource.sessionId = 'two';
+    return { result: 'accepted' };
+  };
+  const submit = new Function('drafts', 'discuss', 'dispatchSource', controls
+    + '\nlet sending = false, currentDraft = drafts[0]; const $ = () => ({querySelector:()=>({})}),'
+    + 'refreshDrafts = ()=>{}, chooseDraft = ()=>{}, readableError = s=>s;\n' + submitCode + '\nreturn submitDrafts;')(drafts, send, dispatchSource);
+  await submit(true);
+  assert.deepEqual(calls, ['one']);
+  assert.equal(drafts[1].locked, false);
+  assert.match(drafts[1].notice, /当前会话/);
+});
+
 test('讨论中的主持人发言只从明确的已确认任务段落生成草稿', () => {
   const note = '约翰：一个想法\n## 下一步\n- 约翰：待评估\n';
   assert.deepEqual(discussionTasks(note, people, { confirmedOnly: true }), []);

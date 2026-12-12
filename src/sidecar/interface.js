@@ -3,6 +3,36 @@ const agentProfiles = {
   'cage-claude': ['克小姐', 'Cage · Claude', 'claude'], 'win-antigravity': ['吉米尼', 'Antigravity', 'gemini'],
   'win-dsh': ['大肥鱼', 'Windows · DSH', 'deepseek'], '101-dsh': ['小肥鱼', '101 · DSH', 'deepseek']
 };
+const validPanelId = value => typeof value === 'string' && value.length === 36
+  && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value);
+
+// Both pages receive the host identity directly. Never infer it from the latest dispatch.
+function watchPanelSource(embed, onSource) {
+  if (embed === 'dsh' || embed === '101-dsh') {
+    const origin = embed === '101-dsh' ? 'http://127.0.0.1:3081' : 'dsh-app://app';
+    let pinned;
+    window.addEventListener('message', event => {
+      if (event.source !== window.parent || event.origin !== origin || event.data?.kind !== 'dsh-conversation') return;
+      const { sessionId } = event.data;
+      if (typeof sessionId !== 'string' || !sessionId.trim() || sessionId.length > 200) return;
+      // DSH mounts a new frame on tab change. Do not move a draft between owners.
+      if (pinned && pinned !== sessionId) return;
+      pinned = sessionId;
+      window.parent.postMessage({ kind: 'bridge-panel-ready', sessionId }, origin);
+      onSource({ target: embed === '101-dsh' ? '101-dsh' : 'win-dsh', sessionId });
+    });
+  } else {
+    window.chrome?.webview?.addEventListener('message', ({ data }) => {
+      if (data?.kind !== 'cage-wsl-conversation' || (data.sessionId !== null && !validPanelId(data.sessionId))) return;
+      onSource({ target: 'cage-claude', sessionId: data.sessionId?.toLowerCase() ?? null });
+    });
+  }
+}
+
+function matchesPanelSource(row, source) {
+  return Boolean(source?.sessionId && row.target === source.target && row.sessionId === source.sessionId);
+}
+
 function portrait(target) {
   const image = document.createElement('img');
   image.alt = '';

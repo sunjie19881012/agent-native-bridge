@@ -1203,8 +1203,8 @@ function sessions() {
     return [...rows.values()].filter(row => row.workspacePath && row.sessionId).map(row => ({ ...row, target }));
   });
 }
-function renderChoices({ filters, search, list, filter, selection, chooseFilter, chooseSession, allowed = configuredTargets() }) {
-  const choices = sessions().filter(row => allowed.includes(row.target));
+function renderChoices({ filters, search, list, filter, selection, chooseFilter, chooseSession, allowed = configuredTargets(), dispatch = false }) {
+  const choices = sessions().filter(row => allowed.includes(row.target) && !(dispatch && matchesPanelSource(row, dispatchSource)));
   filters.replaceChildren(...['', ...allowed].map(target =>
     button((target || '全部') + ' ' + choices.filter(row => !target || row.target === target).length,
       () => chooseFilter(target), filter === target)));
@@ -1287,8 +1287,9 @@ function addDraft(name, member, tasks) {
   field('title').value = dispatchRoom ? (dispatchRoom.title + ' · ' + name).slice(0, 120) : '';
 
   let filter = match?.target ?? '';
-  let selection = match?.existing && sessions().find(row => row.target === match.target && row.sessionId === match.sessionId
-    && row.workspacePath === match.workspacePath);
+  let selection = match?.existing && !matchesPanelSource(match, dispatchSource)
+    && sessions().find(row => row.target === match.target && row.sessionId === match.sessionId
+      && row.workspacePath === match.workspacePath);
   let usingNew;
   function updateDestination() {
     const id = usingNew ? target.value : selection?.target;
@@ -1299,10 +1300,18 @@ function addDraft(name, member, tasks) {
       + (usingNew ? '' : ' · ' + (selection.title || selection.sessionId)) : '请选择执行会话';
   }
   function choices() {
-    renderChoices({ filters: field('filters'), search: field('session-search'), list: field('results'), filter, selection,
+    renderChoices({ dispatch: true, filters: field('filters'), search: field('session-search'), list: field('results'), filter, selection,
       chooseFilter: value => { filter = value; choices(); },
       chooseSession: value => { selection = value; choices(); updateDestination(); } });
   }
+  draft.sourceChanged = () => {
+    if (draft.locked) return;
+    if (selection && matchesPanelSource(selection, dispatchSource)) {
+      selection = undefined;
+      updateDestination();
+    }
+    if (!usingNew) choices();
+  };
   async function projects() {
     const id = target.value;
     const list = editor.querySelector('datalist');
@@ -1344,6 +1353,7 @@ function addDraft(name, member, tasks) {
     const prompt = selected.join('\n\n');
     if (prompt.length > 110000) throw Error('派单内容超过 110000 字符，请精简');
     if (!usingNew && !selection) throw Error('请选择现有会话或新建会话');
+    if (!usingNew && matchesPanelSource(selection, dispatchSource)) throw Error('不能给当前会话派单，请选择其他会话');
     if (usingNew && (!target.value || !workspace.value.trim() || !field('title').value.trim())) {
       throw Error('请填写目标端、工作区和会话标题');
     }
@@ -1435,6 +1445,9 @@ async function submitDrafts(all) {
   for (const [draft, body] of batch) {
     $('dispatch-status').textContent = '正在派给 ' + draft.name + '…';
     try {
+      if (body.sessionId && matchesPanelSource(body, dispatchSource)) {
+        throw Object.assign(Error('目标已切换为当前会话，请选择其他会话'), { rejected: true });
+      }
       const result = await discuss(body);
       const delivery = result.result === 'created' && result.promptDelivery ? result.promptDelivery : result;
       if (['created', 'accepted', 'queued'].includes(delivery.result)) {
@@ -1478,6 +1491,12 @@ for (const control of document.querySelectorAll('[data-picker]')) {
 const locationQuery = nativePanel?.query ?? new URLSearchParams(location.search);
 const embed = ['101-dsh', 'dsh'].includes(locationQuery.get('embed')) ? '&embed=' + locationQuery.get('embed') : '';
 const codex = new URLSearchParams((location.hash || '').slice(1)).get('codex');
+let dispatchSource = nativePanel ? { target: nativePanel.target, sessionId: nativePanel.threadId }
+  : !embed && validPanelId(codex) ? { target: 'win-codex', sessionId: codex } : null;
+if (!nativePanel && !dispatchSource) watchPanelSource(locationQuery.get('embed'), source => {
+  dispatchSource = source;
+  if ($('dispatch-dialog').open) for (const draft of drafts) draft.sourceChanged();
+});
 const panelScope = embed || (codex === null ? '' : '#codex=' + encodeURIComponent(codex));
 if (nativePanel) {
   for (const link of document.querySelectorAll('#topbar a')) {

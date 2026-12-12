@@ -228,6 +228,10 @@
   .session-item .session-source { grid-column: 2; font-size: 12px; color: var(--sub); }
   .session-item .session-preview { grid-column: 2 / -1; font-size: 13px; margin-top: 4px; }
   .session-item.paired { box-shadow: inset 3px 0 var(--blue); }
+  #targets .own-session { cursor: default; color: var(--sub); background: var(--base); border-color: var(--line); border-radius: 10px; opacity: 1; }
+  .own-session .portrait { filter: grayscale(1); opacity: .72; }
+  .own-session .own-badge { color: var(--sub); background: var(--paper); border: 1px solid var(--strong); font-weight: 600; }
+  .own-session .own-badge::before { content: none; }
   .session-item[aria-pressed=true] { background: var(--soft); border-color: var(--strong); border-radius: 11px; color: var(--ink); }
   .badge { font-size: 11px; padding: 4px 8px; border-radius: 6px; }
   .badge::before { content: '● '; font-size: 9px; }
@@ -239,11 +243,11 @@
   .detail-header { gap: 5px; }
   .reader-author { flex: 1; display: grid; margin-left: 5px; min-width: 0; }
   .reader-author small, .reader-folder, .reader-model { color: var(--sub); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .detail-header button { border: 0; width: 30px; min-height: 30px; font-size: 18px; background: transparent; color: var(--sub); }
-  .detail-header button:hover, .detail-header button[aria-expanded=true] { background: var(--soft); color: var(--blue); }
-  .reader-head .more-panel { position: absolute; z-index: 1; top: 48px; right: 48px; padding: 5px; border-radius: 10px;
-    background: var(--paper); border: 1px solid var(--line); box-shadow: 0 6px 20px #0611251a; min-width: 116px; }
-  .reader-head .more-panel button { border: none; }
+  .detail-header button { border: 0; min-height: 32px; padding: 0 7px; font-size: 13px; background: transparent; color: var(--sub); }
+  .detail-header .star-button { width: 30px; padding: 0; font-size: 18px; }
+  .detail-header .reader-back { flex: none; font-weight: 650; padding: 0 11px; color: var(--blue); background: var(--soft); }
+  .detail-header button:hover { background: var(--soft); color: var(--blue); }
+  .detail-header .reader-back:hover { background: var(--blue); color: var(--paper); }
   .reader-head h2 { margin: 12px 0 8px; font-size: 17px; line-height: 1.4; overflow-wrap: anywhere; overflow: hidden;
     display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
   .reader-meta, .reader-tabs { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--sub); }
@@ -413,7 +417,6 @@
   const nativePanel = window.codexCommandCenter;
   const embed = new URLSearchParams(location.search).get('embed');
   const embeddedDsh = Boolean(dashboardToken) && (embed === 'dsh' || embed === '101-dsh');
-  const dshOrigin = embed === '101-dsh' ? 'http://127.0.0.1:3081' : 'dsh-app://app';
   const codexId = nativePanel ? nativePanel.threadId || ''
     : dashboardToken && !embeddedDsh ? new URLSearchParams((location.hash || '').slice(1)).get('codex') : null;
   const desktopMode = embeddedDsh || codexId !== null;
@@ -467,22 +470,8 @@
     return validHostId(fromUrl) ? fromUrl : '';
   }
   const validHostId = value => typeof value === 'string' && /^(?!-)[0-9a-zA-Z_-]{1,128}$/.test(value);
-  const validCageId = value => typeof value === 'string' && value.length === 36
-    && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value);
-
   const codexTarget = nativePanel?.target === '101-codex' ? '101-codex' : 'win-codex';
-  let desktopSource = validCageId(codexId) ? { target: codexTarget, sessionId: codexId } : null;
-  if (embeddedDsh) window.addEventListener('message', event => {
-    if (event.source !== window.parent || event.origin !== dshOrigin || event.data?.kind !== 'dsh-conversation') return;
-    const { sessionId } = event.data;
-    if (typeof sessionId !== 'string' || !sessionId.trim() || sessionId.length > 200) return;
-    // A new DSH tab scope mounts a new frame. Never move an open draft to another owner.
-    if (desktopSource && desktopSource.sessionId !== sessionId) return;
-    desktopSource = { target: embed === '101-dsh' ? '101-dsh' : 'win-dsh', sessionId };
-    window.parent.postMessage({ kind: 'bridge-panel-ready', sessionId }, event.origin);
-    updateCreateSubmit();
-    if (state) update(state);
-  });
+  let desktopSource = validPanelId(codexId) ? { target: codexTarget, sessionId: codexId } : null;
 
   function currentConversation() {
     if (desktopMode) return desktopSource ? desktopSource.target + ':' + desktopSource.sessionId : '';
@@ -501,12 +490,13 @@
       catch { /* The panel still has the in-memory filter. */ }
     }
   }
-  window.chrome?.webview?.addEventListener('message', ({ data }) => {
-    if (!dashboardMode() || data?.kind !== 'cage-wsl-conversation'
-        || (data.sessionId !== null && !validCageId(data.sessionId))) return;
-    const sessionId = data.sessionId?.toLowerCase() ?? null;
-    if (sessionId === cageConversation) return;
-    cageConversation = sessionId;
+  if (!nativePanel && codexId === null) watchPanelSource(embeddedDsh ? embed : null, source => {
+    if (!dashboardMode()) return;
+    if (embeddedDsh) desktopSource = source;
+    else {
+      if (source.sessionId === cageConversation) return;
+      cageConversation = source.sessionId;
+    }
     updateCreateSubmit();
     if (state) update(state);
   });
@@ -741,7 +731,7 @@
     if (antigravity) for (const row of [...antigravity.sessions ?? [], ...antigravity.catalog?.sessions ?? []]) {
       const key = row.target + ':' + row.sessionId;
       const box = reader?.key === key ? reader.result : summaries.get(key);
-      if (box && !box.pending && !box.updating && row.cli &&
+      if (box && !box.pending && !box.updating && row.cli && !isOwnSession(row) &&
           now - box.checkedAt >= 5000 && (box.cli?.stepCount !== row.cli.stepCount || row.state === 'active'
             || row.latestTurn?.id && box.turnId !== row.latestTurn.id)) {
         void refreshCliSummary(row, box);
@@ -899,6 +889,7 @@
   }
 
   function card(row, reachable, preferences, isMonitored = true, collapse) {
+    if (isOwnSession(row)) return compactSession(row, reachable, preferences, isMonitored, true);
     const key = row.target + ':' + row.sessionId;
     const pref = preferences[key] || {};
     const code = cardState(row, reachable, isMonitored);
@@ -931,7 +922,8 @@
     const { primary, secondary, panel } = sessionActions(row, key, pref, reachable, code, false, collapse);
     const options = el('div', 'actions');
     options.append(primary, secondary);
-    node.append(options, panel);
+    node.append(options);
+    if (panel) node.append(panel);
     appendReturnStatus(node, row, key, pref);
     if (summaries.has(key)) node.append(summaryContent(summaries.get(key)));
     return node;
@@ -1082,15 +1074,24 @@
     star.className = 'icon-button star-button';
     star.title = pref.starred ? '取消星标' : '星标';
     star.setAttribute('aria-label', star.title);
-    const panel = el('div', 'more-panel');
+    if (collapse) secondary.append(button('收起', collapse));
+    secondary.append(star);
+    const hide = button(pref.hidden ? '恢复显示' : '隐藏', () => change({ hidden: !pref.hidden }));
+    let send;
     if (reachable && row.workspacePath && !state.targets[row.target]?.readOnly && code !== 'offline'
-        && !(row.cli && !row.cli.connected) && key !== messageOwner()?.key) {
-      const send = button('直接发消息', () => openMessage(row));
-      if (reader) send.className = 'primary';
-      const destination = reader ? primary : panel;
-      destination.append(send);
+        && !(row.cli && !row.cli.connected) && !isOwnSession(row)) {
+      send = button('直接发消息', () => openMessage(row));
     }
-    panel.append(button(pref.hidden ? '恢复显示' : '隐藏', () => change({ hidden: !pref.hidden })));
+    if (reader || !send) {
+      if (send) {
+        send.className = 'primary';
+        primary.append(send);
+      }
+      secondary.append(hide);
+      return { primary, secondary };
+    }
+    const panel = el('div', 'more-panel');
+    panel.append(send, hide);
     panel.id = 'card-more-' + encodeURIComponent(key);
     const drawerKey = 'more:' + key;
     panel.hidden = !drawers.has(drawerKey);
@@ -1106,8 +1107,7 @@
     more.setAttribute('aria-label', '更多操作');
     more.setAttribute('aria-expanded', String(!panel.hidden));
     more.setAttribute('aria-controls', panel.id);
-    if (collapse) secondary.append(button('收起', collapse));
-    secondary.append(star, more);
+    secondary.append(more);
     return { primary, secondary, panel };
   }
 
@@ -1165,11 +1165,22 @@
     return dashboardMode() && !window.chrome?.webview ? { key: '', fields: { unbound: true } } : null;
   }
 
+  // The standalone dashboard's last initiator is a filter, not a live session.
+  function isOwnSession(row) {
+    const host = hostConversation();
+    if (host) return row.target === 'win-antigravity' && row.sessionId === host;
+    return matchesPanelSource(row, desktopSource ?? { target: 'cage-claude', sessionId: cageConversation });
+  }
+
+  function ownSessionBadge() {
+    return el('span', 'badge own-badge', '当前会话');
+  }
+
   function openMessage(row) {
     const owner = messageOwner();
     if (!owner) return feedback('尚未识别当前对话，请先打开来源会话');
     const { target, sessionId, workspacePath: expectedWorkspace } = row;
-    if (owner.key === target + ':' + sessionId) return feedback('请选择其他会话');
+    if (isOwnSession(row)) return feedback('请选择其他会话');
     const bind = !!owner.key && !(owner.fields.cageSessionId && target === 'cage-claude');
     const dialog = byId('direct-message');
     const heading = el('h2', '', '直接发消息');
@@ -1197,7 +1208,7 @@
     if (bind) for (const [reviewTarget, info] of Object.entries(state.targets)) {
       if (info.readOnly || !info.reachable) continue;
       for (const candidate of mergedSessions(info).values()) {
-        if (!candidate.workspacePath || reviewTarget === target && candidate.sessionId === sessionId) continue;
+        if (!candidate.workspacePath || isOwnSession(candidate) || reviewTarget === target && candidate.sessionId === sessionId) continue;
         reviewer.append(Object.assign(el('option', '', reviewTarget + ' · ' + (candidate.title || candidate.sessionId)), {
           value: JSON.stringify({ reviewTarget, reviewSessionId: candidate.sessionId, reviewWorkspace: candidate.workspacePath })
         }));
@@ -1225,7 +1236,7 @@
     async function submit() {
       if (send.disabled) return;
       if (!prompt.value.trim()) return error.textContent = '请填写消息';
-      if (owner.key !== messageOwner()?.key) return error.textContent = '当前对话已切换，请切回原对话再发送';
+      if (owner.key !== messageOwner()?.key || isOwnSession(row)) return error.textContent = '当前对话已切换，请切回原对话再发送';
       const body = { target, sessionId, expectedWorkspace, directMessage: true,
         ...(bind ? owner.fields : { unbound: true }), prompt: prompt.value, gitSummary: git.checked,
         ...(reviewer.value && JSON.parse(reviewer.value)) };
@@ -1360,7 +1371,8 @@
   function compactSession(row, reachable, preferences, isMonitored, readOnly = false) {
     const { target, sessionId, workspacePath = '' } = row;
     const key = target + ':' + sessionId;
-    if (!readOnly && (expandedCompact.has(key) || summaries.has(key))) {
+    const own = isOwnSession(row);
+    if (!own && !readOnly && (expandedCompact.has(key) || summaries.has(key))) {
       return card(row, reachable, preferences, isMonitored, () => {
         expandedCompact.delete(key);
         summaries.delete(key);
@@ -1368,7 +1380,7 @@
       });
     }
     const code = cardState(row, reachable, isMonitored);
-    const node = el('div', 'compact-row');
+    const node = el('div', own ? 'compact-row own-session' : 'compact-row');
     const dot = el('span', 'status-dot ' + code);
     dot.title = labels[code] || labels.unknown;
     const main = el('div', 'compact-main');
@@ -1385,6 +1397,11 @@
       main.append(subtitle);
     }
     node.append(dot, main);
+    if (own) {
+      node.setAttribute('aria-current', 'true');
+      node.append(ownSessionBadge());
+      return node;
+    }
     if (readOnly) return node;
     const owner = mainSessionLabel(preferences[key]?.mainSession);
     if (owner) {

@@ -76,14 +76,20 @@ function sessionRows(configured, currentId, onlyCurrent) {
 function sessionButton(item, selected) {
   const { row, key, code, fresh, pref, queued, current } = item;
   const [person, client] = agentProfiles[row.target];
-  const control = button('', () => {
+  const own = isOwnSession(row);
+  const control = own ? el('button') : button('', () => {
     if (reader?.key !== key) {
       reader = { key, tab: 'messages', scroll: 0 };
       void loadRecord(item);
     }
     if (narrowBoard.matches) detail.showPopover();
   }, selected);
-  control.className = 'session-item' + (current ? ' paired' : '');
+  control.className = 'session-item' + (own ? ' own-session' : current ? ' paired' : '');
+  if (own) {
+    control.type = 'button';
+    control.disabled = true;
+    control.setAttribute('aria-current', 'true');
+  }
   const title = el('strong', '', row.title || row.sessionId);
   title.title = title.textContent;
   if (pref.starred) title.append(el('span', 'star', ' ★'));
@@ -92,8 +98,9 @@ function sessionButton(item, selected) {
   const subtitle = el('span', 'session-source', source + (directory ? ' / ' + directory : ''));
   subtitle.title = row.workspacePath || source;
   const status = queued && code !== 'waiting_approval' ? 'queued' : code;
-  const badge = el('span', 'badge ' + status, (status === 'queued' ? '回推排队' : labels[code] || '待确认') + (fresh ? ' · 新回复' : ''));
+  const badge = own ? ownSessionBadge() : el('span', 'badge ' + status, (status === 'queued' ? '回推排队' : labels[code] || '待确认') + (fresh ? ' · 新回复' : ''));
   control.append(portrait(row.target), title, subtitle, badge, el('time', '', shortTime(row.updatedAt)));
+  if (own) return control;
   const reply = summaries.get(key)?.messages?.findLast(m => m.role === 'assistant')?.text;
   const preview = row.question?.summary || pref.returnError || (queued && '回推排队中 · 第 ' + queued.position + ' 位')
     || pref.returnNotice || reply || (pref.mainSession && '主会话：' + mainSessionLabel(pref.mainSession))
@@ -110,7 +117,7 @@ function closeReader() {
 // Only an explicit selection may read messages and acknowledge an unread turn.
 async function loadRecord({ row, info, key }) {
   const current = reader;
-  if (current?.key !== key || current.loading) return;
+  if (current?.key !== key || current.loading || isOwnSession(row)) return;
   current.tab = 'messages';
   current.loading = true;
   current.error = '';
@@ -162,8 +169,9 @@ function sessionDetail(item) {
   const author = el('div', 'reader-author');
   author.append(el('strong', '', person), el('small', '', client));
   identity.append(portrait(row.target), author);
-  const close = button('×', closeReader);
-  close.setAttribute('aria-label', '关闭会话详情');
+  const close = button('← 返回', closeReader);
+  close.className = 'reader-back';
+  close.setAttribute('aria-label', '返回会话列表');
   const title = el('h2', '', row.title || row.sessionId);
   title.title = title.textContent;
   const meta = el('div', 'reader-meta');
@@ -184,9 +192,8 @@ function sessionDetail(item) {
   head.append(identity, title, meta);
   const footer = el('footer', 'reader-footer');
   if (!info.readOnly) {
-    const { primary, secondary, panel } = sessionActions(row, key, pref, info.reachable, code, true);
+    const { primary, secondary } = sessionActions(row, key, pref, info.reachable, code, true);
     identity.append(secondary);
-    head.append(panel);
     footer.append(primary);
   } else footer.append(el('span', 'muted', '此端仅提供会话目录'));
   identity.append(close);
@@ -270,7 +277,7 @@ function renderSessions(configured, currentId, onlyCurrent) {
     if (shownTarget === target) { title.textContent = label; results = matches; }
   }
   renderUsage(shownTarget);
-  const selected = results.find(i => i.key === reader?.key);
+  const selected = results.find(i => i.key === reader?.key && !isOwnSession(i.row));
   byId('board').classList.toggle('reading', Boolean(selected));
   for (const item of results) list.append(sessionButton(item, item === selected));
   if (!results.length) {
