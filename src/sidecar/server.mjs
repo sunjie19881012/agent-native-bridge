@@ -250,7 +250,7 @@ export async function startSidecar({
       if (result?.result === 'accepted' && git.head) job.notice.dispatchGitHead = git.head;
       return result;
     },
-    accepted: ({ target, sessionId, result, source, notice }) => notice.roomId ? undefined : rememberDispatch({
+    accepted: ({ target, sessionId, result, source, notice }) => notice.roomId || notice.desktopReturn ? undefined : rememberDispatch({
       ...notice, target, sessionId, action: 'send', turnId: result.turnId,
       beforeTurnId: result.beforeTurnId, receipt: result.receipt
     }, source)
@@ -336,6 +336,9 @@ export async function startSidecar({
     read: (target, id, options) => adapters[target].read(id, options), markRead,
     sendMessage: (id, message, options) => callHost('send', sendMessage, [id, message, options], true),
     sendCage: cage && (args => typeof cage.sendReturn === 'function' ? cage.sendReturn(args) : cage.send(args)),
+    sendDesktop: (source, prompt, operationId) => enqueueDiscussion(
+      { target: source.target, sessionId: source.sessionId, workspacePath: source.expectedWorkspace },
+      prompt, operationId, { desktopReturn: true }),
     sendModerator: (source, prompt, operationId) => enqueueDiscussion(
       { target: source.memberTarget, sessionId: source.sessionId, workspacePath: source.expectedWorkspace }, prompt, operationId),
     approvalPending: event => state.targets[event.target]?.sessions.some(row => row.sessionId === event.sessionId
@@ -646,6 +649,21 @@ export async function startSidecar({
     return combineCodexCatalog(catalog, catalog?.models);
   }
 
+  // A selection in the dashboard is a return address only. Verify it against the
+  // local adapter before dispatch and pin that workspace for the return trip.
+  async function desktopDestination(body, fromDashboard) {
+    const { target, sessionId } = body.desktopSource ?? {};
+    if (!fromDashboard || !['win-dsh', 'win-codex'].includes(target) || !isSession(sessionId)
+        || !adapters[target]?.send || body.cageSessionId !== undefined || body.proof !== undefined
+        || (body.target === target && body.sessionId === sessionId)) return null;
+    const row = await Promise.resolve().then(() => adapters[target].status(sessionId)).catch(() => null);
+    if (row?.target !== target || row.sessionId !== sessionId || !workspaceKey(target, row.workspacePath)
+        || ['offline', 'unknown'].includes(row.state)) return null;
+    return { target, sessionId, expectedWorkspace: row.workspacePath, title: cleanPairText(row.title, 80) };
+  }
+
+  const desktopUnavailable = { error: 'desktop_source_unavailable', message: '无法核对来源会话或目标与来源相同，本次操作未执行' };
+
   async function createSession(body, uiConversationId, answer, hostView, fromDashboard) {
     const { target, workspacePath, thinking } = body;
     if (!isTarget(target) || !adapters[target]?.create) return answer(400, { error: 'invalid_target', message: '请选择已配置的目标端' });
@@ -672,6 +690,10 @@ export async function startSidecar({
     const conversationId = validHostId(body.conversationId) ? body.conversationId : uiConversationId;
     let source = validHostId(conversationId)
       ? { target: 'antigravity', sessionId: conversationId, projectId: body.projectId } : null;
+    if (body.desktopSource !== undefined) {
+      source = prompt && await desktopDestination(body, fromDashboard);
+      if (!source) return answer(409, desktopUnavailable);
+    }
     if (body.cageSessionId !== undefined) {
       if (!fromDashboard) return answer(403, { error: 'invalid_dashboard_source', message: '请在 Cage 右栏创建并绑定会话' });
       const sessionId = body.cageSessionId;
@@ -788,15 +810,17 @@ export async function startSidecar({
       if (request.headers.origin && (dashboardPage || (!uiToken && !relayed)) && !isLoopbackOrigin(request.headers.origin)) {
         return answer(403, { error: 'invalid_origin' });
       }
+      const dshFrame = dashboardPage && url.searchParams.get('embed') === 'dsh';
+      const dshPolicy = { 'Content-Security-Policy': 'frame-ancestors dsh-app://app' };
       if (request.method === 'GET' && url.pathname === '/discussion.html' && dashboardPage) {
         response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
-          'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "frame-ancestors 'self'" });
+          'X-Content-Type-Options': 'nosniff', ...(dshFrame ? dshPolicy : { 'Content-Security-Policy': "frame-ancestors 'self'" }) });
         return response.end(discussionUi.replace("const dashboardToken = '';",
           'const dashboardToken = ' + JSON.stringify(dashboardToken) + ';'));
       }
       if (request.method === 'GET' && ['/', '/ui.html'].includes(url.pathname)) {
         response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
-          'X-Content-Type-Options': 'nosniff', ...(dashboardPage && { 'X-Frame-Options': 'DENY' }) });
+          'X-Content-Type-Options': 'nosniff', ...(dshFrame ? dshPolicy : dashboardPage && { 'X-Frame-Options': 'DENY' }) });
         return response.end(dashboardPage ? ui.replace("const dashboardToken = '';", 'const dashboardToken = ' + JSON.stringify(dashboardToken) + ';') : ui);
       }
       if (!url.pathname.startsWith('/api/')) return answer(404, { error: 'not_found' });
@@ -982,9 +1006,12 @@ export async function startSidecar({
         }
         const destination = proof === undefined ? undefined : await verifyOrigin(proof);
         if (proof !== undefined && !destination) return answer(200, { result: 'not_sent', reason: 'cage_origin_unavailable' });
-        const source = destination ? { ...destination, target: 'cage-claude' }
+        const desktop = body.desktopSource !== undefined;
+        const source = desktop ? await desktopDestination(body, queueViaUi && fromDashboard)
+          : destination ? { ...destination, target: 'cage-claude' }
           : queueViaUi ? preference(target + ':' + sessionId).mainSession ?? null
           : validHostId(conversationId) ? { target: 'antigravity', sessionId: conversationId, projectId } : null;
+        if (desktop && !source) return answer(409, desktopUnavailable);
         const reviewer = reviewTarget === undefined ? undefined
           : { target: reviewTarget, sessionId: reviewSessionId, workspacePath: reviewWorkspace };
         if (reviewer && (!source || !adapters[reviewer.target]?.send || !isSession(reviewer.sessionId)

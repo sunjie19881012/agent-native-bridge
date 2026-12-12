@@ -113,7 +113,7 @@ function readPublicTurn(page, event) {
 const deliveredTags = preference => Array.isArray(preference.returnHistory) ? preference.returnHistory : [];
 
 export function createAutoRead({
-  getPreference, updatePreference, read, sendMessage, sendCage, sendModerator, allowHost, approvalPending,
+  getPreference, updatePreference, read, sendMessage, sendCage, sendModerator, sendDesktop, allowHost, approvalPending,
   markRead, complete, clock, timers, paused
 }) {
   const jobs = new Map();
@@ -180,7 +180,13 @@ export function createAutoRead({
     if (stopped || (approval && event.kind === 'waiting_approval' && approvalPending && !approvalPending(event))) return;
     if (paused()) return;
     const prompt = approval ? approvalMessage(event) : terminalMessage(event, messages);
-    if (source.target === 'discussion-moderator') {
+    if (['win-dsh', 'win-codex'].includes(source.target)) {
+      const id = 'desktop-return-' + createHash('sha256').update(job.key).digest('hex');
+      const result = await sendDesktop(source, prompt.slice(0, 128_000), id);
+      if (result?.result === 'queued') return retry(job, '主会话忙，回推正在排队');
+      if (result?.result !== 'accepted') return record(job, '回推未确认，请查看主会话和派单队列');
+      await record(job, null);
+    } else if (source.target === 'discussion-moderator') {
       const id = 'e8-return-' + createHash('sha256').update(job.key).digest('hex');
       const result = await sendModerator(source, prompt.slice(0, 128_000), id);
       if (result?.result === 'queued') return retry(job, '主持人正在处理其他消息');
@@ -246,7 +252,8 @@ export function createAutoRead({
         const { source } = event;
         if (!source?.returnEnabled || !event.turnId || !event.workspacePath) continue;
         if (source.target === 'cage-claude' && (!sendCage || !cageAutoReadSources.includes(event.target))) continue;
-        if (!['cage-claude', 'antigravity', 'discussion-moderator'].includes(source.target)
+        if (!['cage-claude', 'antigravity', 'discussion-moderator', 'win-dsh', 'win-codex'].includes(source.target)
+            || ['win-dsh', 'win-codex'].includes(source.target) && !sendDesktop
             || source.target === 'discussion-moderator' && !sendModerator) continue;
         const sessionKey = event.target + ':' + event.sessionId;
         const approval = event.kind === 'waiting_approval' || event.kind === 'approval_timeout';

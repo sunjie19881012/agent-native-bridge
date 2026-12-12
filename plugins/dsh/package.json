@@ -1,0 +1,19 @@
+{
+  "name": "dsh-agent-command-center",
+  "version": "0.1.0",
+  "description": "在 DSH 桌面端的 Better Sidebar 中显示当前会话的 Agent 指挥中心",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": { "platform": "web", "inject": ["dsh-better-sidebar"] }
+  },
+  "peerDependencies": { "dsh-better-sidebar": ">=0.33.0" }
+}

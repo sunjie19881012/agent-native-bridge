@@ -163,6 +163,8 @@
   .pair-badge, .workspace { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .pair-badge { flex-shrink: 1; max-width: 62%; }
   .workspace { flex: 1; color: var(--faint); font: 10.5px Consolas, "Cascadia Code", monospace; }
+  #desktop-source { margin-top: 6px; font: inherit; flex: none; font-size: 12px;
+    color: var(--accent); background: var(--accent-soft); border-radius: var(--radius-sm); padding: 4px 8px; }
   .actions { align-items: flex-start; gap: 5px; margin-top: 7px; }
   .actions-main { min-width: 0; gap: 4px; flex-wrap: wrap; }
   .actions-end { flex: none; gap: 3px; }
@@ -239,6 +241,7 @@
         <span id="sync-status" class="sync-status is-pending"><span class="sync-dot" aria-hidden="true"></span><span id="synced">待同步</span></span>
       </div>
     </div>
+    <div id="desktop-source" class="workspace" hidden></div>
     <div class="usage" id="usage" aria-label="剩余额度"></div>
     <div class="tool-row">
       <div class="search-bar">
@@ -292,10 +295,20 @@
   };
   const byId = id => document.getElementById(id);
   const dashboardToken = '';
+  const embeddedDsh = Boolean(dashboardToken) && new URLSearchParams(location.search).get('embed') === 'dsh';
+  const codexId = dashboardToken && !embeddedDsh ? new URLSearchParams((location.hash || '').slice(1)).get('codex') : null;
+  const desktopMode = embeddedDsh || codexId !== null;
+  if (dashboardToken && !embeddedDsh) window.addEventListener('hashchange', () => {
+    if (new URLSearchParams(location.hash.slice(1)).get('codex') !== codexId) location.reload();
+  });
+  function discussionUrl(query) {
+    if (embeddedDsh) query.set('embed', 'dsh');
+    return '/discussion.html?' + query + (codexId !== null ? '#codex=' + encodeURIComponent(codexId) : '');
+  }
   const discussionButton = byId('open-discussions');
   if (dashboardToken && discussionButton) {
     discussionButton.hidden = false;
-    discussionButton.addEventListener('click', () => location.assign('/discussion.html?dashboard=1'));
+    discussionButton.addEventListener('click', () => location.assign(discussionUrl(new URLSearchParams('dashboard=1'))));
   }
   let token = dashboardToken || new URLSearchParams(location.search).get('token') || window.sidecar?.token || '';
   let dashboardReconnect;
@@ -334,7 +347,21 @@
   const validCageId = value => typeof value === 'string' && value.length === 36
     && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value);
 
+  let desktopSource = validCageId(codexId) ? { target: 'win-codex', sessionId: codexId } : null;
+  if (embeddedDsh) window.addEventListener('message', event => {
+    if (event.source !== window.parent || event.origin !== 'dsh-app://app' || event.data?.kind !== 'dsh-conversation') return;
+    const { sessionId } = event.data;
+    if (typeof sessionId !== 'string' || !sessionId.trim() || sessionId.length > 200) return;
+    // A new DSH tab scope mounts a new frame. Never move an open draft to another owner.
+    if (desktopSource && desktopSource.sessionId !== sessionId) return;
+    desktopSource = { target: 'win-dsh', sessionId };
+    window.parent.postMessage({ kind: 'bridge-panel-ready', sessionId }, event.origin);
+    updateCreateSubmit();
+    if (state) update(state);
+  });
+
   function currentConversation() {
+    if (desktopMode) return desktopSource ? desktopSource.target + ':' + desktopSource.sessionId : '';
     const host = hostConversation();
     if (host) return 'antigravity:' + host;
     if (cageConversation !== undefined) return cageConversation ? 'cage-claude:' + cageConversation : '';
@@ -343,6 +370,13 @@
   }
 
   const scopeKey = currentId => cageConversation === undefined ? currentId : cageScope;
+  function setScopeFilter(currentId, enabled) {
+    scopeOverrides.set(scopeKey(currentId), enabled);
+    if (embeddedDsh) {
+      try { window.sessionStorage.setItem('bridge.dsh.only-current', String(enabled)); }
+      catch { /* The panel still has the in-memory filter. */ }
+    }
+  }
   window.chrome?.webview?.addEventListener('message', ({ data }) => {
     if (!dashboardMode() || data?.kind !== 'cage-wsl-conversation'
         || (data.sessionId !== null && !validCageId(data.sessionId))) return;
@@ -687,7 +721,7 @@
 
   function discussionFromSession(row) {
     const query = new URLSearchParams({ dashboard: '1', hostTarget: row.target, hostSession: row.sessionId });
-    location.assign('/discussion.html?' + query);
+    location.assign(discussionUrl(query));
   }
 
   function canHostDiscussion(row) {
@@ -707,7 +741,7 @@
 
   function mainSessionLabel(source) {
     if (!source) return '';
-    const host = source.target === 'cage-claude' ? '克小姐' : '吉米尼';
+    const host = ({ 'cage-claude': '克小姐', 'win-dsh': '大肥鱼', 'win-codex': '约翰' })[source.target] || '吉米尼';
     const title = source.title || (source.target === 'cage-claude'
       ? state.cageDestinations?.find(row => row.sessionId === source.sessionId)?.title : undefined);
     return host + ' · ' + (title || source.sessionId);
@@ -866,7 +900,8 @@
       }
       node.append(queueRow);
     }
-    if (reachable && row.workspacePath && ['active', 'idle', 'waiting_approval'].includes(code)) {
+    if (reachable && row.workspacePath && ['active', 'idle', 'waiting_approval'].includes(code)
+        && (!desktopMode || desktopSource && key !== currentConversation())) {
       const dispatch = el('details', 'workspace');
       dispatch.append(el('summary', '', '追加派单'));
       const prompt = el('textarea');
@@ -880,7 +915,7 @@
       reviewer.setAttribute('aria-label', '完成后交叉审查');
       reviewer.append(Object.assign(el('option', '', '完成后交叉审查（可选）'), { value: '' }));
       dispatch.ontoggle = () => {
-        if (!dispatch.open || !pref.mainSession || reviewer.children.length > 1) return;
+        if (!dispatch.open || (!pref.mainSession && !desktopSource) || reviewer.children.length > 1) return;
         for (const [target, info] of Object.entries(state.targets)) {
           if (info.readOnly || !info.reachable) continue;
           const rows = new Map([...(info.catalog?.sessions ?? []), ...info.sessions].map(item => [item.sessionId, item]));
@@ -895,13 +930,14 @@
       const quotas = Object.entries(state.targets[row.target]?.rateLimits?.windows ?? {}).map(([key, window]) =>
         key + ' 剩余 ' + Math.round(window.remainingPercent) + '%');
       if (quotas.length) dispatch.append(el('p', 'workspace', quotas.join(' · ')));
-      const send = el('button', '', '派单');
+      const send = el('button', '', desktopSource ? '派单并绑定到本对话' : '派单');
       send.type = 'button';
       send.onclick = async () => {
         if (!prompt.value.trim()) return;
         send.disabled = true;
         try {
           const result = await request('/api/dispatch-queue', { target: row.target, sessionId: row.sessionId,
+            ...(desktopSource && { desktopSource }),
             expectedWorkspace: row.workspacePath, operationId: crypto.randomUUID(), prompt: prompt.value, gitSummary: git.checked,
             ...(reviewer.value && JSON.parse(reviewer.value)) });
           if (!['queued', 'accepted'].includes(result?.result)) throw new Error(result?.reason || '无法确认派单');
@@ -1039,6 +1075,10 @@
         }
       }
     }
+    if (embeddedDsh && currentId && !scopeOverrides.has(currentId)) {
+      try { scopeOverrides.set(currentId, window.sessionStorage.getItem('bridge.dsh.only-current') === 'true'); }
+      catch { /* Storage may be disabled in an embedded panel. */ }
+    }
     const effectiveOnlyCurrent = Boolean(currentId && scopeOverrides.get(scopeKey(currentId)));
     return { pairedVisibleCount, outsideApprovalCount, otherPairedApprovalCount, effectiveOnlyCurrent };
   }
@@ -1152,7 +1192,7 @@
       const status = approval ? ' attention' : count ? '' : !info.reachable && info.sampledAt ? ' offline' : null;
       return { target, status, count, reachable: info.reachable };
     });
-    const defaultTarget = filtering || configured.length < 3 || cageConversation ? 'all'
+    const defaultTarget = filtering || configured.length < 3 || cageConversation || desktopMode ? 'all'
       : tabs.find(tab => tab.count)?.target
         ?? (configured.includes('win-codex') ? 'win-codex' : tabs.find(tab => tab.reachable)?.target ?? configured[0]);
     const selection = selectedTarget === 'all' || configured.includes(selectedTarget) ? selectedTarget : defaultTarget;
@@ -1260,14 +1300,26 @@
     const previousTarget = shownTarget;
     root.replaceChildren();
     const currentId = currentConversation();
+    if (desktopMode) {
+      const banner = byId('desktop-source');
+      const info = state.targets[desktopSource?.target];
+      const owner = info && desktopSource && mergedSessions(info).get(desktopSource.sessionId);
+      banner.hidden = false;
+      banner.textContent = desktopSource
+        ? (embeddedDsh ? '当前 DSH 对话' : '固定 Codex 对话') + ' · ' + (owner?.title || desktopSource.sessionId)
+        : '尚未关联来源会话，暂不能派单';
+      banner.title = currentId;
+    }
     const { pairedVisibleCount, outsideApprovalCount, otherPairedApprovalCount, effectiveOnlyCurrent } =
       conversationScope(state, currentId);
     const scopeButton = byId('current-only');
     scopeButton.disabled = !currentId;
     scopeButton.title = !currentId ? '尚未识别发起对话'
-      : hostConversation() || cageConversation ? '仅看本对话派出的会话'
+      : hostConversation() || cageConversation || desktopSource ? '仅看本对话派出的会话'
         : '仅看 ' + mainSessionLabel(state.currentInitiator) + ' 派出的会话';
-    scopeButton.textContent = effectiveOnlyCurrent ? '仅当前 (' + pairedVisibleCount + ')' : '仅看当前对话';
+    const recent = currentId && !hostConversation() && cageConversation === undefined && !desktopMode;
+    scopeButton.textContent = recent ? '最近派单来源' + (effectiveOnlyCurrent ? ' (' + pairedVisibleCount + ')' : '')
+      : effectiveOnlyCurrent ? '仅当前 (' + pairedVisibleCount + ')' : '仅看当前对话';
     scopeButton.setAttribute('aria-pressed', String(effectiveOnlyCurrent));
     const reminder = byId('outside-approvals');
     const approvalCount = effectiveOnlyCurrent ? outsideApprovalCount : otherPairedApprovalCount;
@@ -1357,7 +1409,7 @@
 
   function updateCreateSubmit() {
     if (creating) return;
-    const binds = createPrompt.value.trim() && (hostConversation()
+    const binds = createPrompt.value.trim() && (desktopSource || hostConversation()
       || (cageConversation && createTarget.value !== 'cage-claude'));
     createSubmit.textContent = binds ? '创建并绑定' : '创建会话';
   }
@@ -1457,6 +1509,7 @@
     const workspacePath = (createWorkspace.hidden ? createPath.value : createWorkspace.value).trim();
     const title = createTitle.value.trim();
     const prompt = createPrompt.value;
+    if (desktopMode && !desktopSource) return feedback('尚未关联来源会话，请重新打开指挥中心');
     const cageSessionId = prompt.trim() && target !== 'cage-claude' ? cageConversation : null;
     const thinking = createThinking.disabled ? '' : createThinking.value;
     const model = createCatalog.supportsModel ? selectedCreateModel() : '';
@@ -1472,13 +1525,14 @@
       const next = await request('/api/create', {
         target, workspacePath, ...(title && { title }), ...(prompt.trim() && { prompt }),
         ...(cageSessionId && { cageSessionId }),
+        ...(desktopSource && prompt.trim() && { desktopSource }),
         ...(thinking && { thinking }), ...(model && { model })
       });
       closeCreatePanel();
       createTitle.value = createPrompt.value = createPath.value = createThinking.value = createModel.value = createModelInput.value = '';
       createModelInput.hidden = true;
       update(next.state);
-      feedback(next.created.bound ? '已创建并绑定主会话' : cageSessionId
+      feedback(next.created.bound ? '已创建并绑定主会话' : cageSessionId || desktopSource && prompt.trim()
         ? '已创建会话，但首条消息未确认送达，未绑定主会话' : '已创建会话');
     } catch (error) {
       feedback(!error.message || /^HTTP /.test(error.message) ? '未能确认是否已创建，请先在原窗口核对' : error.message);
@@ -1534,7 +1588,7 @@
     const currentId = currentConversation();
     if (!state || !currentId) return;
     const { effectiveOnlyCurrent } = conversationScope(state, currentId);
-    scopeOverrides.set(scopeKey(currentId), !effectiveOnlyCurrent);
+    setScopeFilter(currentId, !effectiveOnlyCurrent);
     render();
   };
   byId('outside-approvals').onclick = showAllSessions;
@@ -1546,7 +1600,7 @@
     render();
   };
   function showAllSessions() {
-    scopeOverrides.set(scopeKey(currentConversation()), false);
+    setScopeFilter(currentConversation(), false);
     selectedTarget = 'all';
     searchInput.value = '';
     applySearch('');

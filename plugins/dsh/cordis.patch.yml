@@ -1,0 +1,3 @@
+- insert:
+    - id: agent-command-center
+      name: dsh-agent-command-center

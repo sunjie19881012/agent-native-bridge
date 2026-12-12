@@ -24,6 +24,27 @@ const hosted = (directory, port, options = {}) => runSidecar({
   ANTIGRAVITY_SIDECAR_UI_TOKEN: 'fixture-ui-token'
 }, { config: {}, adapters: mockAdapters(), readAgyQuota: async () => null, warn: () => {}, ...options });
 
+test('Codex 对话入口仅使用本轮线程 ID，不猜最近会话，不启动服务', async () => {
+  const id = '12345678-1234-1234-1234-123456789abc';
+  let result;
+  await runDashboard(['--codex-link', '--port', '17799'], { CODEX_THREAD_ID: id }, { output: value => { result = value; } });
+  assert.equal(result, 'http://127.0.0.1:17799/?dashboard=1#codex=' + id);
+  await assert.rejects(runDashboard(['--codex-link'], {}), /CODEX_THREAD_ID/);
+});
+
+test('普通看板拒绝嵌入，仅 DSH 专用页允许本地桌面宿主', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'bridge-dsh-'));
+  const app = await start(directory, 'standalone');
+  t.after(() => app.close());
+  const root = baseUrl(app.port);
+  assert.equal((await fetch(root)).headers.get('x-frame-options'), 'DENY');
+  for (const route of ['/', '/discussion.html']) {
+    const page = await fetch(root + route + '?dashboard=1&embed=dsh');
+    assert.equal(page.headers.get('content-security-policy'), 'frame-ancestors dsh-app://app');
+    assert.ok(tokenFrom(await page.text()));
+  }
+});
+
 test('桌面看板可以在服务重启后重新获取回环会话', async t => {
   const directory = await mkdtemp(path.join(tmpdir(), 'bridge-dashboard-reconnect-'));
   const fixed = await unusedPort();

@@ -816,12 +816,12 @@ function testNode(tag) {
 
 async function panelFixture(snapshot, conversationId, { systemDark = false, cachedTheme, saveTheme = async () => true,
   summary, clipboard, focused = true, now = Date.now, createRoute, prefsRoute, savedDrafts, locationSearch = '',
-  projectId, dashboardToken = '', requestOverride, webView = false } = {}) {
+  projectId, dashboardToken = '', requestOverride, webView = false, hash = '', parent } = {}) {
   const html = readFileSync(new URL('../src/sidecar/ui.html', import.meta.url), 'utf8');
   const ids = ['sync-status', 'synced', 'usage', 'refresh', 'pause', 'reset-cage-quota', 'notifications', 'theme-toggle', 'current-only',
     'target-tabs', 'controller', 'outside-approvals', 'feedback', 'targets', 'search', 'clear-search', 'new-session', 'create-panel',
     'create-target', 'create-thinking', 'create-model', 'create-model-input', 'create-workspace', 'create-workspace-input', 'create-title', 'create-prompt',
-    'create-submit', 'create-cancel'];
+    'create-submit', 'create-cancel', 'desktop-source'];
   const nodes = new Map(ids.map(id => [id, testNode(id)]));
   const get = id => nodes.get(id);
   get('create-panel').hidden = true;
@@ -833,6 +833,7 @@ async function panelFixture(snapshot, conversationId, { systemDark = false, cach
   const events = {};
   const hostEvents = {};
   const window = {
+    parent,
     addEventListener(name, fn) { events[name] = fn; },
     ...(webView && { chrome: { webview: { addEventListener(name, fn) { hostEvents[name] = fn; } } } }),
     localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
@@ -876,7 +877,7 @@ async function panelFixture(snapshot, conversationId, { systemDark = false, cach
   const clearInterval = id => intervals.delete(id);
   const { update, request } = new Function('window', 'document', 'location', 'navigator', 'Date', 'setInterval', 'clearInterval',
     'setTimeout', 'clearTimeout', script + '\nreturn { update, request };')(
-    window, document, { search: locationSearch }, { clipboard }, FixtureDate, setInterval, clearInterval, () => {}, () => {}
+    window, document, { search: locationSearch, hash }, { clipboard }, FixtureDate, setInterval, clearInterval, () => {}, () => {}
   );
   await flush();
   return {
@@ -995,6 +996,101 @@ test('独立看板根据最后一次派单显示主会话，并只在主动筛�
   scope.onclick();
   assert.doesNotMatch(list.textContent, /原生会话/);
 });
+
+test('桌面侧栏只认宿主会话，忽略其他窗口和最近派单，固定 Codex 链接不跟错同名会话', async () => {
+  const a = randomUUID(), b = randomUUID();
+  const snapshot = { mode: 'standalone', currentInitiator: { target: 'cage-claude', sessionId: a },
+    targets: { [target]: panelTarget([panelRow(target, '任务一'), panelRow(target, '任务二')]) },
+    prefs: { sessions: {
+      [target + ':任务一']: { mainSession: { target: 'win-dsh', sessionId: a, title: '项目' } },
+      [target + ':任务二']: { mainSession: { target: 'win-codex', sessionId: b, title: '项目' } }
+    } } };
+  const parent = { postMessage() {} };
+  const f = await panelFixture(snapshot, '', { dashboardToken: 'fixture', locationSearch: '?embed=dsh', parent });
+  const data = { kind: 'dsh-conversation', sessionId: a };
+  f.events.message({ data, source: parent, origin: 'https://example.org' });
+  f.events.message({ data, source: {}, origin: 'dsh-app://app' });
+  assert.equal(f.get('current-only').disabled, true);
+  f.events.message({ data, source: parent, origin: 'dsh-app://app' });
+  f.events.message({ data: { ...data, sessionId: b }, source: parent, origin: 'dsh-app://app' });
+  f.get('current-only').onclick();
+  assert.match(f.get('targets').textContent, /任务一.*大肥鱼/);
+  assert.doesNotMatch(f.get('targets').textContent, /任务二/);
+  const c = await panelFixture(snapshot, '', { dashboardToken: 'fixture', hash: '#codex=' + b });
+  c.get('current-only').onclick();
+  assert.match(c.get('targets').textContent, /任务二.*约翰/);
+  assert.doesNotMatch(c.get('targets').textContent, /任务一/);
+  const invalid = await panelFixture(snapshot, '', { dashboardToken: 'fixture', hash: '#codex=bad' });
+  assert.equal(invalid.get('current-only').disabled, true);
+});
+
+test('桌面追加派单按新来源绑定，旧的 Cage 主会话不会收到新回执', async t => {
+  const desktopSource = { target: 'win-dsh', sessionId: 'desktop' };
+  const f = await fixture(t, { 'prefs.json': { sessions: {
+    [autoReadKey]: { mainSession: { target: 'cage-claude', sessionId: randomUUID() } }
+  } } }, 'win-dsh', { mode: 'standalone', adapterMethods: {
+    'win-dsh': {
+      status: async () => ({ ...desktopSource, workspacePath: 'E:/test', state: 'idle' }),
+      send: async () => ({ result: 'accepted' })
+    },
+    [target]: { send: async () => ({ result: 'accepted', turnId: lastTurn }) }
+  } });
+  const input = { target, sessionId: id, expectedWorkspace: '/mock', prompt: '接续', gitSummary: false,
+    desktopSource, operationId: randomUUID() };
+  const result = await f.request('POST', '/api/dispatch-queue', input);
+  assert.equal(result.body.result, 'accepted');
+  assert.equal(autoReadPref(f).mainSession.target, 'win-dsh');
+  assert.equal(autoReadPref(f).mainSession.sessionId, 'desktop');
+  assert.equal((await f.request('POST', '/api/dispatch-queue', { ...input, ...desktopSource,
+    operationId: randomUUID(), expectedWorkspace: 'E:/test' })).status, 409);
+});
+
+for (const client of ['win-dsh', 'win-codex']) {
+  test(client + ' 核对来源后创建、回推排队、原会话收信一次，失联时不派单', async t => {
+    const desktopSource = { target: client, sessionId: randomUUID() };
+    const received = [];
+    let creates = 0, online = false, busy = true;
+    const f = await fixture(t, {}, 'win-dsh', { mode: 'standalone', adapterMethods: {
+      [client]: {
+        status: async () => online ? { ...desktopSource, workspacePath: 'E:/tasks', state: 'active' } : null,
+        send: async input => {
+          if (busy) return { result: 'not_sent', reason: 'queue_waiting_for_idle' };
+          received.push(input);
+          return { result: 'accepted' };
+        }
+      },
+      [target]: {
+        create: async () => {
+          creates++;
+          return { result: 'created', sessionId: id, workspacePath: '/mock',
+            promptDelivery: { result: 'accepted', turnId: lastTurn } };
+        },
+        send: async () => assert.fail('未核对来源不能追加派单')
+      }
+    } });
+    const input = { target, workspacePath: '/mock', prompt: '测试', desktopSource };
+    assert.equal((await f.request('POST', '/api/create', input)).status, 409);
+    assert.equal(creates, 0);
+    assert.equal((await f.request('POST', '/api/dispatch-queue', { ...input, sessionId: id,
+      expectedWorkspace: '/mock', operationId: randomUUID() })).status, 409);
+    online = true;
+    const response = await f.request('POST', '/api/create', input);
+    assert.equal(response.body.created?.bound, true, JSON.stringify(response.body.error));
+    assert.equal(autoReadPref(f).mainSession.sessionId, desktopSource.sessionId);
+    await probe(f);
+    f.conclude();
+    await probe(f);
+    assert.equal(received.length, 0);
+    busy = false;
+    await probe(f);
+    await probe(f);
+    assert.equal(received.length, 1);
+    assert.equal(received[0].sessionId, desktopSource.sessionId);
+    assert.equal(received[0].expectedWorkspace, 'E:/tasks');
+    assert.match(received[0].prompt, /safe answer/);
+    assert.equal(f.files.get('prefs.json').sessions[client + ':' + desktopSource.sessionId], undefined);
+  });
+}
 
 test('Cage 桌面切换会话时即时更新高亮和筛选，并清除非 Claude 页的上下文', async () => {
   const cage = (sessionId, title) => ({ target: 'cage-claude', sessionId, title });

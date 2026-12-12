@@ -2,6 +2,14 @@
 
 Agent指挥中心（插件 ID 和命令 `agent-native-bridge`）可作为独立浏览器看板或 Antigravity 侧栏运行。它支持监控 Windows 和 101 的 Codex、DSH 以及 Super-Cage Claude 原生会话，读取公开问答、派发任务或新建会话。101 默认通过 SSH 连接 Codex 桌面管道。Cage 的工具审批在 Cage 网页处理。
 
+## Windows 桌面会话联动
+
+DSH 桌面端使用 Better Sidebar 0.33.0 的原生右栏。先更新本机 17788 看板，再在 `plugins/dsh` 中用 `npm pack` 打包，使用 DSH 的 desktop 配置安装本地包。插件随会话打开单例标签，可以从侧栏的加号菜单重新打开。只允许 `dsh-app://app` 嵌入专用页面。普通看板仍拒绝嵌入。
+
+Codex 对话中运行 `node bin/dashboard.mjs --codex-link`，用内置浏览器打开输出的本机链接。页头标明固定的 Codex 对话，切到别的对话需要从那条对话打开对应链接。命令仅读取当前进程的 `CODEX_THREAD_ID`，不会启动服务。普通看板的“最近派单来源”不代表当前窗口。
+
+这两个入口按会话 ID 筛选。填写首条消息后选择“创建并绑定”，或在目标卡片选择“派单并绑定到本对话”。看板先通过本机适配器核实来源 ID 和工作区，再派单。结果在来源空闲后回推，绑定信息不作为 MCP 身份凭证。没有首条消息时只创建。
+
 ## 独立看板
 
 在源码目录或已安装的插件目录中运行以下任一命令。PowerShell 脚本在后台启动看板，可关闭启动终端。
