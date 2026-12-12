@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat } from 'node:fs/promises';
+import { lstat, mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { cageDispatchLedger } from './cage-dispatch.mjs';
@@ -14,6 +14,41 @@ const sessions = '/api/mobile/cli/sessions';
 const quota = '/api/bridge/quota';
 const origin = '/api/bridge/origin';
 const source = '[来自 Agent指挥中心]';
+const promptBytes = 32 << 10;
+
+// The guest RPC uses Python's ASCII-escaped JSON with a 72 KiB line limit.
+// Leave room for its envelope as well as the HTTP and channel text limit.
+function fitsChannel(text) {
+  return Buffer.byteLength(text) <= promptBytes
+    && JSON.stringify(text).replace(/[^\x20-\x7e]/g, 'xxxxxx').length <= (70 << 10);
+}
+
+// Keep the original input in the queue. A recall must match the fingerprint
+// of the failed job even when that job predates long-message support.
+async function discussionExcerpt(directory, text) {
+  const folder = path.join(directory, 'discussion-context');
+  const file = path.join(folder, createHash('sha256').update(text).digest('hex') + '.md');
+  await mkdir(folder, { recursive: true, mode: 0o700 });
+  try {
+    await writeFile(file, text, { flag: 'wx', mode: 0o600 });
+  } catch (error) {
+    if (error.code !== 'EEXIST' || await readFile(file, 'utf8') !== text) throw error;
+  }
+  const location = file.replace(/^([A-Za-z]):[\\/]/, (_, drive) => '/mnt/' + drive.toLowerCase() + '/').replaceAll('\\', '/');
+  const note = '\n\n【讨论原文较长，中段已折叠】请先通过 ssh wsl 分段读取完整消息，保留老板的决定和各方最终立场。'
+    + '只读此文件，无需修改或派单。\n' + location + '\n\n';
+  // Keep both the identity/topic and the final instructions. Slice on code
+  // points so neither Chinese text nor supplementary characters are split.
+  const points = Array.from(text);
+  let keep = Math.min(points.length, promptBytes);
+  while (keep > 0) {
+    const head = Math.floor(keep / 3);
+    const excerpt = points.slice(0, head).join('') + note + points.slice(head - keep).join('');
+    if (fitsChannel(excerpt)) return excerpt;
+    keep = Math.floor(keep * 0.8);
+  }
+  throw new Error('讨论原文路径过长');
+}
 const uuid4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const operationPattern = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const responses = {
@@ -131,7 +166,7 @@ export class CageClaude {
   constructor(config, { env = process.env, directory = stateDirectory(env), exec = execFile,
     clock = Date.now, sleep = delay, io = { lstat }, ledger = cageDispatchLedger(directory), log = console.warn } = {}) {
     if (!config) throw cageNotConfigured();
-    Object.assign(this, { config, exec, clock, sleep, io, ledger, log });
+    Object.assign(this, { config, directory, exec, clock, sleep, io, ledger, log });
     this.returnQueue = Promise.resolve();
     this.workspaces = new Map(Object.entries(config.workspaces ?? { [config.workspacePath]: config.credentialPath }));
     this.defaultWorkspace = this.workspaces.keys().next().value;
@@ -383,8 +418,9 @@ export class CageClaude {
     this.workspace(expectedWorkspace);
     if (mode !== 'queue' || model !== undefined || thinking !== undefined) return notSent('delivery_mode_unsupported');
     if (typeof prompt !== 'string' || !prompt.trim()) return notSent('invalid_prompt');
-    const text = prompt.startsWith(source) ? prompt : source + '\n' + prompt;
-    if (Buffer.byteLength(text) > 32 << 10) return notSent('prompt_too_large');
+    let text = prompt.startsWith(source) ? prompt : source + '\n' + prompt;
+    const oversized = !fitsChannel(text);
+    if (oversized && !isDiscussion) return notSent('prompt_too_large');
     await this.checkSwitch();
     const id = requestId(sessionId, operationId);
     const attempt = await this.ledger.attempt(sessionId, id);
@@ -410,6 +446,13 @@ export class CageClaude {
     if (state.state === 'waiting_approval') return notSent('waiting_approval');
     if (state.state === 'active') return notSent('queue_waiting_for_idle');
     if (!state.canSend) return notSent('bridge_not_ready');
+    if (oversized) {
+      try { text = await discussionExcerpt(this.directory, text); }
+      catch (error) {
+        this.log('讨论原文保存失败', error.code ?? 'context_unavailable');
+        return notSent('discussion_context_unavailable');
+      }
+    }
     const reservation = await this.ledger.reserve({ session: sessionId, request: id, operation: operationId,
       limit: this.config.maxSendsPer5h, now: this.clock(), isReturn, isDiscussion, beforeTurn: state.latestTurn?.id ?? null });
     if (reservation === 'limited') return { ...notSent('cage_rate_limit_exceeded'),

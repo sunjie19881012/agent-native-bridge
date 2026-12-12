@@ -508,6 +508,8 @@ async function refreshTargets() {
 
 
 const friendlyErrors = {
+  prompt_too_large: '消息超过通道上限，可召回重试',
+  discussion_context_unavailable: '完整消息保存失败，请检查指挥中心目录后召回',
   cage_receipt_unavailable: '已发出，未确认送达',
   native_response_lost: '回复未收录',
   creation_receipt_unavailable: '未确认新会话已创建',

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Writable } from 'node:stream';
@@ -68,6 +68,46 @@ async function fixture(t, reply, settings = {}) {
 }
 
 const returnArgs = (operationId, sessionId = session) => ({ sessionId, expectedWorkspace: workspace, operationId, prompt: '回执' });
+
+test('Cage 长讨论只投递一条消息，按 UTF-8 和客机 JSON 双重计量并保存完整原文', async t => {
+  const sent = [];
+  const f = await fixture(t, ({ method, body }) => {
+    if (method === 'GET') return detail();
+    sent.push(body);
+    return detail(session, { acknowledged_request_id: body.request_id });
+  });
+  const cage = f.make();
+  const prompt = '原始议题\n' + '讨论📒'.repeat(14000) + '\n## 已确认任务\n不要自行派单。';
+  const args = { ...returnArgs('e8-summary'), prompt };
+  assert.equal((await cage.send(args)).reason, 'prompt_too_large');
+  assert.equal((await cage.sendDiscussion(args)).result, 'accepted');
+  // Without an acknowledgement in the next detail snapshot, never post twice.
+  assert.equal((await cage.sendDiscussion(args)).result, 'unknown');
+  assert.equal(sent.length, 1);
+  const folder = path.join(f.directory, 'discussion-context');
+  const files = await readdir(folder);
+  assert.equal(files.length, 1);
+  assert.equal(await readFile(path.join(folder, files[0]), 'utf8'), '[来自 Agent指挥中心]\n' + prompt);
+  assert.ok(sent[0].text.includes(files[0]));
+  assert.match(sent[0].text, /原始议题[\s\S]*ssh wsl[\s\S]*不要自行派单。$/);
+  assert.equal((await cage.sendDiscussion({ ...returnArgs('e8-emoji'), prompt: '📒'.repeat(8000) })).result, 'accepted');
+  assert.equal((await cage.sendDiscussion({ ...returnArgs('e8-short'), prompt: '原样保留' })).result, 'accepted');
+  assert.equal(sent[2].text, '[来自 Agent指挥中心]\n原样保留');
+  for (const { text } of sent) {
+    assert.ok(Buffer.byteLength(text) <= 32768);
+    assert.ok(JSON.stringify(text).replace(/[^\x20-\x7e]/g, 'xxxxxx').length < 72 * 1024);
+    assert.equal(text.includes('�'), false);
+  }
+});
+
+test('Cage 无法保存长讨论原文时不会仅发送片段或登记已送达', async t => {
+  const f = await fixture(t, () => detail());
+  const cage = f.make();
+  await writeFile(path.join(f.directory, 'discussion-context'), 'occupied');
+  const result = await cage.sendDiscussion({ ...returnArgs('e8-failed'), prompt: '长消息'.repeat(10000) });
+  assert.equal(result.reason, 'discussion_context_unavailable');
+  assert.ok(f.calls.every(call => call.method === 'GET'));
+});
 
 test('讨论室的 Cage 建会话和超过十条消息都不占已满的主动派单限额', async t => {
   const posts = [];

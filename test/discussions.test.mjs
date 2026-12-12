@@ -276,6 +276,40 @@ test('首轮点名等所有成员独立交卷后送达，直接点名和自动�
   assert.match(calls[5].prompt, /第 2 轮[\s\S]*请核对假设/);
 });
 
+test('Cage 跨 20 轮收尾保留开头、老板中途决定和最后的纪要要求，重启后召回不改原单', async () => {
+  const native = fixture();
+  const sessionId = 'cage-claude-room';
+  const roomId = 'long-room';
+  native.sessions.set(sessionId, { sessionId, workspacePath: shared, state: 'idle',
+    message: { role: 'user', turnId: 'old', text: '上一轮' } });
+  const messages = Array.from({ length: 20 }, (_, i) => ({
+    sequence: i + 1, round: i + 1, author: i === 8 ? 'owner' : 'host', to: [], attachments: [],
+    content: (i === 8 ? '老板中途决定' : '发言' + (i + 1) + '。') + '长'.repeat(7000)
+  }));
+  let previous = { rooms: [{ id: roomId, title: '测试', topic: '原始议题', state: 'closing', phase: 'discussion',
+    round: 20, sequence: 20, messages, members: [{ ...members[0], id: 'host', sessionId }] }] };
+  const sent = [];
+  const start = () => createDiscussions({ previous, adapters: native.adapters, directory: tmpdir(),
+    save: async data => { previous = data; },
+    dispatch: async (_, job) => {
+      sent.push(structuredClone(job));
+      return sent.length === 1 ? { result: 'not_sent', reason: 'prompt_too_large' } : { result: 'accepted', turnId: 'new' };
+    } });
+  const first = start();
+  await first.tick();
+  assert.match(sent[0].prompt, /原始议题[\s\S]*发言1。[\s\S]*老板中途决定[\s\S]*发言20。[\s\S]*## 已确认任务/);
+  await first.close();
+  const second = start();
+  await second.action({ action: 'recall', roomId, memberId: 'host' });
+  await second.tick();
+  await second.tick();
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].operationId, sent[0].operationId);
+  assert.equal(sent[1].prompt, sent[0].prompt);
+  assert.equal(sent[1].retryDelivery, true);
+  await second.close();
+});
+
 test('recall correlates late answers, retries the same question and deduplicates the operation', async () => {
   const native = fixture();
   let saved;

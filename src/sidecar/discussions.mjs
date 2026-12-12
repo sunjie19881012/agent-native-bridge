@@ -210,11 +210,12 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     const rows = job.kind === 'summary' ? room.messages : room.messages.filter(row =>
       row.sequence > member.seen && row.sequence <= job.through || row.to.includes(member.id) && row.sequence > member.seen);
     const transcript = rows.map(row => (room.members.find(item => item.id === row.author)?.name ?? '老板')
-      + '：' + row.content + (row.attachments.length ? '\n' + attachmentsText(row.attachments, member.target) : '')).join('\n\n').slice(-85_000);
+      + '：' + row.content + (row.attachments.length ? '\n' + attachmentsText(row.attachments, member.target) : '')).join('\n\n');
+    const cage = member.target === 'cage-claude';
     if (job.kind === 'summary') {
       const positions = room.members.map(member => member.name + '：'
         + (room.messages.findLast(row => row.author === member.id)?.content.slice(0, 1600) ?? '未取得答复')).join('\n');
-      return [identity, original, '各方最后一次发言：\n' + positions, transcript.slice(-64_000),
+      return [identity, original, '各方最后一次发言：\n' + positions, cage ? transcript : transcript.slice(-64_000),
         '讨论已收尾。请用 Markdown 给出议题原文、共识、分歧、各方最终立场和待老板决定的事项。',
         '如有已确认的执行任务，另写“## 已确认任务”，严格使用下表，每项一行，同一人可有多项。'
         + '负责人填写单个成员原名（' + room.members.map(row => row.name).join('、') + '），未指定时填“待分配”。'
@@ -222,7 +223,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         + '\n\n| 负责人 | 任务内容 | 交付物 | 验收标准 |\n|---|---|---|---|'].join('\n\n');
     }
     return [identity, bounds, '第 ' + job.round + ' 轮。主持人纪要：\n' + (room.hostNote ?? '暂无'),
-      '增量消息及发给你的提及：\n' + (transcript || '暂无'), '还需全文时可从讨论室读取。'].join('\n\n');
+      '增量消息及发给你的提及：\n' + ((cage ? transcript : transcript.slice(-85_000)) || '暂无'), '还需全文时可从讨论室读取。'].join('\n\n');
   }
 
   async function runMember(room, member) {
@@ -353,7 +354,8 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
 
   function prepare(room, member, kind) {
     const job = { kind, stage: 'ready', round: kind.startsWith('ready') ? 0 : room.round, through: room.sequence, operationId: op(), deadline: clock() + resultDeadlineMs };
-    job.prompt = promptFor(room, member, job).slice(0, 121_000);
+    const prompt = promptFor(room, member, job);
+    job.prompt = member.target === 'cage-claude' ? prompt : prompt.slice(0, 121_000);
     member.job = job;
     member.trigger = false;
     member.status = 'thinking';
