@@ -79,6 +79,7 @@ async function fixture(t, saved = {}, configuredDsh, {
   const reads = [];
   const wakes = [];
   const tasks = new Map();
+  const intervals = new Set();
   let sequence = 0;
   const heartbeat = host => async args => {
     probes.push({ host, ...args });
@@ -109,6 +110,8 @@ async function fixture(t, saved = {}, configuredDsh, {
     ...(configuredDsh && { [configuredDsh]: { heartbeat: heartbeat(configuredDsh), ...adapterMethods[configuredDsh] } }) },
     timers: {
       setTimeout(fn, delay) { const key = ++sequence; tasks.set(key, { fn, delay }); return key; },
+      setInterval(fn, delay) { const item = { fn, delay }; intervals.add(item); return item; },
+      clearInterval(item) { intervals.delete(item); },
       clearTimeout(key) { tasks.delete(key); }
     },
     notify: events => notices.push(...events),
@@ -125,7 +128,7 @@ async function fixture(t, saved = {}, configuredDsh, {
     : uiToken;
   assert.ok(token);
   return {
-    app, probes, notices, reads, wakes, files, tasks, offline, extraSessions, recentTurns, now: () => now,
+    app, probes, notices, reads, wakes, files, tasks, intervals, offline, extraSessions, recentTurns, now: () => now,
     tick: delta => { now += delta; },
     observe(value, turnId, status = 'inProgress', reason) { state = value; latest = { id: turnId, status, ...(reason && { reason }) }; },
     conclude: () => { state = 'idle'; latest = { id: lastTurn, status: 'completed' }; },
@@ -496,16 +499,92 @@ test('单端连续离线单独退避，另一端活动会话仍按 30 秒探测'
   const previous = f.files.get('state.json');
   assert.equal(previous.intervalMs, 30_000);
   assert.equal(previous.targets['win-codex'].failures, 2);
-  f.tick(30_000);
+  assert.equal(previous.targets['win-codex'].retryAt, f.now() + 30_000);
+  f.tick(15_000);
   const next = await f.request('POST', '/api/refresh?reason=focus', {});
   assert.equal(next.body.intervalMs, 30_000);
   assert.equal(f.probes.filter(call => call.host === 'win-codex').length, 2);
   assert.equal(f.probes.filter(call => call.host === target).length, 3);
-  f.tick(570_000);
+  f.tick(15_000);
   f.offline.delete('win-codex');
   const retry = await f.request('POST', '/api/refresh?reason=focus', {});
   assert.equal(retry.body.targets['win-codex'].failures, 0);
   assert.equal(retry.body.targets['win-codex'].reachable, true);
+});
+
+test('打开面板只核验来源端，跳过退避，普通轮询、重复打开与暂停不会反复探测', async t => {
+  const f = await fixture(t, {}, 'win-dsh', { mode: 'standalone' });
+  f.offline.add(target);
+  await f.request('POST', '/api/refresh', {});
+  await f.request('POST', '/api/refresh', {});
+  f.offline.clear();
+  f.probes.length = 0;
+  const page = '/api/state?panelOpen=' + target;
+  assert.equal((await f.request('GET', page, undefined, { 'X-Sidecar-Token': 'bad' })).status, 401);
+  await f.request('GET', '/api/state?panelOpen=not-configured');
+  assert.equal(f.probes.length, 0);
+  assert.equal((await f.request('GET', page)).body.targets[target].connecting, true);
+  await f.request('GET', page);
+  const result = (await f.request('GET', '/api/state')).body.targets[target];
+  assert.equal(result.reachable, true);
+  assert.equal(result.retryAt, null);
+  assert.equal(result.connecting, undefined);
+  assert.deepEqual(f.probes.map(p => p.host), [target]);
+  await f.request('GET', '/api/state?panelOpen=win-dsh');
+  assert.deepEqual(f.probes.map(p => p.host), [target, 'win-dsh']);
+  await f.request('POST', '/api/prefs', { paused: true });
+  f.tick(60_000);
+  await f.request('GET', page);
+  assert.equal(f.probes.length, 2);
+});
+
+test('Windows 新管道触发实际探测，失败不冒充在线，同一信号不反复探测', async t => {
+  let hint = null;
+  const host = 'win-codex';
+  const f = await fixture(t, {}, undefined, { adapterMethods: { [host]: { connectionHint: async () => hint } } });
+  const poll = async () => {
+    for (const item of f.intervals) await item.fn();
+    await flush();
+  };
+  f.offline.add(host);
+  await f.request('POST', '/api/refresh', {});
+  await f.request('POST', '/api/refresh', {});
+  f.probes.length = 0;
+  await poll();
+  assert.equal(f.probes.length, 0);
+  hint = 'pipe-a';
+  await poll();
+  assert.equal(f.files.get('state.json').targets[host].reachable, false);
+  f.offline.clear();
+  await poll();
+  assert.equal(f.probes.length, 1);
+  hint = 'pipe-b';
+  await poll();
+  assert.equal(f.files.get('state.json').targets[host].reachable, true);
+  assert.deepEqual(f.probes.map(p => p.host), [host, host]);
+  await f.app.close();
+  assert.equal(f.intervals.size, 0);
+});
+
+test('未打开侧栏也会按时重试失败端，暂停时不探测', async t => {
+  const f = await fixture(t, {}, '101-dsh');
+  const host = '101-dsh';
+  f.offline.add(host);
+  await f.request('POST', '/api/refresh', {});
+  f.probes.length = 0;
+  f.tick(15_000);
+  f.offline.clear();
+  for (const item of f.intervals) await item.fn();
+  await flush();
+  assert.deepEqual(f.probes.map(p => p.host), [host]);
+  assert.equal(f.files.get('state.json').targets[host].reachable, true);
+  f.offline.add(host);
+  await f.request('POST', '/api/refresh', {});
+  await f.request('POST', '/api/prefs', { paused: true });
+  f.probes.length = 0;
+  f.tick(15_000);
+  for (const item of f.intervals) await item.fn();
+  assert.equal(f.probes.length, 0);
 });
 
 test('Sidecar 只探测配置的 DSH 端，丢弃未配置目标的残留快照并接收新建补探', async t => {
@@ -985,7 +1064,7 @@ test('离线及仅提供目录的会话可查基本信息，不请求历史或�
     }, '', { grouped: false });
     f.get('targets').children[0].events.click();
     assert.equal(readerButton(f, '直接发消息'), undefined);
-    assert.match(f.get('session-info').textContent, /客户端离线|暂不支持读取/);
+    assert.match(f.get('session-info').textContent, /待同步|暂不支持读取/);
     readerButton(f, '基本信息').events.click();
     assert.match(f.get('session-info').textContent, /mock\/workspace/);
     assert.equal(f.requests.some(([path]) => path.startsWith('/api/summary')), false);
@@ -1070,6 +1149,35 @@ const panelRow = (target, sessionId, state = 'idle') => ({
 });
 const panelTarget = (sessions, catalog = []) => ({ reachable: true, sessions, catalog: { sessions: catalog } });
 
+test('六端同步失败只标记连接异常，保留当前会话禁用与真实会话离线的区别', async () => {
+  const threadId = randomUUID();
+  for (const client of ['win-codex', '101-codex', 'win-dsh', '101-dsh', 'cage-claude', 'win-antigravity']) {
+    const snapshot = overrides => ({ prefs: { sessions: {} }, targets: { [client]: {
+      ...panelTarget([panelRow(client, threadId), panelRow(client, 'peer', 'offline')]),
+      reachable: false, sampledAt: new Date(1000).toISOString(), ...overrides
+    } } });
+    const f = await panelFixture(snapshot({ connecting: true }), '', { grouped: false,
+      native: client.endsWith('codex') && { target: client, threadId } });
+    const label = () => f.get('targets').children.find(node => node.textContent.includes('peer')).textContent;
+    assert.match(label(), /连接中/);
+    f.update(snapshot({ error: { code: 'NATIVE_TIMEOUT' } }));
+    assert.match(label(), /同步失败/);
+    assert.doesNotMatch(label(), /离线/);
+    if (client.endsWith('codex')) {
+      assert.match(f.get('targets').textContent, /当前会话/);
+      f.events.focus();
+      await flush();
+      assert.equal(f.requests.at(-1)[0], '/api/state?panelOpen=' + client);
+    }
+    if (client === 'cage-claude') {
+      f.update(snapshot({ error: { code: 'CAGE_LOCKED' } }));
+      assert.match(label(), /待解锁/);
+    }
+    f.update(snapshot({ reachable: true }));
+    assert.match(label(), /离线/);
+  }
+});
+
 test('六端仅禁用当前会话，其他端同 ID 会话仍可选，分组、目录和普通列表一致', async () => {
   const threadId = randomUUID();
   const parent = { postMessage() {} };
@@ -1089,6 +1197,9 @@ test('六端仅禁用当前会话，其他端同 ID 会话仍可选，分组、�
         locationSearch: dsh ? '?embed=' + (remote ? '101-dsh' : 'dsh') : '',
         native: client.endsWith('codex') && { target: client, threadId }
       });
+      assert.equal(f.requests[0][0], '/api/state?panelOpen=' + client);
+      await f.timer.poll();
+      assert.equal(f.requests.at(-1)[0], '/api/state');
       if (dsh) f.events.message({ source: parent, origin: remote ? 'http://127.0.0.1:3081' : 'dsh-app://app',
         data: { kind: 'dsh-conversation', sessionId: threadId } });
       if (cage) f.hostMessage({ kind: 'cage-wsl-conversation', sessionId: threadId.toUpperCase() });
@@ -1948,7 +2059,7 @@ test('「读会话」展开现有摘要，切换收起内容时不重新请求',
   assert.equal(toggle().textContent, '读会话');
   assert.doesNotMatch(card().textContent, /Mock summary/);
   assert.deepEqual(f.requests.map(([route]) => route),
-    ['/api/state', '/api/summary?target=win-codex&sessionId=fixture-summary', '/api/state']);
+    ['/api/state?panelOpen=win-antigravity', '/api/summary?target=win-codex&sessionId=fixture-summary', '/api/state']);
 });
 
 test('「引用」左键复制定位 JSON，右键只读提示词，两者均不派单、不改变绑定', async () => {
@@ -2028,7 +2139,7 @@ test('卡片只在完成、失败或中断且有新回复时追加提示，审�
   const old = { kind: 'completed', turnId: 'old-turn' };
   assert.equal(badge({ state: 'active', outcome: 'completed', unread: old }), '运行中');
   assert.equal(badge({ state: 'waiting_approval', unread: { kind: 'waiting_approval' } }), '等待原窗口审批');
-  assert.equal(badge({ state: 'idle', outcome: 'completed', unread: old }, false), '离线');
+  assert.equal(badge({ state: 'idle', outcome: 'completed', unread: old }, false), '待同步');
   assert.equal(badge({ state: 'unknown', unread: old }, true, false), '未加载');
   assert.equal(badge({ state: 'unknown', unread: old }), '待确认');
   assert.equal(badge({ state: 'paused', unread: old }), '暂停');

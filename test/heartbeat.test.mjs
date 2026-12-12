@@ -115,6 +115,50 @@ test('重叠心跳复用进行中的探测，动作补探仍会执行', async ()
   await heartbeat.stop();
 });
 
+test('短暂断线逐步延迟重试，成功清零，旧会话保留至新快照到达', () => {
+  const target = 'win-codex';
+  let state = initialSnapshot();
+  let now = 1000;
+  const sample = data => {
+    state = applySamples(state, [[target, data]], now).state;
+    return state.targets[target];
+  };
+  const success = { sessions: [], catalog: [{ sessionId: 'known' }] };
+  sample(success);
+  for (const seconds of [15, 30, 60, 120, 240, 480, 600, 600]) {
+    const row = sample({ error: { code: 'PIPE_UNAVAILABLE' } });
+    assert.equal(row.retryAt, now + seconds * 1000);
+    assert.equal(row.catalog.sessions[0].sessionId, 'known');
+    now = row.retryAt;
+  }
+  assert.equal(sample(success).retryAt, null);
+  assert.equal(sample({ error: { code: 'PIPE_UNAVAILABLE' } }).retryAt, now + 15_000);
+});
+
+test('重连不延后其他端的定时心跳，重叠的手动刷新不会被单端探测吞掉', async () => {
+  const time = timeline();
+  const calls = [];
+  let release;
+  const heartbeat = createHeartbeat({ clock: time.now, timers: time.timers, probe: async ({ reason }) => {
+    calls.push(reason);
+    if (calls.length === 3) await new Promise(resolve => { release = resolve; });
+    return { intervalMs: heartbeatMs.idle };
+  } });
+  heartbeat.start();
+  await time.advance(1000);
+  await heartbeat.refresh('reconnect', 'win-codex');
+  await time.advance(1000);
+  assert.deepEqual(calls, ['reconnect', 'startup']);
+  const check = heartbeat.refresh('reconnect', 'win-codex');
+  assert.equal(heartbeat.refresh('reconnect', 'win-codex'), check);
+  const manual = heartbeat.refresh('manual');
+  await time.advance(0);
+  release();
+  await manual;
+  assert.deepEqual(calls, ['reconnect', 'startup', 'reconnect', 'manual']);
+  await heartbeat.stop();
+});
+
 test('心跳合并固定、当前跟踪和同目标未隐藏的星标会话', () => {
   const row = { sessions: [
     { sessionId: 'idle', state: 'idle' },

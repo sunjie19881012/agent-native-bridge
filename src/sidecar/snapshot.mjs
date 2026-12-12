@@ -132,7 +132,7 @@ export function applySamples(state, results, now) {
       targets[target] = {
         ...before, reachable: false, error: sample.error, sampledAt, failures,
         sessions: before.sessions.map(session => ({ ...session, ...expireReturns(session, now) })),
-        retryAt: failures >= 2 ? now + heartbeatMs.offline : null
+        retryAt: now + Math.min(heartbeatMs.offline, 15_000 * 2 ** (failures - 1))
       };
       continue;
     }

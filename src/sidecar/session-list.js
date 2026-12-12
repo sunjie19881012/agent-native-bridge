@@ -220,7 +220,7 @@ function sessionDetail(item) {
       appendActivity(body, row, key, pref, code, reader);
       appendReturnStatus(body, row, key, pref);
     }
-    const notice = info.readOnly ? '此端暂不支持读取对话' : !info.reachable ? '客户端离线，连接后可重新读取'
+    const notice = info.readOnly ? '此端暂不支持读取对话' : !info.reachable ? labels[connectionState(info)] + '，连接恢复后可重新读取'
       : reader.error || (reader.loading && !reader.result ? '正在读取最近的对话…' : '');
     if (notice) body.append(el('p', 'reader-notice', notice));
     if (reader.result) {
@@ -270,7 +270,7 @@ function renderSessions(configured, currentId, onlyCurrent) {
     const matches = visible.filter(i => i.row.target === target);
     const tab = button('', () => chooseView('all', target), shownTarget === target);
     const info = state.targets[target];
-    const count = info.reachable ? String(matches.length) : info.sampledAt ? '离线' : '待同步';
+    const count = info.reachable ? String(matches.length) : labels[connectionState(info)];
     tab.append(portrait(target), el('span', '', label), el('small', '', count));
     tab.title = info.error?.message || target;
     clients.append(tab);

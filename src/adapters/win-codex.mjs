@@ -128,6 +128,15 @@ export class WinCodex extends DesktopCodex {
     return this.readModelCatalog();
   }
 
+  // Detection only. A named pipe alone does not prove Codex can answer.
+  async connectionHint() {
+    const { io, platform, env } = this.discovery;
+    const pipes = await discoverWinPipes(io, platform);
+    if (!pipes.length) return null;
+    const binding = await readPipeBinding(env, io);
+    return JSON.stringify([pipes, binding.endpoint, binding.callerThreadId]);
+  }
+
   orderCandidates(candidates, now) {
     const preferred = [];
     const fresh = [];

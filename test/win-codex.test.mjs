@@ -12,6 +12,20 @@ import { validateConfig } from '../src/shared/config.mjs';
 const sessionId = '0b1e482a-4efa-401a-9e5c-734dcfba5b63';
 const turnId = '73315155-2455-475a-aadd-dcd9bfa34984';
 const workspace = 'C:\\Mock\\Workspace';
+test('Windows 只根据真实 Codex 管道和会话登记变化提供重连信号', async () => {
+  const pipes = ['unrelated'];
+  const registration = { callerThreadId: randomUUID() };
+  const adapter = new WinCodex(validateConfig({}), { platform: 'win32', io: {
+    readdir: async () => pipes, readFile: async () => JSON.stringify(registration)
+  } });
+  assert.equal(await adapter.connectionHint(), null);
+  pipes.push('codex-app-tools-' + randomUUID());
+  const first = await adapter.connectionHint();
+  assert.ok(first);
+  assert.equal(await adapter.connectionHint(), first);
+  registration.callerThreadId = randomUUID();
+  assert.notEqual(await adapter.connectionHint(), first);
+});
 const user = (id, text) => ({ id, type: 'userMessage', content: [{ type: 'text', text }] });
 const localHistory = { mode: 'history', source: 'codex', hostId: 'local', archived: false, limit: 50 };
 

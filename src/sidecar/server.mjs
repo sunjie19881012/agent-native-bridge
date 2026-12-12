@@ -26,7 +26,7 @@ import { createDiscussions, discussionTargets } from './discussions.mjs';
 import { interfacePages } from './interface.mjs';
 import { gitDispatchSummary, gitRunner } from './git-summary.mjs';
 import { reviewDispatch } from './review-dispatch.mjs';
-import { createHeartbeat } from './heartbeat.mjs';
+import { createHeartbeat, heartbeatMs } from './heartbeat.mjs';
 import { startRemotePanel } from './remote-panel.mjs';
 import { startHostProxy } from './host-proxy.mjs';
 import { bodyJson, isLoopbackHost, isLoopbackOrigin, listenLoopback, sendJson, tokenMatches } from './http.mjs';
@@ -536,16 +536,51 @@ export async function startSidecar({
     return { ...sample, sessions };
   }
 
+  const reconnecting = new Set();
+  const lastPanelCheck = new Map();
+  let lastPipeHint;
+  let checkingPipe = false;
+  async function reconnect(target) {
+    if (closing || prefs.paused || reconnecting.has(target)) return;
+    reconnecting.add(target);
+    try { await heartbeat.refresh('reconnect', target); }
+    finally { reconnecting.delete(target); }
+  }
+
+  async function checkConnections() {
+    if (closing || prefs.paused) return;
+    const now = clock();
+    for (const target of targets) {
+      const row = state.targets[target];
+      if (!row.reachable && row.retryAt && row.retryAt <= now) void reconnect(target);
+    }
+    const target = 'win-codex';
+    const row = state.targets[target];
+    if (!adapters[target]?.connectionHint || checkingPipe || reconnecting.has(target) || !row.failures) return;
+    checkingPipe = true;
+    try {
+      const hint = await adapters[target].connectionHint();
+      if (state.targets[target].reachable || hint === lastPipeHint) return;
+      lastPipeHint = hint;
+      if (hint) await reconnect(target);
+    } catch { /* Regular heartbeats remain available when discovery fails. */ }
+    finally { checkingPipe = false; }
+  }
+
   const heartbeat = createHeartbeat({
     clock, timers, paused: prefs.paused,
     async probe({ reason, target: forcedTarget }) {
-      refreshDshUsage();
       const now = clock();
-      if (adapters[antigravityCatalogTarget] || readAntigravity()) refreshAgyQuota(now);
-      refreshCageQuota(now);
-      const snapshots = await Promise.all(targets.map(async target => {
+      const targeted = reason === 'reconnect';
+      if (!targeted) {
+        refreshDshUsage();
+        if (adapters[antigravityCatalogTarget] || readAntigravity()) refreshAgyQuota(now);
+        refreshCageQuota(now);
+      }
+      const snapshots = await Promise.all((targeted ? [forcedTarget] : targets).map(async target => {
         const row = state.targets[target];
-        if (row.retryAt > now && reason !== 'manual' && !(reason === 'action' && target === forcedTarget)) return null;
+        if (!targeted && row.retryAt > now && !['startup', 'manual'].includes(reason)
+            && !(reason === 'action' && target === forcedTarget)) return null;
         const includeQuota = target !== 'cage-claude' && (!Number.isFinite(row.quotaCheckedAt) || now - row.quotaCheckedAt >= quotaPeriodMs);
         try {
           const sample = await adapters[target].heartbeat({
@@ -560,6 +595,7 @@ export async function startSidecar({
         }
       }));
       const next = applySamples(state, snapshots.filter(Boolean), clock());
+      if (next.state.targets['win-codex']?.reachable) lastPipeHint = undefined;
       await commit(next.state);
       autoRead.offer(next.transitions);
       if (!closing) void dispatchQueue.tick();
@@ -607,7 +643,8 @@ export async function startSidecar({
     refreshDshUsage();
     const now = clock();
     const visibleTargets = Object.fromEntries(targets.map(target => [
-      target, { ...state.targets[target], rateLimits: latestQuota(state, target, now) }
+      target, { ...state.targets[target], rateLimits: latestQuota(state, target, now),
+        ...(reconnecting.has(target) && { connecting: true }) }
     ]));
     const localCatalog = readAntigravity({ fresh: refreshCatalog });
     if (cage?.rateLimits) {
@@ -888,7 +925,15 @@ export async function startSidecar({
         const projectId = validHostId(uiProjectId) ? uiProjectId : sameConversation ? activeConversation.projectId : undefined;
         activeConversation = { id: uiConversationId, projectId, at: clock() };
       }
-      if (request.method === 'GET' && url.pathname === '/api/state') return answer(200, view(relayed));
+      if (request.method === 'GET' && url.pathname === '/api/state') {
+        const target = url.searchParams.get('panelOpen');
+        if ((fromDashboard || relayed || uiToken) && isTarget(target) && !prefs.paused
+            && clock() - (lastPanelCheck.get(target) ?? -Infinity) >= heartbeatMs.focus) {
+          lastPanelCheck.set(target, clock());
+          void reconnect(target);
+        }
+        return answer(200, view(relayed));
+      }
       if (request.method === 'GET' && url.pathname === '/api/projects') {
         const target = url.searchParams.get('target');
         if (!isTarget(target) || !adapters[target]) return answer(400, { error: 'invalid_target', message: '请选择已配置的目标端' });
@@ -1228,6 +1273,8 @@ export async function startSidecar({
   primary?.setHandler(handle);
   refreshDshUsage();
   heartbeat.start();
+  const connectionTimer = timers.setInterval?.(checkConnections, 4000);
+  connectionTimer?.unref?.();
   const discussionTimer = timers.setInterval?.(async () => {
     try {
       await dispatchQueue.tick({ discussionsOnly: true });
@@ -1238,6 +1285,7 @@ export async function startSidecar({
   function close() {
     return closePromise ??= (async () => {
       closing = true;
+      if (connectionTimer !== undefined) timers.clearInterval(connectionTimer);
       if (discussionTimer !== undefined) timers.clearInterval(discussionTimer);
       const deliveries = autoRead.stop();
       const stopped = heartbeat.stop();

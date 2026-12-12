@@ -19,36 +19,49 @@ export function createHeartbeat({ probe, clock = Date.now, timers = globalThis, 
   let stopped = false;
   let intervalMs = heartbeatMs.idle;
   let scheduled;
+  let dueAt = Infinity;
   let inFlight;
+  let probingTarget;
   let lastFocus = -Infinity;
   const supplement = new Set();
 
   function cancel() {
     timers.clearTimeout(scheduled);
+    dueAt = Infinity;
     for (const timer of supplement) timers.clearTimeout(timer);
     supplement.clear();
   }
 
   function schedule(delay, reason) {
     timers.clearTimeout(scheduled);
+    dueAt = clock() + delay;
     if (!paused && !stopped) scheduled = timers.setTimeout(() => { void refresh(reason); }, delay);
   }
 
   function refresh(reason = 'manual', target) {
     if (stopped || (paused && reason !== 'manual')) return Promise.resolve({ skipped: true });
+    const targeted = reason === 'reconnect';
+    // A periodic pass may skip a backed-off client. Serialize the two passes
+    // without swallowing either a reconnect or a simultaneous manual refresh.
+    if (inFlight && (targeted || probingTarget)) {
+      if (targeted && target === probingTarget) return inFlight;
+      return inFlight.then(() => refresh(reason, target));
+    }
     if (reason === 'focus') {
       const now = clock();
       if (now - lastFocus < heartbeatMs.focus) return Promise.resolve({ skipped: true });
       lastFocus = now;
     }
     if (inFlight) return inFlight;
-    timers.clearTimeout(scheduled);
+    if (targeted) probingTarget = target;
+    else timers.clearTimeout(scheduled);
     inFlight = Promise.resolve().then(() => probe({ reason, target })).then(next => {
       if (next?.intervalMs) intervalMs = next.intervalMs;
       return { skipped: false };
     }, () => ({ skipped: false, error: true })).finally(() => {
       inFlight = undefined;
-      schedule(intervalMs, 'periodic');
+      probingTarget = undefined;
+      if (!targeted || clock() + intervalMs < dueAt) schedule(intervalMs, 'periodic');
     });
     return inFlight;
   }

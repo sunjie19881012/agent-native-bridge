@@ -410,7 +410,8 @@
   const targetNames = { 'win-antigravity': '吉米尼 · Antigravity' };
   const labels = {
     waiting_approval: '等待原窗口审批', pending_start: '等待开始', active: '运行中', completed: '已完成', failed: '失败',
-    idle: '空闲', unloaded: '未加载', offline: '离线', paused: '暂停', unknown: '待确认', interrupted: '已中断'
+    idle: '空闲', unloaded: '未加载', offline: '离线', paused: '暂停', unknown: '待确认', interrupted: '已中断',
+    connecting: '连接中', sync_failed: '同步失败', locked: '待解锁', unsynced: '待同步'
   };
   const byId = id => document.getElementById(id);
   const dashboardToken = '';
@@ -1326,8 +1327,14 @@
     return { pairedVisibleCount, outsideApprovalCount, otherPairedApprovalCount, effectiveOnlyCurrent };
   }
 
+  function connectionState(info) {
+    if (info?.connecting) return 'connecting';
+    if (info?.error?.code === 'CAGE_LOCKED') return 'locked';
+    return info?.sampledAt || info?.error ? 'sync_failed' : 'unsynced';
+  }
+
   function cardState(row, reachable, isMonitored) {
-    if (!reachable) return 'offline';
+    if (!reachable) return connectionState(state?.targets?.[row.target]);
     if (['active', 'waiting_approval'].includes(row.state)) return row.state;
     if (!isMonitored && !row.outcome && row.state === 'unknown') return 'unloaded';
     return row.outcome || row.state;
@@ -1619,7 +1626,7 @@
       const { total, matched, monitored, visible, recent, hidden } = grouped;
       const group = el('section', 'group');
       const heading = el('div', 'group-head');
-      const countText = !info.reachable ? (info.error?.code === 'CAGE_LOCKED' ? '待解锁' : info.sampledAt ? '离线' : '待同步')
+      const countText = !info.reachable ? labels[connectionState(info)]
         : narrowed ? '匹配 ' + matched + ' / ' + total : total + ' 个会话';
       const groupKey = target + (isCli ? ':cli' : '');
       heading.append(el('h2', '', isCli ? '吉米尼 · 后台 CLI' : targetNames[target] ?? target), el('span', 'count', countText));
@@ -1647,10 +1654,11 @@
     root.scrollTop = shownTarget === previousTarget ? scrollTop : 0;
   }
 
-  async function readState({ background = false } = {}) {
+  async function readState({ background = false, panelOpen } = {}) {
     const unfocused = background && typeof document.hasFocus === 'function' && !document.hasFocus();
     const headers = unfocused ? { 'X-Agy-Background-Poll': '1' } : undefined;
-    try { update(await request('/api/state', undefined, headers)); }
+    const path = panelOpen ? '/api/state?panelOpen=' + panelOpen : '/api/state';
+    try { update(await request(path, undefined, headers)); }
     catch (error) {
       if (nativePanel) feedback(error.message);
       else if (!state) feedback(dashboardMode() ? '等待 Agent指挥中心连接' : '等待插件侧栏服务连接');
@@ -1810,10 +1818,13 @@
     }
   };
 
+  const panelHost = nativePanel ? codexTarget : embeddedDsh ? (embed === '101-dsh' ? '101-dsh' : 'win-dsh')
+    : dashboardToken && window.chrome?.webview ? 'cage-claude' : hostConversation() ? 'win-antigravity' : null;
   const onFocus = () => {
     if (state) update(state);
     if (document.visibilityState !== 'visible' || focusInFlight) return;
-    focusInFlight = refresh('focus').finally(() => { focusInFlight = undefined; });
+    const check = panelHost && state?.targets[panelHost]?.reachable === false ? readState({ panelOpen: panelHost }) : refresh('focus');
+    focusInFlight = check.finally(() => { focusInFlight = undefined; });
   };
   byId('refresh').onclick = async () => {
     byId('refresh').disabled = true;
@@ -1882,7 +1893,7 @@
   document.addEventListener('visibilitychange', onFocus, nativePanel?.listenerOptions);
   window.addEventListener('focus', onFocus, nativePanel?.listenerOptions);
   setInterval(() => { if (document.visibilityState === 'visible') void readState({ background: true }); }, 5000);
-  void readState();
+  void readState({ panelOpen: panelHost });
 </script>
 </body>
 </html>
