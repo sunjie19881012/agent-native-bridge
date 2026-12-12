@@ -18,7 +18,7 @@ import { workspaceKey } from '../shared/state.mjs';
 import { cageTargets, codexTargets, dshTargets, optionalTargets } from '../shared/targets.mjs';
 import { cleanPairText, validHostId } from '../shared/pairing.mjs';
 import { antigravityCatalogTarget, createAntigravityCatalog } from './antigravity-catalog.mjs';
-import { readAntigravityQuota } from './antigravity-quota.mjs';
+import { agyPollMs, readAntigravityQuota } from './antigravity-quota.mjs';
 import { cageAutoReadSources, cageReturnOperation, cageUnknownPrefix, createAutoRead, priorCageQuotaError, sendHostMessage } from './auto-read.mjs';
 import { listRunningConversations, readConversationInfo } from './conversation-title.mjs';
 import { createDispatchQueue } from './dispatch-queue.mjs';
@@ -178,13 +178,14 @@ export async function startSidecar({
   }
 
   function refreshAgyQuota(now) {
-    if (closing || agyQuotaInFlight || now - agyQuotaCheckedAt < quotaPeriodMs) return;
+    if (closing || agyQuotaInFlight || now - agyQuotaCheckedAt < agyPollMs) return;
     agyQuotaCheckedAt = now;
     agyQuotaInFlight = Promise.resolve().then(() => readAgyQuota({ now })).then(value => {
       const error = value?.windows ? null : value?.error ?? 'agy 未提供额度';
       if (error && agyQuotaError !== error) warn('[quota] ' + error);
       agyQuotaError = error;
       if (value?.windows) agyQuota = value;
+      else if (process.platform === 'win32') agyQuota = null;
     }).catch(() => { agyQuotaError = 'agy 额度查询失败'; })
       .finally(() => { agyQuotaInFlight = undefined; });
   }

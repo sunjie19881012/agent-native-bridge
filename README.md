@@ -50,6 +50,8 @@ E8 讨论室使用专用会话，支持首轮独立作答、按提及追问和�
 
 「吉米尼 · Antigravity」从本机只读索引显示主会话的标题、工作区与更新时间，关闭 Antigravity 后也可查看。向吉米尼自动回推需要 Antigravity 在线。Cage 分组显示该桥接凭据可访问的托管或显式绑定会话。个人会话请在 Cage 工作台查看，工具审批也在原窗口完成。
 
+Windows 看板每分钟读取一次 agy-capsule 的本机额度快照。请在 agy-capsule 设置中开启「导出配额 JSON 供外部工具」，文件位于 `%USERPROFILE%\.gemini\config\agy-capsule\quota-export.json`。看板按原采样时间计算，超过 10 分钟或已重置的窗口不再显示。缺少快照时将鼠标移到额度格查看原因。看板不会为了查额度启动 AGY CLI，手动使用 CLI 和正常软件更新不受影响。
+
 从获授权的 Cage 会话或 Antigravity 对话派单后，完成、失败、中断和待审批提醒回到发起方。Cage 回推沿用现有审批和限频。审批请在出现请求的原生窗口处理。
 
 如需把看板放到 Cage 窗口旁边，在 Edge 的「更多工具 → 应用」选「将此站点安装为应用」，或在 Chrome 的「投放、保存和分享」选「将网页安装为应用」。详细配置见 [多端使用指南](docs/MULTI-MACHINE.md)。

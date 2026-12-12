@@ -1,6 +1,11 @@
 import { execFile } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { quotaPeriodMs } from '../shared/bridge-cache.mjs';
+
+export const agyPollMs = process.platform === 'win32' ? 60_000 : quotaPeriodMs;
 
 export function antigravityQuota(value, now) {
   const groups = value?.command?.name === 'usage' ? value.command.data?.groups : value?.groups;
@@ -22,8 +27,41 @@ export function antigravityQuota(value, now) {
   return Object.keys(windows).length ? { sampledAt: new Date(now).toISOString(), windows } : null;
 }
 
-export async function readAntigravityQuota({ env, now, exec = promisify(execFile) }) {
-  const program = env.LOCALAPPDATA ? path.join(env.LOCALAPPDATA, 'agy', 'bin', 'agy.exe') : 'agy';
+async function readCapsuleQuota(env, now, read) {
+  const file = path.join(env.USERPROFILE || homedir(), '.gemini', 'config', 'agy-capsule', 'quota-export.json');
+  let data;
+  try {
+    data = JSON.parse(await read(file, 'utf8'));
+  } catch (error) {
+    if (error.code === 'ENOENT') return { error: '未找到 AGY 额度快照，请在 agy-capsule 开启「导出配额 JSON 供外部工具」' };
+    return { error: '无法读取 agy-capsule 额度快照' };
+  }
+  if (!Array.isArray(data?.providers)) return { error: 'agy-capsule 额度快照格式异常' };
+  const buckets = [];
+  let sampledAt = now;
+  let expired = false;
+  for (const provider of data.providers) {
+    const name = provider?.name ?? '';
+    const group = /gemini/i.test(name) ? 'gemini' : /claude|gpt/i.test(name) ? 'claude-gpt' : null;
+    if (!group || !Array.isArray(provider.windows) || !Number.isSafeInteger(provider.updated_at)) continue;
+    const observed = provider.updated_at * 1000;
+    if (observed <= 0 || observed > now) continue;
+    if (now - observed >= quotaPeriodMs * 2) { expired = true; continue; }
+    for (const row of provider.windows) {
+      const window = row?.label === 'Week' ? '7d' : row?.label;
+      const resetsAt = Number.isFinite(row?.resets_at) ? row.resets_at * 1000 : null;
+      if (resetsAt !== null && resetsAt <= now) { expired = true; continue; }
+      buckets.push({ group, window, usedPercent: row?.used_percentage, resetsAt });
+      sampledAt = Math.min(sampledAt, observed);
+    }
+  }
+  return antigravityQuota({ buckets }, sampledAt) ?? { error: expired ? 'AGY 额度快照已过期' : 'agy-capsule 未提供可用额度' };
+}
+
+export async function readAntigravityQuota({ env = process.env, now, platform = process.platform, read = readFile, exec = promisify(execFile) }) {
+  // On Windows even a hidden /usage process can launch a visible updater. Never fall back to it.
+  if (platform === 'win32') return readCapsuleQuota(env, now, read);
+  const program = 'agy';
   const options = { env, timeout: 35_000, windowsHide: true, maxBuffer: 256 << 10 };
   let output;
   try {

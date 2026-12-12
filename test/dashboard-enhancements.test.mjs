@@ -118,9 +118,52 @@ test('quota values and runtime counters preserve their native meanings', () => {
   assert.deepEqual(row.runtime, { model: 'gpt', thinking: 'high', tokens: 42, stage: '等确认', startedAt: 1000 });
 });
 
-test('AGY 旧版额度走原生内置命令，识别停用窗口和真实零余额', async () => {
+test('Windows 看板只读取 agy-capsule 导出，按快照时间显示剩余比例和重置时间', async () => {
+  const now = 1_800_000_000_000;
+  const updated_at = now / 1000 - 45;
+  let launches = 0;
+  const result = await readAntigravityQuota({ env: { USERPROFILE: 'fixture' }, platform: 'win32', now,
+    exec: async () => { launches++; },
+    read: async file => {
+      assert.equal(file.replaceAll('\\', '/'), 'fixture/.gemini/config/agy-capsule/quota-export.json');
+      return JSON.stringify({ providers: [
+        { name: 'Antigravity (Gemini)', updated_at, windows: [
+          { label: 'Week', used_percentage: 100, resets_at: updated_at + 300 },
+          { label: '5h', used_percentage: 80, resets_at: updated_at + 5 }] },
+        { name: 'Antigravity (Claude & GPT)', updated_at, windows: [
+          { label: '5h', used_percentage: 0 }, { label: 'Week', used_percentage: 12.5 }] }
+      ] });
+    } });
+  assert.equal(launches, 0);
+  assert.equal(result.sampledAt, new Date(updated_at * 1000).toISOString());
+  assert.deepEqual(result.windows, {
+    'gemini 7d': { remainingPercent: 0, resetsAt: (updated_at + 300) * 1000 },
+    'claude-gpt 5h': { remainingPercent: 100, resetsAt: null },
+    'claude-gpt 7d': { remainingPercent: 87.5, resetsAt: null }
+  });
+});
+
+test('Windows 额度文件缺失、损坏、过期或无数据时说明原因，绝不回退启动 CLI', async () => {
+  let launches = 0;
+  const now = 1_800_000_000_000;
+  for (const [read, reason] of [
+    [async () => { throw Object.assign(new Error(), { code: 'ENOENT' }); }, /开启.*导出配额/],
+    [async () => '{', /无法读取/],
+    [async () => '{}', /格式异常/],
+    [async () => '{"providers":[]}', /未提供/],
+    [async () => JSON.stringify({ providers: [{ name: 'Gemini', updated_at: now / 1000 - 600,
+      windows: [{ label: 'Week', used_percentage: 12 }] }] }), /过期/]
+  ]) {
+    const result = await readAntigravityQuota({ platform: 'win32', now, read, exec: async () => { launches++; } });
+    assert.match(result.error, reason);
+    assert.equal(result.windows, undefined);
+  }
+  assert.equal(launches, 0);
+});
+
+test('非 Windows 的 AGY 旧版额度走原生内置命令，识别停用窗口和真实零余额', async () => {
   const calls = [];
-  const result = await readAntigravityQuota({ env: {}, now: 1000, async exec(_, args, options) {
+  const result = await readAntigravityQuota({ platform: 'linux', env: {}, now: 1000, async exec(_, args, options) {
     calls.push(args);
     assert.ok(options.timeout > 20_000);
     if (args[0] === 'usage') throw Object.assign(new Error('unsupported'), { stderr: 'Error: unexpected argument "usage".' });
@@ -133,7 +176,7 @@ test('AGY 旧版额度走原生内置命令，识别停用窗口和真实零余�
   assert.deepEqual(calls, [['usage', '--json'], ['-p', '/usage', '--output-format', 'json']]);
   assert.deepEqual(result.windows, { 'gemini 7d': { remainingPercent: 0, resetsAt: Date.parse('2026-12-13T02:47:27Z') },
     'claude-gpt 5h': { remainingPercent: 100, resetsAt: null } });
-  assert.deepEqual(await readAntigravityQuota({ env: {}, now: 1000, async exec() { throw Object.assign(new Error('timeout'), { killed: true }); } }),
+  assert.deepEqual(await readAntigravityQuota({ platform: 'linux', env: {}, now: 1000, async exec() { throw Object.assign(new Error('timeout'), { killed: true }); } }),
     { error: 'agy 读取超时' });
 });
 
