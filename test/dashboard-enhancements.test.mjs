@@ -43,6 +43,69 @@ test('ACP loads desktop session, keeps approval bound to it and exposes complete
   assert.equal((await adapter.create({ workspacePath: cwd, title: 'new' })).sessionId, 'new-acp');
 });
 
+test('ACP 只读查询已有会话并合并并发请求，不把当前模型的强度分配给其他模型', async () => {
+  const record = { state: 'idle', sessionId: 'fixture', workspacePath: 'E:\\test', cli: { stepCount: 0 } };
+  const requests = [];
+  const cli = { list: () => [record], summary: id => id === 'fixture' ? record : undefined };
+  const adapter = new AntigravityAcp({ cli, open: async () => ({
+    load: true, close() {}, async request(method, params, options) {
+      requests.push(method);
+      assert.equal(params.sessionId, 'fixture');
+      assert.ok(options.timeoutMs > 14000);
+      return { configOptions: [
+        { id: 'model', type: 'select', currentValue: 'neon', options: [{ options: [
+          { value: 'neon', name: 'Neon' }, { value: 'other', name: 'Other' }
+        ] }] },
+        { id: 'thought_level', type: 'select', currentValue: 'high', options: [
+          { value: 'low' }, { value: 'high' }
+        ] },
+        { id: 'mode', type: 'select', options: [{ value: 'auto' }] }
+      ] };
+    }
+  }) });
+  const [catalog, direct] = await Promise.all([adapter.models(), adapter.models('fixture')]);
+  assert.deepEqual(catalog, { defaultModel: 'neon', defaultThinking: 'high', models: [
+    { id: 'neon', label: 'Neon', efforts: ['low', 'high'] }, { id: 'other', label: 'Other', efforts: [] }
+  ] });
+  assert.deepEqual(direct, catalog);
+  assert.deepEqual(await adapter.models(), catalog);
+  assert.equal((await adapter.models('unknown')).models.length, 0);
+  assert.deepEqual(requests, ['session/load']);
+  record.updatedAt = 10;
+  await adapter.models('fixture');
+  assert.deepEqual(requests, ['session/load', 'session/load']);
+});
+
+test('ACP 切模型后使用新回报的强度，拒绝旧档位，保留原模型的选项', async () => {
+  const config = (model, level) => [
+    { type: 'select', id: 'model', currentValue: model, options: [{ value: 'first' }, { value: 'second' }] },
+    { type: 'select', id: 'thought_level', currentValue: level,
+      options: model === 'first' ? [{ value: 'high' }] : [{ value: 'low' }, { value: 'medium' }] }
+  ];
+  const calls = [];
+  const adapter = new AntigravityAcp({ catalog: () => null, open: async () => ({
+    async request(method, args, options) {
+      if (method === 'session/new') {
+        assert.ok(options.timeoutMs > 14_000);
+        return { sessionId: 'switch', configOptions: config('first', 'high') };
+      }
+      assert.equal(method, 'session/set_config_option');
+      calls.push(args.value);
+      return { configOptions: config('second', args.configId === 'model' ? 'low' : args.value) };
+    }
+  }) });
+  await adapter.create({ workspacePath: 'E:\\fixture', title: '选项', model: 'second' });
+  const changed = await adapter.models('switch');
+  assert.equal(changed.defaultModel, 'second');
+  assert.equal(changed.defaultThinking, 'low');
+  assert.deepEqual(changed.models.map(row => row.efforts), [['high'], ['low', 'medium']]);
+  assert.equal((await adapter.models()).defaultModel, 'first');
+  const delivery = await adapter.send({ sessionId: 'switch', expectedWorkspace: 'E:\\fixture', mode: 'queue',
+    model: 'second', thinking: 'high', prompt: '不能发送', operationId: 'bad-level' });
+  assert.equal(delivery.reason, 'model_unsupported');
+  assert.deepEqual(calls, ['second']);
+});
+
 test('ACP uses advertised model and reasoning options and confirms the resulting values', async () => {
   const requests = [];
   const cwd = 'E:\\Projects\\fixture';

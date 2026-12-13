@@ -677,9 +677,9 @@ export async function startSidecar({
     };
   };
 
-  async function listProjects(target) {
+  async function listProjects(target, onCapabilities) {
     const adapter = adapters[target];
-    const live = await Promise.resolve().then(() => adapter.projects?.()).catch(() => null);
+    const live = await Promise.resolve().then(() => adapter.projects?.(onCapabilities)).catch(() => null);
     if (Array.isArray(live)) {
       const projects = workspaceProjects(target, live.filter(object).map(project => ({
         path: project.path, label: typeof project.label === 'string' ? project.label : undefined
@@ -690,8 +690,8 @@ export async function startSidecar({
     return workspaceProjects(target, [...row.sessions, ...row.catalog?.sessions ?? []].map(session => ({ path: session.workspacePath })));
   }
 
-  async function listModels(target) {
-    const catalog = await Promise.resolve().then(() => adapters[target].models?.()).catch(() => null);
+  async function listModels(target, sessionId) {
+    const catalog = await Promise.resolve().then(() => adapters[target].models?.(sessionId)).catch(() => null);
     return combineCodexCatalog(catalog, catalog?.models);
   }
 
@@ -792,7 +792,7 @@ export async function startSidecar({
         || model !== undefined && !normalizeCodexModel(model) || thinking !== undefined && !thinkingLevels.includes(thinking)) {
       return answer(400, { error: '请核对目标、工作区、模型与派单内容' });
     }
-    if (optionalTargets.includes(target) && (model || thinking)) return answer(400, { error: '此端沿用原生模型与思考强度' });
+    if (optionalTargets.includes(target) && target !== 'win-antigravity' && (model || thinking)) return answer(400, { error: '此端沿用原生模型与思考强度' });
     const room = body.roomId ? (await discussions.action({ action: 'read', roomId: body.roomId })).room : null;
     const moderator = room?.members.find(member => member.role === 'host');
     if (body.returnToHost && (!moderator?.sessionId || target === moderator.target && sessionId === moderator.sessionId)) {
@@ -937,11 +937,15 @@ export async function startSidecar({
       if (request.method === 'GET' && url.pathname === '/api/projects') {
         const target = url.searchParams.get('target');
         if (!isTarget(target) || !adapters[target]) return answer(400, { error: 'invalid_target', message: '请选择已配置的目标端' });
-        const supportsModel = !optionalTargets.includes(target);
+        const sessionId = url.searchParams.get('sessionId');
+        if (sessionId !== null && !isSession(sessionId)) return answer(400, { error: 'invalid_session' });
+        const requiresPrompt = !optionalTargets.includes(target);
+        const supportsModel = requiresPrompt || target === 'win-antigravity';
+        let capabilities;
         const [projects, catalog] = await Promise.all([
-          listProjects(target), supportsModel ? listModels(target) : combineCodexCatalog(null, [])
+          listProjects(target, value => { capabilities = value; }), supportsModel ? listModels(target, sessionId ?? undefined) : combineCodexCatalog(null, [])
         ]);
-        return answer(200, { target, projects, requiresPrompt: supportsModel, supportsModel, ...catalog });
+        return answer(200, { target, projects, requiresPrompt, supportsModel, capabilities, ...catalog });
       }
       if (request.method === 'GET' && url.pathname === '/api/summary') {
         const target = url.searchParams.get('target');

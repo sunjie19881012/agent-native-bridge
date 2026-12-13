@@ -61,6 +61,12 @@ test('桌面创建和发送仅传递原生 schema 支持的显式覆盖，旧 sc
     const f = desktopFixture(target, projects, { supportsInput });
     const remote = new RemoteCodex({ remote: { transport: 'desktop-pipe' }, workspaces: {} });
     remote.desktop = f.adapter;
+    let caps;
+    await remote.projects(value => { caps = value; });
+    assert.deepEqual(caps, {
+      create: { model: false, thinking: Boolean(supportsInput) },
+      send: { model: Boolean(supportsInput), thinking: false }
+    });
     const choices = { thinking: 'high', model: 'fixture-model' };
     assert.equal((await remote.create({ workspacePath, title: 'Fixture', prompt: 'first', ...choices })).result, 'created');
     assert.equal((await remote.send({
@@ -148,12 +154,12 @@ test('显式 101 daemon 用 thread/start 和改名创建，按需发送首条消
     ['thread/start', { cwd: '/mock/cwd/', ephemeral: false }],
     ['thread/name/set', { threadId: 'fixture-thread', name: args.title }]
   ]);
-  const withPrompt = await adapter.create({ ...args, prompt: 'mock prompt', model: 'fixture-model' });
+  const withPrompt = await adapter.create({ ...args, prompt: 'mock prompt', model: 'fixture-model', thinking: 'high' });
   assert.deepEqual(calls.at(-3), ['thread/start', { cwd: '/mock/cwd/', ephemeral: false, model: 'fixture-model' }]);
   assert.equal(withPrompt.promptDelivery.result, 'accepted');
   assert.equal(withPrompt.promptDelivery.turnId, 'fixture-turn');
   assert.deepEqual(calls.at(-1), ['turn/start', {
-    threadId: 'fixture-thread', clientUserMessageId: withPrompt.promptDelivery.operationId,
+    threadId: 'fixture-thread', clientUserMessageId: withPrompt.promptDelivery.operationId, effort: 'high',
     input: [{ type: 'text', text: '[AGY_BRIDGE_OP:' + withPrompt.promptDelivery.operationId + ']\nmock prompt' }]
   }]);
 });

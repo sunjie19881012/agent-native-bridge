@@ -39,6 +39,14 @@ export function mentionedMembers(text, members, author) {
   return [...tokens];
 }
 
+function canRecheck(room, member) {
+  if (room.state !== 'running' || !member?.sessionId || member.job) return false;
+  if (member.lostJob && member.lostJob.kind !== 'ready') return false;
+  if (member.joining) return true;
+  if (room.phase === 'discussion') return room.backgroundStatus !== 'pending' && !member.handoff;
+  return ['check', 'review', 'approve'].includes(room.phase) && !room.members.some(row => row.job && !row.joining);
+}
+
 function publicRoom(room, viewer, full = false) {
   const owner = !viewer || sameSource(room.owner ?? {}, viewer);
   const member = viewer && room.members.find(row => sameSource(row, viewer));
@@ -53,7 +61,7 @@ function publicRoom(room, viewer, full = false) {
     members: members.map(member => {
       const { id, name, role, target, model, thinking, workspacePath, sessionId, status, error, existing, ready } = member;
       return { id, name, nickname: members.some(other => other !== member && other.target === target) ? name : nicknames[target], role, target, model, thinking, workspacePath, ...(owner && { sessionId }), status, error, existing, ready,
-        joining: member.joining, recallAvailable: canRecall(member), needsSession: !sessionId };
+        joining: member.joining, canRecheck: owner && canRecheck(room, member), recallAvailable: canRecall(member), needsSession: !sessionId };
     }),
     messages: visible };
 }
@@ -164,7 +172,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
   function storeTurn(room, member, job, text, runtime) {
     member.job = null;
     member.status = 'replied';
-    member.seen = job.through;
+    if (job.kind !== 'ready') member.seen = job.through;
     member.error = null;
     member.lostJob = null;
     if (room.completedOperations?.includes(job.operationId)) return;
@@ -179,7 +187,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       }
       member.ready = { model: clean(runtime?.model, 128) || clean(report?.model, 128) || '未报告',
         thinking: clean(runtime?.thinking, 64) || clean(report?.thinking, 64) || '未报告' };
-      member.status = 'ready';
+      member.status = job.resumeStatus ?? 'ready';
       return;
     }
     if (job.kind === 'ready-review') {
@@ -409,8 +417,10 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     const job = { kind, role: member.role, stage: 'ready', round: kind.startsWith('ready') ? 0 : room.round, through: room.sequence, operationId: op(), deadline: clock() + resultDeadlineMs };
     const prompt = promptFor(room, member, job);
     job.prompt = member.target === 'cage-claude' ? prompt : prompt.slice(0, 121_000);
+    if (kind === 'ready' && !member.joining && room.phase === 'discussion') {
+      job.resumeStatus = member.lostJob?.resumeStatus ?? member.status;
+    } else member.trigger = false;
     member.job = job;
-    member.trigger = false;
     member.status = 'thinking';
   }
 
@@ -703,17 +713,17 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         } else for (const member of room.members) prepare(room, member, 'initial');
       } else if (body.action === 'readiness' && canManage(room, viewer) && room.state === 'running') {
         const member = room.members.find(row => row.id === body.memberId);
-        if (!member?.sessionId || member.job || !member.joining && (!['check', 'approve', 'review'].includes(room.phase) || pending(room))) throw conflict('请等候本轮就绪确认');
+        if (!canRecheck(room, member)) throw conflict('请等当前任务完成或处理未收到的回复后再调整');
         const model = clean(body.model, 128);
         const thinking = thinkingLevels.includes(body.thinking) ? body.thinking : '';
-        if ((model || thinking) && !['win-codex', 'win-antigravity'].includes(member.target)) {
+        if ((model || thinking) && (member.existing || !['win-codex', 'win-antigravity'].includes(member.target))) {
           throw bad('此端无法从讨论室修改现有会话设置。可以在客户端调整后重报，或接受当前配置。');
         }
-        if (body.useNative === true) { member.model = undefined; member.thinking = undefined; }
+        if (body.useNative === true || body.replaceSettings === true) { member.model = undefined; member.thinking = undefined; }
         if (model) member.model = model;
         if (thinking) member.thinking = thinking;
         member.ready = null;
-        if (!member.joining) room.phase = 'check';
+        if (!member.joining && room.phase !== 'discussion') room.phase = 'check';
         prepare(room, member, 'ready');
       } else if (['recall', 'recheck'].includes(body.action) && ['running', 'closing'].includes(room.state)) {
         const sender = room.members.find(member => sameSource(member, viewer));

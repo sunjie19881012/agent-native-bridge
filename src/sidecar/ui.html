@@ -379,7 +379,6 @@
       <select id="create-thinking" aria-label="思考强度"></select>
     </div>
     <div class="create-row"><select id="create-model" aria-label="模型"></select></div>
-    <input id="create-model-input" aria-label="模型 ID" placeholder="输入模型 ID（留空沿用默认）" maxlength="128" hidden>
     <div class="create-row">
       <select id="create-workspace" aria-label="项目工作区"></select>
       <input id="create-workspace-input" aria-label="工作区绝对路径" placeholder="输入目标工作区绝对路径" hidden>
@@ -1669,7 +1668,6 @@
   const createTarget = byId('create-target');
   const createThinking = byId('create-thinking');
   const createModel = byId('create-model');
-  const createModelInput = byId('create-model-input');
   const createWorkspace = byId('create-workspace');
   const createPath = byId('create-workspace-input');
   const createTitle = byId('create-title');
@@ -1677,11 +1675,6 @@
   const createSubmit = byId('create-submit');
   const createCancel = byId('create-cancel');
   let requiresPrompt = true;
-  let createCatalog = { supportsModel: false, models: [] };
-  const customModel = '__custom__';
-  const fallbackEfforts = ['low', 'medium', 'high', 'xhigh', 'max'];
-  const createOption = (value, label = value) => Object.assign(el('option', '', label), { value });
-
   function updateCreateSubmit() {
     if (creating) return;
     const binds = createPrompt.value.trim() && (desktopSource || hostConversation()
@@ -1694,52 +1687,11 @@
     projectRequest++;
   }
 
-  function selectedCreateModel() {
-    return createModel.value === customModel ? createModelInput.value.trim() : createModel.value;
-  }
-
-  function updateCreateThinking() {
-    const { supportsModel, defaultModel, defaultThinking, models } = createCatalog;
-    createModelInput.hidden = !supportsModel || createModel.value !== customModel;
-    if (!supportsModel) {
-      createThinking.replaceChildren(createOption('', 'DSH 沿用默认'));
-      createThinking.value = '';
-      return;
-    }
-    const selected = selectedCreateModel() || defaultModel;
-    const supported = models.find(model => model.id === selected)?.efforts;
-    const efforts = supported?.length ? supported : fallbackEfforts;
-    const previous = createThinking.value;
-    const label = defaultThinking ? '默认强度 (' + defaultThinking + ')' : '默认强度';
-    createThinking.replaceChildren(createOption('', label), ...efforts.map(effort => createOption(effort)));
-    createThinking.value = efforts.includes(previous) ? previous : '';
-  }
-
-  function showCreateModels(result, target) {
-    const supportsModel = result?.supportsModel ?? !target.endsWith('-dsh');
-    createCatalog = { supportsModel, defaultModel: result?.defaultModel, defaultThinking: result?.defaultThinking,
-      models: result?.models ?? [] };
-    createModel.disabled = createThinking.disabled = !supportsModel;
-    if (supportsModel) {
-      const label = createCatalog.defaultModel ? '默认模型 (' + createCatalog.defaultModel + ')' : '默认模型';
-      const options = createCatalog.models.filter(model => model.id !== customModel).map(({ id, label }) =>
-        createOption(id, label && label !== id ? label + ' (' + id + ')' : id));
-      createModel.replaceChildren(createOption('', label), ...options, createOption(customModel, '手动输入模型…'));
-    } else {
-      createModel.replaceChildren(createOption('', '沿用 DSH 默认模型'));
-    }
-    createModel.value = '';
-    updateCreateThinking();
-  }
-
   async function loadProjects() {
     const target = createTarget.value;
     updateCreateSubmit();
     const requestId = ++projectRequest;
-    createModel.disabled = createThinking.disabled = true;
-    createModelInput.hidden = true;
-    createModelInput.value = createThinking.value = '';
-    createModel.replaceChildren(createOption('', '正在读取模型…'));
+    modelPicker(createModel, createThinking, target, null, {}, '正在读取模型…');
     createPath.value = '';
     createPath.hidden = true;
     createWorkspace.hidden = false;
@@ -1751,7 +1703,7 @@
     if (requestId !== projectRequest) return;
     const projects = result?.projects ?? [];
     requiresPrompt = result?.requiresPrompt ?? !target.endsWith('-dsh');
-    showCreateModels(result, target);
+    modelPicker(createModel, createThinking, target, result);
     createWorkspace.replaceChildren(...projects.map(({ path, label }) => {
       const option = el('option', '', label && label !== path ? label + ' · ' + path : path);
       option.value = path;
@@ -1775,8 +1727,6 @@
   };
   createTarget.addEventListener('change', loadProjects);
   createPrompt.addEventListener('input', updateCreateSubmit);
-  createModel.addEventListener('change', updateCreateThinking);
-  createModelInput.addEventListener('input', updateCreateThinking);
   createCancel.onclick = closeCreatePanel;
   createSubmit.onclick = async () => {
     if (creating || createSubmit.disabled) return;
@@ -1787,11 +1737,11 @@
     if (desktopMode && !desktopSource) return feedback('尚未关联来源会话，请重新打开指挥中心');
     const cageSessionId = prompt.trim() && target !== 'cage-claude' ? cageConversation : null;
     const thinking = createThinking.disabled ? '' : createThinking.value;
-    const model = createCatalog.supportsModel ? selectedCreateModel() : '';
+    const model = createModel.disabled ? '' : createModel.value;
     if (!workspacePath) return feedback('请选择或填写目标端的工作区绝对路径');
     if (requiresPrompt && !prompt.trim()) return feedback('该端新建会话需要填写首条消息');
     const inputs = [createTarget, createWorkspace, createPath, createTitle, createPrompt, createThinking,
-      createModel, createModelInput, createCancel, createSubmit];
+      createModel, createCancel, createSubmit];
     const disabled = inputs.map(input => input.disabled);
     creating = true;
     inputs.forEach(input => { input.disabled = true; });
@@ -1804,8 +1754,7 @@
         ...(thinking && { thinking }), ...(model && { model })
       });
       closeCreatePanel();
-      createTitle.value = createPrompt.value = createPath.value = createThinking.value = createModel.value = createModelInput.value = '';
-      createModelInput.hidden = true;
+      createTitle.value = createPrompt.value = createPath.value = createThinking.value = createModel.value = '';
       update(next.state);
       feedback(next.created.bound ? '已创建并绑定主会话' : cageSessionId || desktopSource && prompt.trim()
         ? '已创建会话，但首条消息未确认送达，未绑定主会话' : '已创建会话');

@@ -204,6 +204,33 @@ function discussionAtRound(round) {
   return { ...native, room, engine: createDiscussions({ ...options, previous: { rooms: [room] } }), options };
 }
 
+test('讨论中调整空闲成员单独重报，不回退轮次、不吞掉点名，也不沿用旧强度', async () => {
+  const { room, engine, finish, calls } = discussionAtRound(4);
+  const member = room.members[1];
+  member.trigger = true;
+  const change = { action: 'readiness', roomId: room.id, memberId: member.id, model: 'next', replaceSettings: true };
+  await assert.rejects(engine.action({ ...change, memberId: 'm2' }), /无法从讨论室/);
+  await engine.action(change);
+  assert.equal(member.model, 'next');
+  assert.equal(member.thinking, undefined);
+  assert.equal(member.trigger, true);
+  await assert.rejects(engine.action(change), /当前任务/);
+  await engine.tick();
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].prompt, /只确认/);
+  await engine.action({ action: 'post', roomId: room.id, message: '@约翰 请保留此消息' });
+  finish('win-codex', 'READY {"model":"next","thinking":"low"}');
+  await engine.tick();
+  assert.equal(room.phase, 'discussion');
+  assert.equal(room.round, 4);
+  assert.equal(member.seen, 9);
+  assert.equal(member.status, 'replied');
+  assert.deepEqual(member.ready, { model: 'next', thinking: 'low' });
+  await engine.tick();
+  assert.match(calls.filter(call => call.target === member.target).at(-1).prompt, /请保留此消息/);
+  await engine.close();
+});
+
 test('讨论设置只允许看板修改，校验整批操作并拒绝旧窗口覆盖', async () => {
   const { room, engine, calls } = discussionAtRound(5);
   const edit = { action: 'configure', roomId: room.id, settingsVersion: 0, maxRounds: 30, maxMessages: 100 };

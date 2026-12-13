@@ -113,6 +113,8 @@ a { color: var(--accent); }
   padding: 12px; background: var(--surface); color: var(--ink); }
 #room-menu, #room-actions { display: none; }
 #room-menu:popover-open, #room-actions:popover-open { display: grid; gap: 5px; }
+#member-menu .grid { grid-template-columns: minmax(0, 1fr); margin-block: 10px; }
+#member-menu select { width: 100%; }
 .float-panel details summary { color: var(--muted); margin-top: 8px; }
 .float-panel pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 #minutes-drawer { position: fixed; inset: 0 0 0 auto; width: min(430px, 100vw); max-height: 100%; height: 100%;
@@ -471,7 +473,7 @@ mark { background: var(--soft); color: var(--blue); border-radius: 4px; padding:
       <label class="full">会话标题 <input class="title" maxlength="120"></label>
     </section>
     <div class="grid">
-      <label>模型 <input class="model" maxlength="128" placeholder="沿用默认"></label>
+      <label>模型 <select class="model"></select></label>
       <label>思考强度 <select class="thinking"></select></label>
     </div>
     <div class="row extras">
@@ -492,7 +494,6 @@ const memberStates = { thinking: '思考中', replied: '已回复', waiting: '�
   ready: '已就绪', unanswered: '未回应', offline: '会话离线', pending_start: '等待开始', not_joined: '未加入' };
 const labels = { 'win-codex': '约翰', '101-codex': '马克', 'win-dsh': '大肥鱼', '101-dsh': '小肥鱼',
   'cage-claude': '克小姐', 'win-antigravity': '吉米尼' };
-const levels = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 const headers = { 'Content-Type': 'application/json', 'X-Sidecar-Token': dashboardToken };
 const status = (message, id = 'status') => { $(id).textContent = readableError(message); };
 let room;
@@ -689,28 +690,37 @@ function memberActions(member, value) {
   if (member.joining && member.ready && value.state === 'running') {
     actions.append(button('确认加入', () => act('confirm-join')));
   }
-  if (value.state === 'running' && (member.joining || ['check', 'review', 'approve'].includes(value.phase)) && member.sessionId
-      && ['ready', 'replied', 'unanswered'].includes(member.status)) {
-    if (!member.existing && ['win-codex', 'win-antigravity'].includes(member.target)) {
-      const fields = node('div', undefined, 'grid');
-      const model = node('input');
-      model.value = member.model ?? '';
-      model.placeholder = '沿用默认';
-      model.maxLength = 128;
-      const effort = node('select');
-      effort.append(option('', '沿用默认'), ...levels.map(level => option(level)));
-      effort.value = member.thinking ?? '';
-      const modelLabel = node('label', '模型');
-      const effortLabel = node('label', '思考强度');
-      modelLabel.append(model);
-      effortLabel.append(effort);
-      fields.append(modelLabel, effortLabel);
-      menu.append(fields);
-      actions.append(button('调整并重报', () => act('readiness', { model: model.value.trim() || undefined, thinking: effort.value || undefined })));
+  if (member.sessionId && ['running', 'paused'].includes(value.state)) {
+    const fields = node('div', undefined, 'grid');
+    const model = node('select');
+    const effort = node('select');
+    const modelLabel = node('label', '模型');
+    const effortLabel = node('label', '思考强度');
+    modelLabel.append(model);
+    effortLabel.append(effort);
+    fields.append(modelLabel, effortLabel);
+    menu.append(fields);
+    const current = member.ready ?? member;
+    if (!member.canRecheck) {
+      const reason = value.state === 'paused' ? '继续讨论后可调整' : member.recallAvailable
+        ? '请先处理未收到的回复' : '请等待当前任务完成';
+      modelPicker(model, effort, member.target, null, current, reason);
+    } else if (!member.existing && ['win-codex', 'win-antigravity'].includes(member.target)) {
+      const apply = button('调整并重报', () => act('readiness', {
+        model: model.value || undefined, thinking: effort.disabled ? undefined : effort.value || undefined,
+        replaceSettings: true
+      }));
+      actions.append(apply);
+      apply.disabled = true;
+      modelPicker(model, effort, member.target, null, current, '正在读取…');
+      void catalog(member.target, member.sessionId).then(data => {
+        modelPicker(model, effort, member.target, data, current);
+        apply.disabled = model.disabled && effort.disabled;
+      }).catch(() => modelPicker(model, effort, member.target, null, current));
     } else {
-      menu.append(node('p', '沿用原会话的模型与思考强度。', 'muted'));
+      modelPicker(model, effort, member.target, null, current, member.existing ? '沿用原会话设置' : '');
     }
-    actions.append(button('沿用当前设置并重报', () => act('readiness', { useNative: true })));
+    if (member.canRecheck) actions.append(button('沿用当前设置并重报', () => act('readiness', { useNative: true })));
   }
   if (actions.childElementCount) menu.append(actions);
   const diagnostic = node('details');
@@ -1073,14 +1083,14 @@ $('post').addEventListener('submit', async event => {
   finally { submit.disabled = false; }
 });
 
-async function catalog(target) {
-  if (!catalogs.has(target)) {
-    catalogs.set(target, api('/api/projects?target=' + encodeURIComponent(target)).catch(error => {
-      catalogs.delete(target);
-      throw error;
-    }));
+async function catalog(target, sessionId) {
+  const url = '/api/projects?target=' + encodeURIComponent(target)
+    + (sessionId && target === 'win-antigravity' ? '&sessionId=' + encodeURIComponent(sessionId) : '');
+  if (!catalogs.has(url)) {
+    catalogs.set(url, api(url).finally(() => catalogs.delete(url)));
   }
-  return catalogs.get(target);
+  const data = await catalogs.get(url);
+  return { ...data, inputs: sessionId ? data.capabilities?.send : data.capabilities?.create };
 }
 function field(tag, name, label) {
   const wrap = node('label', label);
@@ -1097,44 +1107,41 @@ function addMember(role = 'participant', initialTarget, initialSession, containe
   const [roleLabel, roleSelect] = field('select', 'role', '角色');
   const [targetLabel, target] = field('select', 'target', '目标端');
   const [projectLabel, project] = field('input', 'workspacePath', '工作区');
-  const [modelLabel, model] = field('input', 'model', '模型');
+  const [modelLabel, model] = field('select', 'model', '模型');
   const [thinkingLabel, thinking] = field('select', 'thinking', '思考强度');
   const projects = node('datalist');
   projects.id = 'projects-' + crypto.randomUUID();
   project.setAttribute('list', projects.id);
   name.required = project.required = true;
   name.maxLength = 48;
-  model.maxLength = 128;
   for (const [value, label] of Object.entries(roleNames)) {
     if (value !== 'owner' && !(inviting && value === 'host')) roleSelect.append(option(value, label));
   }
   roleSelect.value = role;
   target.replaceChildren(...localDiscussionTargets.map(value => option(value, value)));
   if (initialTarget) target.value = initialTarget;
-  thinking.replaceChildren(option('', '沿用默认'), ...levels.map(level => option(level)));
   const remove = button('移除', () => row.remove());
   row.append(nameLabel, roleLabel, targetLabel, projectLabel, modelLabel, thinkingLabel, projects, remove);
   container.append(row);
+  let request = 0;
   async function loadDefaults() {
     const chosen = target.value;
-    const nativeOnly = chosen === 'win-dsh';
-    model.disabled = thinking.disabled = nativeOnly;
-    model.value = thinking.value = project.value = '';
+    const version = ++request;
+    modelPicker(model, thinking, chosen, null, {}, '正在读取…');
+    project.value = '';
     projects.replaceChildren();
     name.value = labels[chosen] ?? chosen;
-    const observed = sessions().find(item => item.target === chosen && item.runtime?.model)?.runtime;
     try {
       const defaults = await catalog(chosen);
-      if (target.value !== chosen || mode.value === 'existing') return;
+      if (request !== version) return;
       projects.replaceChildren(...defaults.projects.map(item => option(item.path, item.label)));
       project.value ||= defaults.projects.length === 1 ? defaults.projects[0].path : '';
-      if (!model.value) {
-        model.placeholder = defaults.defaultModel || observed?.model || '沿用原生默认';
-        if (!nativeOnly) model.value = defaults.defaultModel ?? '';
-      }
-      if (!thinking.value && !nativeOnly) thinking.value = defaults.defaultThinking ?? '';
-      thinking.title = nativeOnly ? (observed?.thinking ?? '沿用原生会话设置') : '';
-    } catch (error) { status(error.message, inviting ? 'settings-status' : 'create-status'); }
+      modelPicker(model, thinking, chosen, defaults);
+    } catch (error) {
+      if (request !== version) return;
+      modelPicker(model, thinking, chosen, null);
+      status(error.message, inviting ? 'settings-status' : 'create-status');
+    }
   }
   const [modeLabel, mode] = field('select', '', '主持会话');
   modeLabel.className = 'full';
@@ -1166,11 +1173,9 @@ function addMember(role = 'participant', initialTarget, initialSession, containe
       target.value = selection.target;
       project.value = selection.workspacePath;
       name.value ||= labels[selection.target] ?? selection.target;
-      model.value = selection.runtime?.model ?? '';
-      model.placeholder = '沿用原会话';
-      thinking.value = levels.includes(selection.runtime?.thinking) ? selection.runtime.thinking : '';
-      thinking.options[0].textContent = '沿用原会话';
     }
+    request++;
+    modelPicker(model, thinking, target.value, null, selection?.runtime, '沿用原会话设置');
     row.dataset.existingSession = selection?.sessionId ?? '';
     renderPicker();
     showCapability(target.value);
@@ -1186,7 +1191,6 @@ function addMember(role = 'participant', initialTarget, initialSession, containe
       updateExisting();
     } else {
       delete row.dataset.existingSession;
-      thinking.options[0].textContent = '沿用默认';
       showCapability(target.value);
       void loadDefaults();
     }
@@ -1412,7 +1416,6 @@ function addDraft(name, member, tasks) {
   field('extras').hidden = !dispatchRoom;
   field('include-summary').disabled = !dispatchRoom?.summary;
   field('include-attachments').disabled = !dispatchRoom?.attachments?.length;
-  field('thinking').replaceChildren(option('', '沿用默认'), ...levels.map(level => option(level)));
   target.replaceChildren(option('', '请选择目标端'), ...configuredTargets().map(id => option(id, labels[id] + ' · ' + id)));
   target.value = match?.target ?? '';
   workspace.value = match?.workspacePath ?? '';
@@ -1426,9 +1429,16 @@ function addDraft(name, member, tasks) {
     && sessions().find(row => row.target === match.target && row.sessionId === match.sessionId
       && row.workspacePath === match.workspacePath);
   let usingNew;
+  let destinationVersion = 0;
   function updateDestination() {
     const id = usingNew ? target.value : selection?.target;
-    field('model').disabled = field('thinking').disabled = !id?.endsWith('-codex');
+    const version = ++destinationVersion;
+    const runtime = usingNew ? undefined : selection?.runtime;
+    const show = (data, reason) => {
+      if (version === destinationVersion) modelPicker(field('model'), field('thinking'), id, data, runtime, reason);
+    };
+    show(null, id ? '正在读取…' : '请先选择目标端');
+    if (id) void catalog(id, usingNew ? undefined : selection.sessionId).then(data => show(data)).catch(() => show(null));
     back.disabled = !host?.sessionId || (!usingNew && id === host.target && selection?.sessionId === host.sessionId);
     if (back.disabled) back.checked = false;
     field('destination').textContent = id ? (usingNew ? '新建 · ' : '已有 · ') + id

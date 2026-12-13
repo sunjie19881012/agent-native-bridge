@@ -211,7 +211,7 @@ export class RemoteCodex {
           const ack = await client.request(steer ? 'turn/steer' : 'turn/start', {
             threadId: sessionId, clientUserMessageId: operationId,
             input: [{ type: 'text', text: '[AGY_BRIDGE_OP:' + operationId + ']\n' + prompt }],
-            ...(steer && { expectedTurnId })
+            ...(steer ? { expectedTurnId } : { ...(model && { model }), ...(thinking && { effort: thinking }) })
           });
           const turnId = steer ? ack?.turnId ?? ack?.turn?.id : ack?.turn?.id;
           if (typeof turnId !== 'string' || !turnId || (steer && turnId !== expectedTurnId)) return unknownOutcome(operationId);
@@ -244,8 +244,8 @@ export class RemoteCodex {
     }
   }
 
-  async projects() {
-    return this.desktop ? this.desktop.projects() : [];
+  async projects(onCapabilities) {
+    return this.desktop ? this.desktop.projects(onCapabilities) : [];
   }
 
   async models() {
@@ -285,7 +285,7 @@ export class RemoteCodex {
           const operationId = randomUUID();
           try {
             const ack = await client.request('turn/start', {
-              threadId: thread.id, clientUserMessageId: operationId,
+              threadId: thread.id, clientUserMessageId: operationId, ...(thinking && { effort: thinking }),
               input: [{ type: 'text', text: '[AGY_BRIDGE_OP:' + operationId + ']\n' + prompt }]
             });
             created.promptDelivery = typeof ack?.turn?.id === 'string' && ack.turn.id

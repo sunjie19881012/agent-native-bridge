@@ -8,6 +8,8 @@ import { formatConversation, publicMessage, redact } from '../shared/conversatio
 import { workspaceProjects } from '../shared/creation.mjs';
 
 const target = 'win-antigravity';
+const sessionTimeout = { timeoutMs: 60_000 };
+const optionValues = option => option?.options?.flatMap(entry => entry.options ?? [entry]) ?? [];
 const executionUpdates = new Set(['tool_call', 'tool_call_update', 'plan']);
 const notStarted = 'antigravity_start_unconfirmed';
 
@@ -44,6 +46,9 @@ export class AntigravityAcp {
     Object.assign(this, { program, catalog, cli, open, clock, timers, startTimeoutMs });
     this.rows = new Map();
     this.operations = new Set();
+    this.readingOptions = new Map();
+    this.catalogCache = new Map();
+    this.modelEfforts = new Map();
   }
 
   async connection() {
@@ -70,6 +75,10 @@ export class AntigravityAcp {
     const row = this.rows.get(params?.sessionId);
     if (method === 'session/update') {
       const update = params.update;
+      if (row && update?.sessionUpdate === 'config_option_update' && Array.isArray(update.configOptions)) {
+        this.setOptions(row, update.configOptions);
+        return;
+      }
       if (!row?.prompt || row.prompt.finished || !update) return;
       const chunk = ['agent_message_chunk', 'agent_thought_chunk'].includes(update.sessionUpdate)
         && update.content?.type === 'text' && Boolean(update.content.text?.trim());
@@ -170,25 +179,85 @@ export class AntigravityAcp {
     return row.options?.find(item => item?.type === 'select' && (item.category === category || item.id === category));
   }
 
+  effortOption(row) {
+    return this.sessionOption(row, 'thought_level') ?? this.sessionOption(row, 'reasoning');
+  }
+
+  setOptions(row, options) {
+    row.options = options;
+    const id = this.sessionOption(row, 'model')?.currentValue;
+    if (id) this.modelEfforts.set(id, optionValues(this.effortOption(row)).map(item => item.value));
+  }
+
+  // A cold panel may reuse an idle CLI record for discovery. Never create a
+  // conversation, change configuration or send a prompt just to open a menu.
+  async inspectOptions(record) {
+    if (!record?.workspacePath || record.state !== 'idle') return;
+    let client;
+    try {
+      client = await this.open(this.program, message => {
+        if (message.id != null) client?.reject(message.id);
+      }, () => {});
+      if (!client.load) return;
+      const reply = await client.request('session/load',
+        { sessionId: record.sessionId, cwd: record.workspacePath, mcpServers: [] }, { timeoutMs: 30_000 });
+      return reply.configOptions;
+    } finally { client?.close(); }
+  }
+
+  async models(sessionId) {
+    const row = sessionId && this.rows.get(sessionId);
+    let options = row?.options ?? (!sessionId ? this.defaults : undefined);
+    if (!options?.length && this.cli) {
+      const record = sessionId ? this.cli.summary(sessionId)
+        : this.cli.list().find(item => item.state === 'idle' && item.cli?.stepCount === 0);
+      if (record) {
+        const key = record.sessionId;
+        const cached = this.catalogCache.get(key);
+        if (cached && cached.updatedAt === record.updatedAt && cached.until > this.clock()) {
+          options = cached.options;
+        } else {
+          if (!this.readingOptions.has(key)) {
+            this.readingOptions.set(key, this.inspectOptions(record).finally(() => this.readingOptions.delete(key)));
+          }
+          options = await this.readingOptions.get(key);
+          if (options?.length) {
+            if (this.catalogCache.size >= 32) this.catalogCache.delete(this.catalogCache.keys().next().value);
+            this.catalogCache.set(key, { options, updatedAt: record.updatedAt, until: this.clock() + 300_000 });
+          }
+        }
+      }
+    }
+    const source = {};
+    this.setOptions(source, options);
+    const model = this.sessionOption(source, 'model');
+    return {
+      defaultModel: model?.currentValue, defaultThinking: this.effortOption(source)?.currentValue,
+      models: optionValues(model).map(({ value, name }) => ({
+        id: value, label: name, efforts: this.modelEfforts.get(value) ?? []
+      }))
+    };
+  }
+
   async applyOptions(client, row, model, thinking) {
     if (!model && !thinking) return true;
     const update = async (option, value) => {
-      if (!option || !option.options?.flatMap(item => item.options ?? [item]).some(item => item.value === value)) return false;
+      if (!option || !optionValues(option).some(item => item.value === value)) return false;
       if (option.currentValue === value) return true;
       try {
         const response = await client.request('session/set_config_option', { sessionId: row.sessionId, configId: option.id, value });
-        row.options = response.configOptions ?? row.options;
+        this.setOptions(row, response.configOptions ?? row.options);
         return row.options.some(item => item.id === option.id && item.currentValue === value);
       } catch { return false; }
     };
     const modelOption = this.sessionOption(row, 'model');
-    const effortOption = this.sessionOption(row, 'thought_level') ?? this.sessionOption(row, 'reasoning');
+    const effortOption = this.effortOption(row);
     if (thinking && !effortOption) {
       const base = (model ?? modelOption?.currentValue)?.replace(/-(?:minimal|low|medium|high|xhigh|max|ultra)$/, '');
       return Boolean(base) && update(modelOption, base + '-' + thinking);
     }
     if (model && !await update(modelOption, model)) return false;
-    return !thinking || update(this.sessionOption(row, 'thought_level') ?? this.sessionOption(row, 'reasoning'), thinking);
+    return !thinking || update(this.effortOption(row), thinking);
   }
 
   async create({ workspacePath, title, prompt, model, thinking, operationId = randomUUID() }) {
@@ -196,7 +265,7 @@ export class AntigravityAcp {
     const client = await this.connection().catch(() => null);
     if (!client) return notSent('antigravity_acp_unavailable');
     let reply;
-    try { reply = await client.request('session/new', { cwd: workspacePath, mcpServers: [] }); }
+    try { reply = await client.request('session/new', { cwd: workspacePath, mcpServers: [] }, sessionTimeout); }
     catch (error) {
       return error.code === 'NATIVE_REJECTED' ? notSent('antigravity_acp_unavailable')
         : { result: 'unknown', reason: 'antigravity_creation_unconfirmed' };
@@ -205,7 +274,8 @@ export class AntigravityAcp {
     const row = this.newRow(reply.sessionId, workspacePath, title);
     row.createdInCli = true;
     row.loading = Promise.resolve();
-    row.options = reply.configOptions;
+    this.setOptions(row, reply.configOptions);
+    this.defaults = structuredClone(row.options);
     const applied = await this.applyOptions(client, row, model, thinking);
     return { result: 'created', sessionId: row.sessionId, workspacePath, title, ...(prompt && {
       promptDelivery: applied ? this.startPrompt(client, row, prompt, operationId) : notSent('model_unsupported')
@@ -240,8 +310,8 @@ export class AntigravityAcp {
     const row = this.rows.get(sessionId) ?? this.newRow(sessionId, descriptor.workspacePath, descriptor.title);
     if (!row.loading) {
       if (!client.load) return notSent('antigravity_session_read_only');
-      row.loading = client.request('session/load', { sessionId, cwd: row.workspacePath, mcpServers: [] }).then(reply => {
-        row.options = reply.configOptions;
+      row.loading = client.request('session/load', { sessionId, cwd: row.workspacePath, mcpServers: [] }, sessionTimeout).then(reply => {
+        this.setOptions(row, reply.configOptions);
       }).catch(error => {
         row.loading = null;
         throw error;
@@ -264,7 +334,7 @@ export class AntigravityAcp {
     if (user) row.messages.push(user);
     row.latestTurn = { id, status: 'queued' };
     const model = this.sessionOption(row, 'model')?.currentValue;
-    const thinking = (this.sessionOption(row, 'thought_level') ?? this.sessionOption(row, 'reasoning'))?.currentValue
+    const thinking = this.effortOption(row)?.currentValue
       ?? /-(minimal|low|medium|high|xhigh|max|ultra)$/.exec(model ?? '')?.[1];
     row.runtime = { stage: '等待 Antigravity 开始', ...(model && { model }), ...(thinking && { thinking }) };
     row.state = 'pending_start';

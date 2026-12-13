@@ -6,6 +6,61 @@ const agentProfiles = {
 const validPanelId = value => typeof value === 'string' && value.length === 36
   && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value);
 
+// Each panel uses the same native catalog. A missing catalog never implies
+// that all effort levels are supported.
+function modelPicker(model, thinking, target, catalog, runtime = {}, reason = '') {
+  const option = (value, text = value) => Object.assign(document.createElement('option'), { value, textContent: text });
+  const actual = value => value && value !== '未报告' ? value : '';
+  const models = catalog?.models ?? [];
+  const current = actual(runtime?.model) || catalog?.defaultModel;
+  const currentEffort = actual(runtime?.thinking) || (current === catalog?.defaultModel ? catalog?.defaultThinking : '');
+  const native = target?.endsWith('-dsh') ? 'DSH 仅支持原生设置' : target === 'cage-claude' ? '请在 Cage 中调整' : '';
+  const unavailable = native || reason || (!models.length || catalog?.supportsModel === false ? '未取得模型列表，沿用原生设置' : '');
+  const disabled = (field, value, message) => {
+    const text = value ? value + ' · ' + message : message;
+    field.replaceChildren(option('', text));
+    field.value = '';
+    field.title = text;
+    field.disabled = true;
+  };
+  model.onchange = null;
+  if (unavailable) {
+    disabled(model, current, unavailable);
+    disabled(thinking, currentEffort, unavailable);
+    return;
+  }
+  const inputs = catalog.inputs ?? catalog.capabilities?.create;
+  const selected = models.find(item => item.id === current);
+  model.disabled = false;
+  model.title = '';
+  model.replaceChildren(option('', current && !selected ? '沿用当前模型 (' + current + ')' : '沿用原生设置'),
+    ...models.map(item => option(item.id, item.label || item.id)));
+  model.value = selected?.id ?? '';
+  model.onchange = () => {
+    const choice = models.find(item => item.id === model.value);
+    const efforts = choice?.efforts ?? [];
+    const initial = (choice?.id ?? current) === current ? currentEffort : '';
+    if (inputs?.thinking === false) {
+      disabled(thinking, initial, '当前接口不支持调整强度');
+      return;
+    }
+    if (!efforts.length) {
+      disabled(thinking, initial, !choice ? '沿用原生设置' : target === 'win-antigravity'
+        ? '该模型尚未回报可选强度' : '客户端未提供可选强度');
+      return;
+    }
+    thinking.disabled = false;
+    thinking.title = '';
+    thinking.replaceChildren(option('', '沿用原生设置'), ...efforts.map(value => option(value)));
+    thinking.value = efforts.includes(initial) ? initial : '';
+  };
+  model.onchange();
+  if (inputs?.model === false) {
+    disabled(model, selected?.label || current, '当前接口不支持切换模型');
+    model.onchange = null;
+  }
+}
+
 // Both pages receive the host identity directly. Never infer it from the latest dispatch.
 function watchPanelSource(embed, onSource) {
   if (embed === 'dsh' || embed === '101-dsh') {

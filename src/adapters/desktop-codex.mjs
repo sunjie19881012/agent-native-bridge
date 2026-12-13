@@ -268,12 +268,19 @@ export class DesktopCodex {
     return catalog.projects.filter(project => localThread(project) && workspaceKey(this.target, project?.path));
   }
 
-  async projects() {
-    return this.withPipe(async client => (await this.localProjects(client))
-      .filter(project => typeof project.projectId === 'string' && project.projectId)
-      .map(({ projectId, path, label, name }) => ({
-        projectId, path, label: [label, name].find(value => typeof value === 'string' && value.trim()) ?? workspaceLabel(path)
-      })));
+  async projects(onCapabilities) {
+    return this.withPipe(async client => {
+      const inputs = tool => ({
+        model: Boolean(client.supportsInput?.(tool, 'model')),
+        thinking: Boolean(client.supportsInput?.(tool, 'thinking'))
+      });
+      onCapabilities?.({ create: inputs('create_thread'), send: inputs('send_message_to_thread') });
+      return (await this.localProjects(client))
+        .filter(project => typeof project.projectId === 'string' && project.projectId)
+        .map(({ projectId, path, label, name }) => ({
+          projectId, path, label: [label, name].find(value => typeof value === 'string' && value.trim()) ?? workspaceLabel(path)
+        }));
+    });
   }
 
   async create({ workspacePath, title, prompt, thinking, model }) {

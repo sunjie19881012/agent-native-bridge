@@ -89,7 +89,8 @@ async function fixture(t, options = {}) {
       } else if (['turn/start', 'turn/steer'].includes(method)) {
         const steer = method === 'turn/steer';
         assert.deepEqual(Object.keys(params).sort(), [
-          'clientUserMessageId', 'input', 'threadId', ...(steer ? ['expectedTurnId'] : [])
+          'clientUserMessageId', 'input', 'threadId', ...(steer ? ['expectedTurnId'] : []),
+          ...(options.overrides ? ['model', 'effort'] : [])
         ].sort());
         if (steer) assert.equal(params.expectedTurnId, turnId);
         views.turns = [{ id: turnId, status: 'inProgress' }];
@@ -189,6 +190,14 @@ test('101 显式 B 路心跳在单条 SSH 中只读加载会话与一轮摘要�
   ]);
   assert.equal(result.sessions[0].latestTurn.id, turnId);
   assert.deepEqual(f.writes(), []);
+});
+
+test('101 daemon 已有会话按 turn/start 的 model 和 effort 切换', async t => {
+  const f = await fixture(t, { overrides: true });
+  const result = await f.adapter.send({ ...input, model: 'fixture-model', thinking: 'high' });
+  assert.equal(result.result, 'accepted');
+  assert.equal(f.writes()[0].params.model, 'fixture-model');
+  assert.equal(f.writes()[0].params.effort, 'high');
 });
 
 test('101 turn/start 收到原生 turn.id 后关闭短连接，另开连接读回公开历史', { timeout: 8000 }, async t => {

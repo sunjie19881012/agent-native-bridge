@@ -242,6 +242,33 @@ test('工作区接口只接受已配置目标，探测失败从监控与目录�
   });
 });
 
+test('吉米尼按会话读取真实模型，讨论派单透传模型和思考强度', async t => {
+  const agy = 'win-antigravity';
+  let sent;
+  const f = await fixture(t, {}, agy, { mode: 'standalone', adapterMethods: { [agy]: {
+    async models(id) {
+      assert.equal(id, 'fixture-session');
+      return { defaultModel: 'neon', defaultThinking: 'high', models: [
+        { id: 'neon', label: 'Neon', efforts: ['low', 'high'] }
+      ] };
+    },
+    async send() { throw Error('unexpected'); },
+    async create(input) {
+      sent = input;
+      return { result: 'created', sessionId: 'fixture-new', promptDelivery: { result: 'accepted' } };
+    }
+  } } });
+  const catalog = (await f.request('GET', '/api/projects?target=' + agy + '&sessionId=fixture-session')).body;
+  assert.equal(catalog.requiresPrompt, false);
+  assert.equal(catalog.supportsModel, true);
+  assert.deepEqual(catalog.models[0].efforts, ['low', 'high']);
+  const result = await f.request('POST', '/api/discussions', { action: 'dispatch', target: agy,
+    title: '测试', operationId: 'fixture-dispatch', prompt: '测试', workspacePath: 'E:\\fixture', model: 'neon', thinking: 'low' });
+  assert.equal(result.status, 200);
+  assert.equal(sent.model, 'neon');
+  assert.equal(sent.thinking, 'low');
+});
+
 test('侧栏新建校验输入，标题自动生成，按首轮回执记录跟踪，优先绑定表单对话', async t => {
   const dsh = '101-dsh';
   const calls = [];
@@ -919,7 +946,7 @@ async function panelFixture(snapshot, conversationId, { systemDark = false, cach
   const html = pages.dashboard;
   const ids = ['views','view-list','view-title','album','filters','filter','session-info','group-mode','board','sync-status', 'synced', 'usage', 'refresh', 'pause', 'reset-cage-quota', 'notifications', 'theme-toggle', 'current-only',
     'target-tabs', 'controller', 'outside-approvals', 'feedback', 'targets', 'search', 'clear-search', 'new-session', 'create-panel',
-    'create-target', 'create-thinking', 'create-model', 'create-model-input', 'create-workspace', 'create-workspace-input', 'create-title', 'create-prompt',
+    'create-target', 'create-thinking', 'create-model', 'create-workspace', 'create-workspace-input', 'create-title', 'create-prompt',
     'create-submit', 'create-cancel', 'desktop-source', 'direct-message'];
   const nodes = new Map(ids.map(id => [id, testNode(id)]));
   const get = id => id.startsWith('icon-') ? { content: { cloneNode: () => testNode('svg') } } : nodes.get(id);
@@ -1681,10 +1708,10 @@ test('侧栏新建表单默认选中当前端，切端更新工作区与思考�
   assert.match(get('feedback').textContent, /首条消息/);
   assert.equal(f.requests.filter(([route]) => route === '/api/create').length, 0);
   get('create-prompt').value = 'Fixture first line';
-  get('create-thinking').value = 'high';
+  assert.equal(get('create-thinking').disabled, true);
   await get('create-submit').onclick();
   assert.deepEqual(JSON.parse(f.requests.at(-1)[1].body), {
-    target: codex, workspacePath: '/fixture/repo', prompt: 'Fixture first line', thinking: 'high'
+    target: codex, workspacePath: '/fixture/repo', prompt: 'Fixture first line'
   });
   assert.equal(get('create-panel').hidden, false);
   assert.equal(get('create-prompt').value, 'Fixture first line');
@@ -1693,9 +1720,9 @@ test('侧栏新建表单默认选中当前端，切端更新工作区与思考�
   get('create-target').value = dsh;
   await get('create-target').events.change();
   assert.equal(get('create-thinking').disabled, true);
-  assert.equal(get('create-thinking').children[0].textContent, 'DSH 沿用默认');
+  assert.equal(get('create-thinking').children[0].textContent, 'DSH 仅支持原生设置');
   assert.equal(get('create-model').disabled, true);
-  assert.equal(get('create-model').children[0].textContent, '沿用 DSH 默认模型');
+  assert.equal(get('create-model').children[0].textContent, 'DSH 仅支持原生设置');
   assert.equal(get('create-workspace-input').hidden, false);
   get('create-workspace-input').value = '/fixture/dsh';
   get('create-prompt').value = '';
@@ -1805,7 +1832,21 @@ test('额度为空时 Claude 和 AGY 格保留独立的悬停原因', async () =
   ]);
 });
 
-test('新建面板联动模型和思考强度，可手动输入，默认值省略且失败保留选择', async () => {
+test('桌面新建与已有会话支持的字段不同时，按新建接口置灰并解释', async () => {
+  const snapshot = { prefs: { sessions: {} }, targets: { [target]: panelTarget([]) } };
+  const f = await panelFixture(snapshot, 'fixture_chat', { createRoute: () => Response.json({
+    projects: [], supportsModel: true, defaultModel: 'base', defaultThinking: 'high',
+    models: [{ id: 'base', efforts: ['low', 'high'] }],
+    capabilities: { create: { model: false, thinking: true }, send: { model: true, thinking: false } }
+  }) });
+  await f.get('new-session').onclick();
+  assert.equal(f.get('create-model').disabled, true);
+  assert.match(f.get('create-model').title, /不支持切换模型/);
+  assert.equal(f.get('create-thinking').disabled, false);
+  assert.equal(f.get('create-thinking').value, 'high');
+});
+
+test('新建面板只列原生模型和强度，切换不带旧档位，失败保留选择', async () => {
   const target = '101-codex';
   const dsh = '101-dsh';
   const snapshot = { prefs: { sessions: {} }, targets: { [target]: panelTarget([]), [dsh]: panelTarget([]) } };
@@ -1831,20 +1872,20 @@ test('新建面板联动模型和思考强度，可手动输入，默认值省�
   const get = f.get;
   const model = get('create-model');
   const thinking = get('create-thinking');
-  const custom = get('create-model-input');
   const options = node => node.children.map(option => [option.value, option.textContent]);
-  const select = value => { model.value = value; model.events.change(); };
+  const select = value => { model.value = value; model.onchange(); };
   await get('new-session').onclick();
   assert.equal(model.disabled, false);
   assert.deepEqual(options(model), [
-    ['', '默认模型 (fixture-base)'], ['fixture-base', 'fixture-base'],
-    ['fixture-deep', 'Deep fixture (fixture-deep)'], ['__custom__', '手动输入模型…']
+    ['', '沿用原生设置'], ['fixture-base', 'fixture-base'], ['fixture-deep', 'Deep fixture']
   ]);
-  assert.deepEqual(options(thinking), [['', '默认强度 (medium)'], ['low', 'low'], ['medium', 'medium']]);
-  thinking.value = 'medium';
-  select('fixture-deep');
-  assert.deepEqual(options(thinking), [['', '默认强度 (medium)'], ['medium', 'medium'], ['max', 'max']]);
+  assert.equal(model.value, 'fixture-base');
   assert.equal(thinking.value, 'medium');
+  assert.deepEqual(options(thinking), [['', '沿用原生设置'], ['low', 'low'], ['medium', 'medium']]);
+  thinking.value = 'low';
+  select('fixture-deep');
+  assert.deepEqual(options(thinking), [['', '沿用原生设置'], ['medium', 'medium'], ['max', 'max']]);
+  assert.equal(thinking.value, '');
   thinking.value = 'max';
   get('create-prompt').value = 'Fixture first line';
   await get('create-submit').onclick();
@@ -1855,41 +1896,26 @@ test('新建面板联动模型和思考强度，可手动输入，默认值省�
   assert.equal(model.value, 'fixture-deep');
   assert.equal(thinking.value, 'max');
 
-  select('__custom__');
-  assert.equal(custom.hidden, false);
-  assert.equal(thinking.value, '');
+  select('');
+  assert.equal(thinking.disabled, true);
   await get('create-submit').onclick();
   assert.equal(Object.hasOwn(posted.at(-1), 'model'), false);
   assert.equal(Object.hasOwn(posted.at(-1), 'thinking'), false);
-  custom.value = '  fixture-manual  ';
-  custom.events.input();
-  assert.ok(options(thinking).some(([value]) => value === 'max'));
-  await get('create-submit').onclick();
-  assert.equal(posted.at(-1).model, 'fixture-manual');
-  assert.equal(custom.value, '  fixture-manual  ');
 
   get('create-target').value = dsh;
   await get('create-target').events.change();
-  assert.deepEqual(options(model), [['', '沿用 DSH 默认模型']]);
-  assert.deepEqual(options(thinking), [['', 'DSH 沿用默认']]);
+  assert.deepEqual(options(model), [['', 'DSH 仅支持原生设置']]);
+  assert.deepEqual(options(thinking), [['', 'DSH 仅支持原生设置']]);
   assert.ok(model.disabled && thinking.disabled);
-  assert.ok(custom.hidden);
-  assert.equal(custom.value, '');
 
   get('create-target').value = target;
   await get('create-target').events.change();
-  assert.equal(model.value, '');
-  assert.equal(thinking.value, '');
-  select('__custom__');
-  custom.value = 'fixture-manual';
-  custom.events.input();
-  thinking.value = 'max';
   createSucceeds = true;
   await get('create-submit').onclick();
-  assert.equal(posted.at(-1).model, 'fixture-manual');
-  assert.equal(posted.at(-1).thinking, 'max');
+  assert.equal(posted.at(-1).model, 'fixture-base');
+  assert.equal(posted.at(-1).thinking, 'medium');
   assert.equal(get('create-panel').hidden, true);
-  assert.deepEqual([model.value, thinking.value, custom.value, custom.hidden], ['', '', '', true]);
+  assert.deepEqual([model.value, thinking.value], ['', '']);
 });
 
 test('侧栏每种请求附上合法的当前对话和项目，切窗即时更新，非法 ID 省略', async () => {
