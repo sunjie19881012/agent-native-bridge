@@ -129,7 +129,18 @@ textarea { resize: vertical; min-height: 72px; width: 100%; }
 .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .grid label { display: grid; gap: 3px; min-width: 0; }
 .full { grid-column: 1/-1; }
-#members-form { display: grid; gap: 7px; margin: 8px 0; }
+#members-form, #invite-list { display: grid; gap: 7px; margin: 8px 0; }
+#settings-dialog { max-width: 590px; padding: 0; }
+#room-settings { padding: 18px; }
+#room-settings h3 { margin: 18px 0 6px; }
+#room-settings footer { position: sticky; bottom: 0; padding: 12px 0; background: var(--surface); border-top: 1px solid var(--line); }
+#settings-status { color: var(--error, #d94848); overflow-wrap: anywhere; }
+.role-setting { display: grid; align-items: center; gap: 10px; padding: 9px 0;
+  border-bottom: 1px solid var(--line); grid-template-columns: auto minmax(0,1fr) minmax(90px, 30%); }
+.role-setting strong, .role-setting small { display: block; overflow-wrap: anywhere; }
+.role-setting select { min-width: 0; width: 100%; }
+#transfer-note { padding: 10px; background: var(--shade); border-radius: 9px; }
+.invite-card { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
 .member-row { border: 1px solid var(--line); border-radius: 8px; padding: 8px; }
 dialog { width: min(710px, calc(100% - 20px)); max-height: 93vh; overflow: auto; color: var(--ink); background: var(--surface);
   border: 1px solid var(--line); border-radius: 14px; padding: 15px; }
@@ -377,6 +388,27 @@ mark { background: var(--soft); color: var(--blue); border-radius: 4px; padding:
   <div class="row"><h2 class="grow" id="minutes-title">主持人纪要</h2><button type="button" data-close="minutes-drawer">关闭</button></div>
   <div id="minutes-content"></div>
 </dialog>
+<dialog id="settings-dialog" aria-labelledby="settings-heading">
+  <form id="room-settings">
+    <div class="row"><h2 class="grow" id="settings-heading">讨论设置</h2><span class="muted" id="settings-progress"></span></div>
+    <div class="grid">
+      <label>最多轮数<input name="maxRounds" type="number" required min="1" max="40"></label>
+      <label>消息上限<input name="maxMessages" type="number" required min="1" max="300"></label>
+    </div>
+    <h3>成员与主持人</h3>
+    <small class="muted">把一位成员设为主持人即可移交。原主持人默认转为主力。</small>
+    <div id="role-list"></div>
+    <p id="transfer-note" hidden></p>
+    <div id="invite-list"></div>
+    <button type="button" id="invite-member">＋ 添加成员</button>
+    <p class="muted" id="invite-note"></p>
+    <footer class="row">
+      <span class="grow" role="alert" id="settings-status"></span>
+      <button type="button" data-close="settings-dialog">取消</button>
+      <button type="submit" class="primary" id="settings-save">保存设置</button>
+    </footer>
+  </form>
+</dialog>
 <dialog id="new-dialog">
   <form id="create">
     <h2>新增讨论</h2>
@@ -457,7 +489,7 @@ const $ = id => document.getElementById(id);
 const roleNames = { host: '主持人', lead: '主力', participant: '参与方', owner: '老板' };
 const roomStates = { running: '讨论中', paused: '已暂停', closing: '正在收尾', finished: '已结束', failed: '收尾失败' };
 const memberStates = { thinking: '思考中', replied: '已回复', waiting: '待 @', failed: '失败', queued: '排队中',
-  ready: '已就绪', unanswered: '未回应', offline: '会话离线', pending_start: '等待开始' };
+  ready: '已就绪', unanswered: '未回应', offline: '会话离线', pending_start: '等待开始', not_joined: '未加入' };
 const labels = { 'win-codex': '约翰', '101-codex': '马克', 'win-dsh': '大肥鱼', '101-dsh': '小肥鱼',
   'cage-claude': '克小姐', 'win-antigravity': '吉米尼' };
 const levels = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
@@ -540,6 +572,7 @@ function readableError(error) {
 
 function chip(text, cls = 'chip') { return node('span', text, cls); }
 function memberBadge(member) {
+  if (member.joining && member.status === 'ready') return chip('待确认加入', 'state-badge warn');
   const kind = member.error === 'cage_receipt_unavailable' ? 'warn'
     : member.error ? 'error' : ['ready', 'replied'].includes(member.status) ? 'ok'
       : ['queued', 'thinking'].includes(member.status) ? 'info' : '';
@@ -653,7 +686,10 @@ function memberActions(member, value) {
     actions.append(recall);
     if (!member.needsSession) actions.append(button('换新会话并邀请', () => act('reinvite')));
   }
-  if (value.state === 'running' && ['check', 'review', 'approve'].includes(value.phase) && member.sessionId
+  if (member.joining && member.ready && value.state === 'running') {
+    actions.append(button('确认加入', () => act('confirm-join')));
+  }
+  if (value.state === 'running' && (member.joining || ['check', 'review', 'approve'].includes(value.phase)) && member.sessionId
       && ['ready', 'replied', 'unanswered'].includes(member.status)) {
     if (!member.existing && ['win-codex', 'win-antigravity'].includes(member.target)) {
       const fields = node('div', undefined, 'grid');
@@ -836,7 +872,8 @@ function renderRoom(value) {
       controls.append(toggle);
     }
     const menu = $('room-actions');
-    menu.replaceChildren(button('结束讨论', () => { menu.hidePopover(); void roomAction('finish'); }));
+    menu.replaceChildren(button('讨论设置', () => { menu.hidePopover(); openSettings(value); }),
+      button('结束讨论', () => { menu.hidePopover(); void roomAction('finish'); }));
     const more = button('⋯', () => openFloating(menu, more));
     more.className = 'ghost small-button';
     more.setAttribute('aria-label', '讨论操作');
@@ -857,9 +894,18 @@ function renderRoom(value) {
     }
     const author = value.members.find(member => member.id === entry.author);
     stream.append(messageRow({ name: author ? displayName(author) : entry.author === 'system' ? '讨论室' : '老板',
-      target: author?.target, role: author?.role ?? (entry.author === 'system' ? 'system' : 'owner'), text: entry.content, time: entry.at,
+      target: author?.target, role: entry.role ?? author?.role ?? (entry.author === 'system' ? 'system' : 'owner'), text: entry.content, time: entry.at,
       kind: entry.kind === 'background' ? '背景摘要' : undefined, attachments: entry.attachments,
       to: (entry.to ?? []).map(id => value.members.find(member => member.id === id)).filter(Boolean).map(member => '@' + displayName(member)) }));
+  }
+  for (const member of value.members.filter(row => row.joining && row.ready && value.state === 'running')) {
+    const card = node('section', undefined, 'phase-card invite-card');
+    const confirm = button('确认加入', () => roomAction('confirm-join', { memberId: member.id }));
+    confirm.className = 'primary small-button';
+    confirm.disabled = value.backgroundStatus === 'pending';
+    card.append(avatar(displayName(member), member.target), node('strong', displayName(member) + ' · ' + roleNames[member.role]),
+      node('span', member.ready.model + ' · ' + member.ready.thinking, 'muted grow'), confirm);
+    stream.append(card);
   }
   stream.scrollTop = stick ? stream.scrollHeight : sameRoom ? scroll : 0;
   const wideHeading = node('h2', '讨论成员  ' + value.members.length, 'wide-only');
@@ -999,8 +1045,9 @@ message.addEventListener('input', () => {
   picker.replaceChildren();
   picker.hidden = !found;
   if (!found) return;
-  const names = room.members.map(displayName);
-  const mentions = room.members.map((member, index) => names.indexOf(names[index]) === names.lastIndexOf(names[index]) ? names[index] : member.name);
+  const joined = room.members.filter(member => !member.joining);
+  const names = joined.map(displayName);
+  const mentions = joined.map((member, index) => names.indexOf(names[index]) === names.lastIndexOf(names[index]) ? names[index] : member.name);
   for (const name of ['All', ...mentions].filter(name =>
     name.toLowerCase().startsWith(found[1].toLowerCase()))) {
     picker.append(button('@' + name, () => {
@@ -1043,7 +1090,8 @@ function field(tag, name, label) {
   return [wrap, input];
 }
 
-function addMember(role = 'participant', initialTarget, initialSession) {
+function addMember(role = 'participant', initialTarget, initialSession, container = $('members-form')) {
+  const inviting = container === $('invite-list');
   const row = node('div', undefined, 'member-row grid');
   const [nameLabel, name] = field('input', 'name', '成员名');
   const [roleLabel, roleSelect] = field('select', 'role', '角色');
@@ -1057,14 +1105,16 @@ function addMember(role = 'participant', initialTarget, initialSession) {
   name.required = project.required = true;
   name.maxLength = 48;
   model.maxLength = 128;
-  for (const [value, label] of Object.entries(roleNames)) if (value !== 'owner') roleSelect.append(option(value, label));
+  for (const [value, label] of Object.entries(roleNames)) {
+    if (value !== 'owner' && !(inviting && value === 'host')) roleSelect.append(option(value, label));
+  }
   roleSelect.value = role;
   target.replaceChildren(...localDiscussionTargets.map(value => option(value, value)));
   if (initialTarget) target.value = initialTarget;
   thinking.replaceChildren(option('', '沿用默认'), ...levels.map(level => option(level)));
   const remove = button('移除', () => row.remove());
   row.append(nameLabel, roleLabel, targetLabel, projectLabel, modelLabel, thinkingLabel, projects, remove);
-  $('members-form').append(row);
+  container.append(row);
   async function loadDefaults() {
     const chosen = target.value;
     const nativeOnly = chosen === 'win-dsh';
@@ -1084,7 +1134,7 @@ function addMember(role = 'participant', initialTarget, initialSession) {
       }
       if (!thinking.value && !nativeOnly) thinking.value = defaults.defaultThinking ?? '';
       thinking.title = nativeOnly ? (observed?.thinking ?? '沿用原生会话设置') : '';
-    } catch (error) { status(error.message, 'create-status'); }
+    } catch (error) { status(error.message, inviting ? 'settings-status' : 'create-status'); }
   }
   const [modeLabel, mode] = field('select', '', '主持会话');
   modeLabel.className = 'full';
@@ -1143,10 +1193,104 @@ function addMember(role = 'participant', initialTarget, initialSession) {
   }
   search.addEventListener('input', renderPicker);
   mode.addEventListener('change', updateMode);
-  roleSelect.addEventListener('change', updateMode);
+  roleSelect.addEventListener('change', () => {
+    if (mode.value === 'existing') updateMode();
+    else modeLabel.hidden = roleSelect.value !== 'host';
+  });
   target.addEventListener('change', () => { showCapability(target.value); void loadDefaults(); });
   if (initialSession) mode.value = 'existing';
   updateMode();
+}
+
+function readMembers(container) {
+  return [...container.children].map(row => {
+    const member = Object.fromEntries([...row.querySelectorAll('input,select')]
+      .filter(field => field.name && !field.disabled && field.value).map(field => [field.name, field.value]));
+    if ('existingSession' in row.dataset) {
+      if (!row.dataset.existingSession) throw new Error('请选择主持人的现有会话');
+      member.existingSessionId = row.dataset.existingSession;
+      for (const name of ['target', 'workspacePath']) member[name] = row.querySelector('[name=' + name + ']').value;
+    }
+    return member;
+  });
+}
+
+function openSettings(value) {
+  const form = $('room-settings');
+  const current = value.members.find(row => row.role === 'host');
+  const selects = new Map();
+  const save = $('settings-save');
+  const invites = $('invite-list');
+  const note = $('transfer-note');
+  $('settings-progress').textContent = '第 ' + value.round + ' 轮 · 已有 ' + value.messages.length + ' 条消息';
+  form.elements.maxRounds.min = value.round;
+  form.elements.maxRounds.value = value.maxRounds;
+  form.elements.maxMessages.min = Math.max(1, value.messages.length);
+  form.elements.maxMessages.value = value.maxMessages;
+  $('role-list').replaceChildren();
+  invites.replaceChildren();
+  status('', 'settings-status');
+  function selectHost(next) {
+    for (const [member, select] of selects) {
+      if (member !== next && select.value === 'host') select.value = 'lead';
+      select.disabled = member === next;
+    }
+    note.hidden = next === current;
+    note.textContent = displayName(current) + ' → ' + displayName(next) + '。新主持人将接收讨论记录，负责后续追问和纪要。';
+    save.textContent = note.hidden ? '保存设置' : '保存并移交';
+  }
+  for (const member of value.members) {
+    const row = node('div', undefined, 'role-setting');
+    const name = node('div');
+    name.append(node('strong', displayName(member)), node('small', targetNames[member.target] +
+      (member.joining ? ' · 待加入' : member === current ? ' · 当前主持人' : ''), 'muted'));
+    const select = node('select');
+    select.setAttribute('aria-label', displayName(member) + '的角色');
+    for (const role of ['host', 'lead', 'participant']) {
+      const item = option(role, roleNames[role]);
+      item.disabled = role === 'host' && (member.joining || member.recallAvailable);
+      select.append(item);
+    }
+    select.value = member.role;
+    selects.set(member, select);
+    select.onchange = () => { if (select.value === 'host') selectHost(member); };
+    row.append(avatar(displayName(member), member.target), name, select);
+    $('role-list').append(row);
+  }
+  selectHost(current);
+  $('invite-note').textContent = (value.state === 'paused' ? '恢复讨论后发出邀请。' : '') +
+    '新成员使用专用会话。确认模型后加入，已有成员不用重新报到。';
+  const invite = $('invite-member');
+  invite.disabled = value.members.length >= 12;
+  invite.onclick = async () => {
+    invite.disabled = save.disabled = true;
+    try {
+      await refreshTargets();
+      if (!localDiscussionTargets.length) throw new Error('没有已配置的本机讨论端');
+      if (value.members.length + invites.childElementCount >= 12) throw new Error('讨论最多 12 位成员');
+      const used = new Set([...value.members.map(row => row.target), ...[...invites.querySelectorAll('[name=target]')].map(el => el.value)]);
+      addMember('participant', localDiscussionTargets.find(target => !used.has(target)), undefined, invites);
+      invites.lastElementChild.querySelector('input').focus();
+      status('', 'settings-status');
+    } catch (error) { status(error.message, 'settings-status'); }
+    finally { invite.disabled = save.disabled = false; }
+  };
+  form.onsubmit = async event => {
+    event.preventDefault();
+    if (save.disabled) return;
+    save.disabled = true;
+    try {
+      const roles = Object.fromEntries([...selects].map(([member, select]) => [member.id, select.value]));
+      const result = await discuss({ action: 'configure', roomId: value.id, settingsVersion: value.settingsVersion,
+        maxRounds: form.elements.maxRounds.valueAsNumber, maxMessages: form.elements.maxMessages.valueAsNumber,
+        roles, addMembers: readMembers(invites) });
+      $('settings-dialog').close();
+      if (activeRoom === value.id) renderRoom(result.room);
+      await refresh();
+    } catch (error) { status(error.message, 'settings-status'); }
+    finally { save.disabled = false; }
+  };
+  $('settings-dialog').showModal();
 }
 
 async function openCreate(prefill) {
@@ -1174,16 +1318,7 @@ $('create').addEventListener('submit', async event => {
   event.preventDefault();
   event.submitter.disabled = true;
   try {
-    const members = [...$('members-form').children].map(row => {
-      const member = Object.fromEntries([...row.querySelectorAll('input,select')]
-        .filter(field => field.name && !field.disabled && field.value).map(field => [field.name, field.value]));
-      if ('existingSession' in row.dataset) {
-        if (!row.dataset.existingSession) throw new Error('请选择主持人的现有会话');
-        member.existingSessionId = row.dataset.existingSession;
-        for (const name of ['target', 'workspacePath']) member[name] = row.querySelector('[name=' + name + ']').value;
-      }
-      return member;
-    });
+    const members = readMembers($('members-form'));
     const form = new FormData(event.currentTarget);
     const { room: created } = await discuss({ action: 'create', requestId: createId, title: form.get('title'),
       topic: form.get('topic'), conclusionDirectory: form.get('conclusionDirectory'), maxRounds: Number(form.get('maxRounds')),

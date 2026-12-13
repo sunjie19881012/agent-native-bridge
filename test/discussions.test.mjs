@@ -204,6 +204,153 @@ function discussionAtRound(round) {
   return { ...native, room, engine: createDiscussions({ ...options, previous: { rooms: [room] } }), options };
 }
 
+test('讨论设置只允许看板修改，校验整批操作并拒绝旧窗口覆盖', async () => {
+  const { room, engine, calls } = discussionAtRound(5);
+  const edit = { action: 'configure', roomId: room.id, settingsVersion: 0, maxRounds: 30, maxMessages: 100 };
+  const before = structuredClone(room);
+  await assert.rejects(engine.action(edit, room.members[0]), /不支持/);
+  for (const diff of [{ roles: { m1: 'host' } }, { roles: { m0: 'participant' } }, { roles: { m2: 'owner' } },
+    { maxRounds: 4 }, { maxMessages: 301 }, { maxRounds: 41 }, { maxMessages: 0 },
+    { addMembers: [members[1]] }, { addMembers: [{ ...members[1], target: '101-codex' }] },
+    { addMembers: [{ ...members[1], name: '候选', role: 'host' }] }, { addMembers: Array(10).fill(members[1]) }]) {
+    await assert.rejects(engine.action({ ...edit, ...diff }));
+    assert.deepEqual(room, before);
+  }
+  await engine.action({ ...edit, roles: { m1: 'participant', m2: 'lead' } });
+  assert.deepEqual(room.members.map(m => m.role), ['host', 'participant', 'lead']);
+  assert.deepEqual([room.maxRounds, room.maxMessages, room.round], [30, 100, 5]);
+  await assert.rejects(engine.action(edit), /设置已变化/);
+  await engine.action({ action: 'post', roomId: room.id, message: '请大家继续' });
+  await engine.tick();
+  assert.deepEqual(calls.map(row => row.target), ['cage-claude', 'win-dsh']);
+  await assert.rejects(engine.action({ ...edit, settingsVersion: 1, maxMessages: 2 }), /上限设为至少/);
+  await engine.action({ action: 'finish', roomId: room.id });
+  await assert.rejects(engine.action({ ...edit, settingsVersion: 1 }), /收尾/);
+});
+
+test('暂停中增员，恢复后独立报到，确认前不泄露议题，确认后补齐历史并回应主持人', async () => {
+  const { room, engine, calls, finish, options } = discussionAtRound(5);
+  room.members.pop();
+  room.topic = '中途加入测试';
+  room.hostNote = '已确认的意见';
+  room.messages.push({ author: 'm0', sequence: 9, round: 5, content: '此前的进度', to: [], attachments: [] });
+  const roomId = room.id;
+  await engine.action({ action: 'pause', roomId });
+  await engine.action({ action: 'configure', roomId, settingsVersion: 0, addMembers: [members[2]] });
+  await engine.tick();
+  assert.equal(calls.length, 0);
+  const newcomer = room.members.at(-1);
+  const confirm = { action: 'confirm-join', roomId, memberId: newcomer.id };
+  await engine.action({ action: 'resume', roomId });
+  await engine.tick();
+  await assert.rejects(engine.action(confirm), /就绪/);
+  assert.match(calls[0].prompt, /READY/);
+  assert.doesNotMatch(calls[0].prompt, /中途加入测试|此前的进度/);
+  finish('win-dsh', readyAnswer);
+  await engine.tick();
+  await assert.rejects(engine.action({ action: 'read', roomId }, newcomer), /权限/);
+  const resumed = createDiscussions({ ...options, previous: structuredClone({ rooms: [room] }) });
+  const joined = await resumed.action(confirm);
+  assert.equal(joined.room.round, 5);
+  await assert.rejects(resumed.action(confirm), /就绪/);
+  await resumed.tick();
+  assert.deepEqual(calls.map(row => row.target), ['win-dsh', 'win-dsh']);
+  assert.match(calls[1].prompt, /中途加入测试[\s\S]*已确认的意见[\s\S]*此前的进度/);
+  finish('win-dsh', '我的补充');
+  await resumed.tick();
+  await resumed.tick();
+  assert.equal(calls[2].target, 'cage-claude');
+  assert.match(calls[2].prompt, /我的补充/);
+});
+
+test('未确认加入的成员不接收全员提及，也不会阻塞收尾', async () => {
+  const { room, engine, calls } = discussionAtRound(5);
+  const roomId = room.id;
+  room.members.pop();
+  await engine.action({ action: 'configure', roomId, settingsVersion: 0, addMembers: [members[2]] });
+  await engine.tick();
+  const invited = room.members.at(-1);
+  assert.equal(invited.job.stage, 'observe');
+  await engine.action({ action: 'post', roomId, message: '@All 请核对' });
+  assert.deepEqual(room.messages.at(-1).to.sort(), ['m0', 'm1']);
+  await engine.action({ action: 'finish', roomId });
+  await engine.tick();
+  assert.equal(invited.status, 'not_joined');
+  assert.equal(invited.job, null);
+  assert.deepEqual(calls.map(call => call.target), ['win-dsh', 'cage-claude']);
+  assert.match(calls[1].prompt, /讨论已收尾/);
+  assert.doesNotMatch(calls[1].prompt, /小深/);
+});
+
+test('主力改为参与方后撤销未发出的旁听通知，保留明确的点名', async () => {
+  for (const explicit of [false, true]) {
+    const { room, engine, calls } = discussionAtRound(5);
+    const roomId = room.id;
+    await engine.action({ action: 'post', roomId, message: explicit ? '@约翰 请核对' : '请继续' });
+    await engine.action({ action: 'configure', roomId, settingsVersion: 0, roles: { m1: 'participant' } });
+    await engine.tick();
+    assert.equal(calls.some(call => call.target === 'win-codex'), explicit);
+  }
+});
+
+test('正在回复的成员接任主持人，保留原角色与会话，移交后由新主持人接续并生成纪要', async () => {
+  const { room, engine, calls, finish, adapters } = discussionAtRound(5);
+  const roomId = room.id;
+  room.topic = '交接议题';
+  room.conclusionDirectory = await mkdtemp(path.join(tmpdir(), 'e8-handoff-'));
+  const [former, next] = room.members;
+  former.existing = true;
+  room.messages.push({ author: former.id, sequence: 9, round: 5, content: '已讨论内容', to: [], attachments: [] });
+  const receipt = await adapters[next.target].send({ sessionId: next.sessionId, operationId: 'before', prompt: '主力任务' });
+  next.job = { ...receipt, stage: 'observe', kind: 'followup', round: 5, through: 9 };
+  await engine.action({ action: 'configure', roomId, settingsVersion: 0, roles: { m0: 'lead', m1: 'host' } });
+  assert.equal(former.sessionId, 'cage-claude-room');
+  await assert.rejects(engine.action({ action: 'post', roomId, message: '原主持人' }, former), /仅主持人/);
+  await engine.tick();
+  assert.equal(calls.length, 1);
+  finish(next.target, '移交前的回答');
+  await engine.tick();
+  await engine.tick();
+  assert.deepEqual(room.messages.map(row => row.role), ['host', 'lead']);
+  assert.equal(room.round, 5);
+  assert.match(calls[1].prompt, /接任主持人[\s\S]*交接议题[\s\S]*已讨论内容[\s\S]*移交前的回答/);
+  finish(next.target, '接手成功');
+  await engine.tick();
+  assert.equal(room.hostNote, '接手成功');
+  await engine.action({ action: 'finish', roomId });
+  await engine.tick();
+  assert.equal(calls[2].target, next.target);
+  assert.match(calls[2].prompt, /讨论已收尾/);
+  finish(next.target, '新主持人的纪要');
+  await engine.tick();
+  await engine.tick();
+  assert.equal(room.state, 'finished');
+  assert.match(await readFile(room.summaryPath, 'utf8'), /新主持人的纪要/);
+});
+
+test('确认首轮之前增员并移交，新主持人复核全部成员，首轮仍独立作答', async () => {
+  const { room, engine, calls, finish } = discussionAtRound(1);
+  room.members.pop();
+  for (const row of room.members) row.ready = { model: 'test', thinking: 'high' };
+  room.phase = 'approve';
+  const roomId = room.id;
+  await engine.action({ action: 'configure', roomId, settingsVersion: 0, roles: { m0: 'participant', m1: 'host' },
+    addMembers: [members[2]] });
+  await assert.rejects(engine.action({ action: 'confirm-ready', roomId }));
+  await engine.tick();
+  finish('win-dsh', readyAnswer);
+  await engine.tick();
+  await engine.tick();
+  assert.equal(calls[1].target, 'win-codex');
+  assert.match(calls[1].prompt, /小深/);
+  finish('win-codex', 'READY');
+  await engine.tick();
+  await engine.action({ action: 'confirm-ready', roomId });
+  await engine.tick();
+  assert.equal(calls.length, 5);
+  for (const call of calls.slice(2)) assert.match(call.prompt, /独立给出/);
+});
+
 test('第 5 轮主持人点名主力立即触发下一轮，答复回到主持人，未点名的参与方不被唤醒', async () => {
   const { room, engine, calls, finish, adapters } = discussionAtRound(5);
   const [host, lead] = room.members;
@@ -448,6 +595,12 @@ test('isolated HTTP dashboard exposes authenticated discussion actions and Cage 
   assert.equal(create.status, 200);
   const roomId = (await create.json()).room.id;
   assert.equal((await request('/api/discussions', { action: 'pause', roomId }, headers)).status, 200);
+  assert.match(html, /讨论设置/);
+  const edit = { action: 'configure', roomId, settingsVersion: 0, maxRounds: 20, maxMessages: 120 };
+  assert.equal((await request('/api/discussions', edit)).status, 401);
+  const changed = (await request('/api/discussions', edit, headers).then(res => res.json())).room;
+  assert.deepEqual([changed.state, changed.maxRounds, changed.maxMessages], ['paused', 20, 120]);
+  assert.equal((await request('/api/discussions', edit, headers)).status, 409);
   const existing = { action: 'dispatch', target: 'win-codex', workspacePath: local,
     sessionId: 'work-session', operationId: 'e8-existing-task', prompt: '现有会话任务' };
   native.sessions.set(existing.sessionId, { target: existing.target, sessionId: existing.sessionId, workspacePath: local, state: 'idle' });
