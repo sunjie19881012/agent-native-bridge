@@ -11,7 +11,7 @@ import { bridgeTargets, quotaPeriodMs, readLocalJson } from '../shared/bridge-ca
 import { combineCodexCatalog, normalizeCodexModel } from '../shared/codex-models.mjs';
 import { readConfig, stateDirectory, writeJsonAtomic } from '../shared/config.mjs';
 import { hasDispatchedTurn } from '../shared/conversation.mjs';
-import { thinkingLevels, workspaceProjects } from '../shared/creation.mjs';
+import { supportsThinking, workspaceProjects } from '../shared/creation.mjs';
 import { getDeepSeekPricingTier, readDshUsageSummary } from '../shared/dsh-usage.mjs';
 import { errorDetails } from '../shared/errors.mjs';
 import { workspaceKey } from '../shared/state.mjs';
@@ -41,6 +41,7 @@ const terminalReturnStatus = new Set(['completed', 'failed', 'interrupted']);
 const validOperationId = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(value);
 const themeModes = new Set(['auto', 'dark', 'light']);
 const creationMessages = {
+  model_unsupported: '目标端未确认模型或思考强度，请重新读取模型列表后再试',
   initial_prompt_required: '该端新建会话需要填写首条消息',
   workspace_not_found: '未在目标端找到匹配的工作区项目',
   workspace_ambiguous: '目标端有多个同路径的工作区项目，请在原窗口核对',
@@ -692,7 +693,16 @@ export async function startSidecar({
 
   async function listModels(target, sessionId) {
     const catalog = await Promise.resolve().then(() => adapters[target].models?.(sessionId)).catch(() => null);
-    return combineCodexCatalog(catalog, catalog?.models);
+    const result = combineCodexCatalog(catalog, catalog?.models);
+    if (sessionId && codexTargets.includes(target)) {
+      const row = await Promise.resolve().then(() => adapters[target].status(sessionId)).catch(() => null);
+      if (row?.sessionId === sessionId && row.runtime) {
+        result.session = { model: normalizeCodexModel(row.runtime.model), thinking: normalizeCodexModel(row.runtime.thinking) };
+      }
+    } else if (sessionId && (target === 'win-antigravity' || catalog?.session)) {
+      result.session = catalog?.session ?? { model: result.defaultModel, thinking: result.defaultThinking };
+    }
+    return result;
   }
 
   // A selection in the dashboard is a return address only. Verify it against the
@@ -725,13 +735,13 @@ export async function startSidecar({
     if (typeof workspacePath !== 'string' || workspacePath.length > 4096 || !workspaceKey(target, workspacePath)) {
       return answer(400, { error: 'invalid_workspace', message: '请填写目标端的工作区绝对路径' });
     }
-    if (thinking !== undefined && !thinkingLevels.includes(thinking)) {
+    if (thinking !== undefined && !supportsThinking(target, thinking)) {
       return answer(400, { error: 'invalid_thinking', message: '请选择有效的思考强度' });
     }
     const model = normalizeCodexModel(body.model);
     if (body.model !== undefined && !model) return answer(400, { error: 'invalid_model', message: '模型名称格式无效' });
-    if ((model || thinking) && cageTargets.includes(target)) return answer(400, { error: 'model_unsupported', message: 'Cage 会话沿用原生模型和思考强度' });
-    if (model && dshTargets.includes(target)) return answer(400, { error: 'model_unsupported', message: 'DSH 端暂不支持新建时覆盖模型' });
+    if ((model || thinking) && optionalTargets.includes(target) && target !== 'win-antigravity' && !adapters[target].models)
+      return answer(400, { error: 'model_unsupported', message: '此端暂不支持指定模型或思考强度' });
     if (invalidHostIds(body)) return answer(400, { error: 'invalid_host_id', message: 'Antigravity 对话 ID 格式无效' });
     if ((body.title !== undefined && (typeof body.title !== 'string' || body.title.length > 120))
         || (body.prompt !== undefined && (typeof body.prompt !== 'string' || body.prompt.length > 128_000))) {
@@ -789,10 +799,10 @@ export async function startSidecar({
     const { target, sessionId, workspacePath, operationId, model, thinking } = body;
     if (!isTarget(target) || !adapters[target]?.send || !workspaceKey(target, workspacePath)
         || !validOperationId(operationId) || typeof body.prompt !== 'string' || !body.prompt.trim() || body.prompt.length > 110_000
-        || model !== undefined && !normalizeCodexModel(model) || thinking !== undefined && !thinkingLevels.includes(thinking)) {
+        || model !== undefined && !normalizeCodexModel(model) || thinking !== undefined && !supportsThinking(target, thinking)) {
       return answer(400, { error: '请核对目标、工作区、模型与派单内容' });
     }
-    if (optionalTargets.includes(target) && target !== 'win-antigravity' && (model || thinking)) return answer(400, { error: '此端沿用原生模型与思考强度' });
+    if (sessionId && cageTargets.includes(target) && (model || thinking)) return answer(400, { error: '此端沿用原生模型与思考强度' });
     const room = body.roomId ? (await discussions.action({ action: 'read', roomId: body.roomId })).room : null;
     const moderator = room?.members.find(member => member.role === 'host');
     if (body.returnToHost && (!moderator?.sessionId || target === moderator.target && sessionId === moderator.sessionId)) {
@@ -940,7 +950,8 @@ export async function startSidecar({
         const sessionId = url.searchParams.get('sessionId');
         if (sessionId !== null && !isSession(sessionId)) return answer(400, { error: 'invalid_session' });
         const requiresPrompt = !optionalTargets.includes(target);
-        const supportsModel = requiresPrompt || target === 'win-antigravity';
+        const supportsModel = requiresPrompt || target === 'win-antigravity'
+          || !!adapters[target].models && !(sessionId && cageTargets.includes(target));
         let capabilities;
         const [projects, catalog] = await Promise.all([
           listProjects(target, value => { capabilities = value; }), supportsModel ? listModels(target, sessionId ?? undefined) : combineCodexCatalog(null, [])
@@ -1032,7 +1043,12 @@ export async function startSidecar({
         const source = origin ? { ...origin, target: 'cage-claude' }
           : validHostId(body.conversationId) ? { target: 'antigravity', sessionId: body.conversationId } : null;
         const operationId = randomUUID();
-        const result = await adapter.create({ workspacePath: body.workspacePath, title: body.title, prompt: body.prompt, operationId });
+        if (body.model !== undefined && !normalizeCodexModel(body.model)
+            || body.thinking !== undefined && !supportsThinking(target, body.thinking)) {
+          return answer(400, { error: 'model_unsupported' });
+        }
+        const result = await adapter.create({ workspacePath: body.workspacePath, title: body.title, prompt: body.prompt, operationId,
+          ...(body.model && { model: normalizeCodexModel(body.model) }), ...(body.thinking && { thinking: body.thinking }) });
         if (result.promptDelivery?.result === 'accepted') {
           await rememberDispatch({ action: 'create', target, sessionId: result.sessionId, workspacePath: result.workspacePath,
             tracking: true, operationId, turnId: result.promptDelivery.turnId, autoReadOnFinish: body.autoReadOnFinish }, source);
@@ -1069,8 +1085,8 @@ export async function startSidecar({
           conversationId, projectId, dispatchStartedAt, autoReadOnFinish, gitSummary, reviewTarget, reviewSessionId, reviewWorkspace } = body;
         if (!isTarget(target) || !adapters[target]?.send || !isSession(sessionId) || !validOperationId(operationId)
             || !workspaceKey(target, expectedWorkspace) || typeof prompt !== 'string' || !prompt.trim() || prompt.length > 128_000
-            || invalidHostIds(body) || (model !== undefined && (typeof model !== 'string' || model.length > 128))
-            || (thinking !== undefined && !thinkingLevels.includes(thinking))) {
+            || invalidHostIds(body) || (model !== undefined && !normalizeCodexModel(model))
+            || (thinking !== undefined && !supportsThinking(target, thinking))) {
           return answer(400, { error: 'invalid_queued_dispatch' });
         }
         const destination = proof === undefined ? undefined : await verifyOrigin(proof);

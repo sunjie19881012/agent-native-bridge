@@ -11,6 +11,7 @@ import { BridgeError, errorDetails, notSent } from '../shared/errors.mjs';
 
 const target = 'cage-claude';
 const sessions = '/api/mobile/cli/sessions';
+const modelRoute = '/api/bridge/models';
 const quota = '/api/bridge/quota';
 const origin = '/api/bridge/origin';
 const source = '[来自 Agent指挥中心]';
@@ -74,7 +75,7 @@ function sessionPath(id) {
 }
 
 function allowedRoute(method, route) {
-  if (method === 'GET' && (route === sessions || route === quota)) return true;
+  if (method === 'GET' && (route === sessions || route === quota || route === modelRoute)) return true;
   if (method === 'POST' && (route === sessions || route === origin)) return true;
   if (!route.startsWith(sessions + '/')) return false;
   const [id, action, extra] = route.slice(sessions.length + 1).split('/');
@@ -270,6 +271,17 @@ export class CageClaude {
     };
   }
 
+  async models(sessionId) {
+    if (sessionId) return { models: [] };
+    if (this.modelCache?.expires > this.clock()) return this.modelCache.catalog;
+    this.modelRequest ??= this.request('GET', modelRoute).then(({ models }) => {
+      const catalog = { models: Array.isArray(models) ? models : [] };
+      if (catalog.models.length) this.modelCache = { catalog, expires: this.clock() + 300_000 };
+      return catalog;
+    }).finally(() => { this.modelRequest = null; });
+    return this.modelRequest;
+  }
+
   async list(limit = 30) {
     return (await this.sample({ limit })).sessions;
   }
@@ -416,7 +428,8 @@ export class CageClaude {
   async send({ sessionId, expectedWorkspace, prompt, mode = 'queue', operationId = randomUUID(), model, thinking },
     { isReturn = false, isDiscussion = false } = {}) {
     this.workspace(expectedWorkspace);
-    if (mode !== 'queue' || model !== undefined || thinking !== undefined) return notSent('delivery_mode_unsupported');
+    if (model !== undefined || thinking !== undefined) return notSent('model_unsupported');
+    if (mode !== 'queue') return notSent('delivery_mode_unsupported');
     if (typeof prompt !== 'string' || !prompt.trim()) return notSent('invalid_prompt');
     let text = prompt.startsWith(source) ? prompt : source + '\n' + prompt;
     const oversized = !fitsChannel(text);

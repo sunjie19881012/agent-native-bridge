@@ -105,7 +105,7 @@ a { color: var(--accent); }
 .phase-card tbody tr { border-top: 1px solid var(--chip); }
 .phase-card td:last-child { text-align: right; }
 .phase-card td .state-badge { white-space: normal; }
-.phase-card .model-pending { margin-inline-start: 5px; white-space: nowrap; }
+.phase-card .model-pending { margin-inline-start: 5px; white-space: normal; overflow-wrap: anywhere; }
 .phase-card .dot { display: inline-block; vertical-align: middle; width: 8px; height: 8px; border-radius: 50%;
   background: var(--role-color, var(--owner)); margin-right: 6px; }
 .float-panel { position: fixed; inset: auto; margin: 0; max-width: calc(100vw - 20px); max-height: 70vh; overflow: auto;
@@ -555,6 +555,7 @@ const friendlyErrors = {
   antigravity_previous_turn_unconfirmed: '上一轮仍待核对',
   cage_rate_limit_exceeded: 'Cage 主动派单已达限额',
   bridge_not_ready: '会话暂不能接收消息',
+  cage_launch_settings_unavailable: 'Cage 未确认启动模型或强度，请核对原会话',
   model_unsupported: '此端不支持所选模型或思考强度',
   target_offline: '会话离线',
   offline: '会话离线',
@@ -670,6 +671,11 @@ function openFloating(panel, anchor) {
     : Math.max(8, Math.min(bounds.top - height - 6, innerHeight - height - 8))) + 'px';
 }
 
+function settingsNotice(member) {
+  if (!member.ready) return '';
+  const differences = ['model', 'thinking'].filter(key => member[key] && member[key] !== member.ready[key]);
+  return differences.length ? '请求 ' + differences.map(key => member[key]).join(' · ') + '，请核对实际回报' : '';
+}
 function memberActions(member, value) {
   const menu = $('member-menu');
   menu.replaceChildren();
@@ -700,16 +706,14 @@ function memberActions(member, value) {
     effortLabel.append(effort);
     fields.append(modelLabel, effortLabel);
     menu.append(fields);
+    if (settingsNotice(member)) menu.append(node('span', settingsNotice(member), 'model-pending'));
     const current = member.ready ?? member;
     if (!member.canRecheck) {
       const reason = value.state === 'paused' ? '继续讨论后可调整' : member.recallAvailable
         ? '请先处理未收到的回复' : '请等待当前任务完成';
       modelPicker(model, effort, member.target, null, current, reason);
-    } else if (!member.existing && ['win-codex', 'win-antigravity'].includes(member.target)) {
-      const apply = button('调整并重报', () => act('readiness', {
-        model: model.value || undefined, thinking: effort.disabled ? undefined : effort.value || undefined,
-        replaceSettings: true
-      }));
+    } else if (!member.existing && ['win-codex', 'win-antigravity', 'win-dsh'].includes(member.target)) {
+      const apply = button('调整并重报', () => act('readiness', modelOverrides(model, effort)));
       actions.append(apply);
       apply.disabled = true;
       modelPicker(model, effort, member.target, null, current, '正在读取…');
@@ -718,7 +722,7 @@ function memberActions(member, value) {
         apply.disabled = model.disabled && effort.disabled;
       }).catch(() => modelPicker(model, effort, member.target, null, current));
     } else {
-      modelPicker(model, effort, member.target, null, current, member.existing ? '沿用原会话设置' : '');
+      modelPicker(model, effort, member.target, null, current, member.existing ? '沿用原会话设置' : '请在 Cage 中调整');
     }
     if (member.canRecheck) actions.append(button('沿用当前设置并重报', () => act('readiness', { useNative: true })));
   }
@@ -813,6 +817,7 @@ function phaseCard(value) {
     const model = row.insertCell();
     model.textContent = [member.ready?.model ?? member.model ?? '沿用默认', member.ready?.thinking ?? member.thinking].filter(Boolean).join(' · ');
     if (!member.ready) model.append(chip('待确认', 'chip model-pending'));
+    else if (settingsNotice(member)) model.append(chip(settingsNotice(member), 'chip model-pending'));
     row.insertCell().append(memberBadge(member));
     const action = row.insertCell();
     const primary = readinessAction(member, value);
@@ -1085,12 +1090,12 @@ $('post').addEventListener('submit', async event => {
 
 async function catalog(target, sessionId) {
   const url = '/api/projects?target=' + encodeURIComponent(target)
-    + (sessionId && target === 'win-antigravity' ? '&sessionId=' + encodeURIComponent(sessionId) : '');
+    + (sessionId ? '&sessionId=' + encodeURIComponent(sessionId) : '');
   if (!catalogs.has(url)) {
     catalogs.set(url, api(url).finally(() => catalogs.delete(url)));
   }
   const data = await catalogs.get(url);
-  return { ...data, inputs: sessionId ? data.capabilities?.send : data.capabilities?.create };
+  return { ...data, existing: !!sessionId, inputs: sessionId ? data.capabilities?.send : data.capabilities?.create };
 }
 function field(tag, name, label) {
   const wrap = node('label', label);
@@ -1166,7 +1171,7 @@ function addMember(role = 'participant', initialTarget, initialSession, containe
   function showCapability(chosen) {
     const passive = chosen !== 'cage-claude' ? ' 此端可以在回复中用 @，主动发言工具仅在已认证的 Cage 会话提供。' : '';
     hint.textContent = mode.value === 'existing' ? '模型和思考强度沿用当前会话。主持会话忙时进入队列。' + passive
-      : chosen === 'win-dsh' ? 'DSH 沿用原生默认模型和思考强度。' + passive : passive;
+      : passive;
   }
   function updateExisting() {
     if (selection) {
@@ -1509,8 +1514,7 @@ function addDraft(name, member, tasks) {
       target: usingNew ? target.value : selection.target,
       workspacePath: usingNew ? workspace.value.trim() : selection.workspacePath,
       sessionId: usingNew ? undefined : selection.sessionId, title: usingNew ? field('title').value.trim() : undefined,
-      model: field('model').disabled ? undefined : field('model').value.trim() || undefined,
-      thinking: field('thinking').disabled ? undefined : field('thinking').value || undefined,
+      ...modelOverrides(field('model'), field('thinking')),
       prompt, includeSummary: field('include-summary').checked, includeAttachments: field('include-attachments').checked,
       returnToHost: back.checked };
   };

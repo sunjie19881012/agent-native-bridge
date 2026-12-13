@@ -290,6 +290,8 @@
   #direct-message .route { background: var(--soft); color: var(--blue); border-radius: 8px; padding: 9px 12px; }
   #direct-message :is(textarea,select) { min-width: 0; width: 100%; padding: 10px; background: var(--base);
     color: var(--ink); border: 1px solid var(--strong); border-radius: 9px; font: inherit; }
+  .message-model { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 8px; font-size: 13px; }
+  .message-model select { margin-top: 4px; }
   #direct-message textarea { min-height: 120px; resize: vertical; }
   #direct-message label, #direct-message footer { display: flex; align-items: center; gap: 8px; }
   #direct-message footer { justify-content: flex-end; flex-wrap: wrap; }
@@ -1194,6 +1196,18 @@
     const route = el('p', 'route', bind
       ? '完成后回推到当前对话 · ' + mainSessionLabel({ ...source, title: sourceTitle })
       : owner.key ? 'Cage 会话之间暂不支持回推，本次仅发送' : '独立看板未关联当前对话，本次仅发送');
+    const model = el('select'), thinking = el('select');
+    model.setAttribute('aria-label', '模型');
+    thinking.setAttribute('aria-label', '思考强度');
+    const options = el('div', 'message-model');
+    const modelLabel = el('span', '', '模型'), effortLabel = el('span', '', '思考强度');
+    modelLabel.append(model);
+    effortLabel.append(thinking);
+    options.append(modelLabel, effortLabel);
+    modelPicker(model, thinking, target, null, row.runtime, '正在读取…');
+    void request('/api/projects?target=' + encodeURIComponent(target) + '&sessionId=' + encodeURIComponent(sessionId))
+      .catch(() => null).then(data => modelPicker(model, thinking, target,
+        { ...data, existing: true, inputs: data?.capabilities?.send }, row.runtime));
     const prompt = el('textarea');
     prompt.placeholder = '输入消息，Ctrl + Enter 发送';
     prompt.setAttribute('aria-label', '消息内容');
@@ -1222,7 +1236,7 @@
     send.className = 'primary';
     const actions = el('footer');
     actions.append(cancel, send);
-    dialog.replaceChildren(heading, recipient, route, prompt, gitLabel, reviewer, error, actions);
+    dialog.replaceChildren(heading, recipient, route, options, prompt, gitLabel, reviewer, error, actions);
     dialog.oncancel = event => { if (send.disabled) event.preventDefault(); };
     dialog.showModal();
     prompt.focus();
@@ -1237,19 +1251,20 @@
       if (send.disabled) return;
       if (!prompt.value.trim()) return error.textContent = '请填写消息';
       if (owner.key !== messageOwner()?.key || isOwnSession(row)) return error.textContent = '当前对话已切换，请切回原对话再发送';
-      const body = { target, sessionId, expectedWorkspace, directMessage: true,
+      const body = { target, sessionId, expectedWorkspace, directMessage: true, ...modelOverrides(model, thinking),
         ...(bind ? owner.fields : { unbound: true }), prompt: prompt.value, gitSummary: git.checked,
         ...(reviewer.value && JSON.parse(reviewer.value)) };
       const snapshot = JSON.stringify(body);
       if (snapshot !== previous) operationId = crypto.randomUUID();
       previous = snapshot;
-      const controls = [prompt, git, reviewer, cancel, send];
+      const controls = [prompt, git, reviewer, cancel, send, model, thinking].filter(control => !control.disabled);
       controls.forEach(control => { control.disabled = true; });
       error.textContent = '';
       try {
         const result = await request('/api/dispatch-queue', { ...body, operationId });
         if (!['queued', 'accepted'].includes(result?.result)) {
           if (result?.result === 'not_sent') previous = undefined;
+          if (result?.reason === 'model_unsupported') throw new Error('目标端不支持所选模型或强度，消息未发送');
           throw new Error(result?.result === 'not_sent' ? '消息未发出，请检查目标会话后重试' : '送达情况未知，请先核对目标会话');
         }
         dialog.close();
@@ -1756,7 +1771,8 @@
       closeCreatePanel();
       createTitle.value = createPrompt.value = createPath.value = createThinking.value = createModel.value = '';
       update(next.state);
-      feedback(next.created.bound ? '已创建并绑定主会话' : cageSessionId || desktopSource && prompt.trim()
+      feedback(['cage_launch_settings_unavailable', 'model_unsupported'].includes(next.created.promptDelivery?.reason)
+        ? '会话已创建，模型或强度未确认，未发送消息。请在原窗口核对' : next.created.bound ? '已创建并绑定主会话' : cageSessionId || desktopSource && prompt.trim()
         ? '已创建会话，但首条消息未确认送达，未绑定主会话' : '已创建会话');
     } catch (error) {
       feedback(!error.message || /^HTTP /.test(error.message) ? '未能确认是否已创建，请先在原窗口核对' : error.message);

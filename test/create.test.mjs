@@ -53,7 +53,7 @@ test('桌面项目发现只返回有效的本地 Codex 项目，101 桌面路由
   assert.deepEqual(f.calls, [['list_projects', {}]]);
 });
 
-test('桌面创建和发送仅传递原生 schema 支持的显式覆盖，旧 schema 保持原参数', async () => {
+test('桌面拒绝不支持的覆盖，只在原生 schema 允许时提交', async () => {
   const target = '101-codex';
   const workspacePath = '/mock/project';
   const projects = [{ path: workspacePath, projectId: 'local-project' }];
@@ -68,9 +68,14 @@ test('桌面创建和发送仅传递原生 schema 支持的显式覆盖，旧 sc
       send: { model: Boolean(supportsInput), thinking: false }
     });
     const choices = { thinking: 'high', model: 'fixture-model' };
-    assert.equal((await remote.create({ workspacePath, title: 'Fixture', prompt: 'first', ...choices })).result, 'created');
+    assert.equal((await remote.create({ workspacePath, title: 'Fixture', prompt: 'first', ...choices })).reason, 'model_unsupported');
+    assert.equal((await remote.send({ expectedWorkspace: workspacePath, sessionId: 'fixture-session', mode: 'queue',
+      operationId: 'fixture-op', prompt: 'next', ...choices })).reason, 'model_unsupported');
+    assert.ok(!f.calls.some(([name]) => ['create_thread','send_message_to_thread'].includes(name)));
+    assert.equal((await remote.create({ workspacePath, title: 'Fixture', prompt: 'first',
+      ...(supportsInput && { thinking: 'high' }) })).result, 'created');
     assert.equal((await remote.send({
-      expectedWorkspace: workspacePath, sessionId: 'fixture-session', mode: 'queue', operationId: 'fixture-op', prompt: 'next', ...choices
+      expectedWorkspace: workspacePath, sessionId: 'fixture-session', mode: 'queue', operationId: 'fixture-op', prompt: 'next', ...(supportsInput && { model: 'fixture-model' })
     })).result, 'accepted');
     const nativeCreate = f.calls.find(([name]) => name === 'create_thread')[1];
     const nativeSend = f.calls.find(([name]) => name === 'send_message_to_thread')[1];
@@ -146,7 +151,11 @@ test('显式 101 daemon 用 thread/start 和改名创建，按需发送首条消
     if (method === 'turn/start') return { turn: { id: 'fixture-turn' } };
     assert.fail('unexpected request ' + method);
   } });
+  adapter.models = async () => ({ models: [{ id: 'fixture-model', efforts: ['high'] }] });
   const args = { workspacePath: '/mock/cwd/', title: 'Mock title' };
+  assert.equal((await adapter.create({ ...args, prompt: 'test', model: 'fixture-model', thinking: 'max' })).reason, 'model_unsupported');
+  assert.equal((await adapter.create({ ...args, thinking: 'high' })).reason, 'initial_prompt_required');
+  assert.deepEqual(calls, []);
   assert.deepEqual(await adapter.create(args), {
     result: 'created', target: '101-codex', workspacePath: '/mock/cwd', title: args.title, sessionId: 'fixture-thread', reminder
   });

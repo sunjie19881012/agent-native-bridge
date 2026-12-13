@@ -129,6 +129,8 @@ test('ACP uses advertised model and reasoning options and confirms the resulting
   assert.equal((await adapter.status('options-session')).runtime.thinking, 'high');
   const rejected = await adapter.create({ title: '不可选', workspacePath: cwd, model: 'missing', prompt: '确认' });
   assert.equal(rejected.promptDelivery.reason, 'model_unsupported');
+  const empty = await adapter.create({ title: '无首条消息', workspacePath: cwd, model: 'missing' });
+  assert.equal(empty.promptDelivery.reason, 'model_unsupported');
 });
 
 test('ACP 只按执行事件开始，超时和中断都清掉等待状态，迟到消息不会改写结果', async () => {

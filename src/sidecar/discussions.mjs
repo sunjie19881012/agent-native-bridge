@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { thinkingLevels } from '../shared/creation.mjs';
+import { supportsThinking } from '../shared/creation.mjs';
 import { workspaceKey } from '../shared/state.mjs';
 import { hasDispatchedTurn } from '../shared/conversation.mjs';
 import { discussionTasks } from './discussion-tasks.mjs';
@@ -109,11 +109,8 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     if (!clean(name, 48) || /[\s@＠，。；、：！？,;:!?]/u.test(name) || name.toLowerCase() === 'all'
         || typeof target !== 'string' || !Object.hasOwn(adapters, target) || !(existing ? adapters[target]?.send : adapters[target]?.create)
         || !roles.includes(role) || !clean(workspacePath, 4096) || !workspaceKey(target, workspacePath)
-        || model !== undefined && !clean(model, 128) || thinking !== undefined && !thinkingLevels.includes(thinking)) {
+        || model !== undefined && !clean(model, 128) || thinking !== undefined && !supportsThinking(target, thinking)) {
       throw bad('检查成员名称、身份、端、工作区、模型和思考强度');
-    }
-    if (target === 'win-dsh' && (model || thinking)) {
-      throw bad(target + ' 沿用原生会话的模型和思考强度');
     }
     return { id: 'member-' + (index + 1), name, target, role, workspacePath, model, thinking,
       ...(existing && { existing, sessionId }), status: 'waiting', seen: 0 };
@@ -715,12 +712,13 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         const member = room.members.find(row => row.id === body.memberId);
         if (!canRecheck(room, member)) throw conflict('请等当前任务完成或处理未收到的回复后再调整');
         const model = clean(body.model, 128);
-        const thinking = thinkingLevels.includes(body.thinking) ? body.thinking : '';
-        if ((model || thinking) && (member.existing || !['win-codex', 'win-antigravity'].includes(member.target))) {
+        const thinking = body.thinking;
+        if (body.model !== undefined && !model || thinking !== undefined && !supportsThinking(member.target, thinking)) throw bad('请选择有效的模型和思考强度');
+        if ((model || thinking) && (member.existing || !['win-codex', 'win-antigravity', 'win-dsh'].includes(member.target))) {
           throw bad('此端无法从讨论室修改现有会话设置。可以在客户端调整后重报，或接受当前配置。');
         }
         if (body.useNative === true || body.replaceSettings === true) { member.model = undefined; member.thinking = undefined; }
-        if (model) member.model = model;
+        if (model && model !== member.model) { member.model = model; member.thinking = undefined; }
         if (thinking) member.thinking = thinking;
         member.ready = null;
         if (!member.joining && room.phase !== 'discussion') room.phase = 'check';

@@ -203,7 +203,7 @@ test('MCP 新建与派发仅在显式提供时传递有效的 thinking 和 model
   ]);
   const byId = new Map(replies.map(reply => [reply.id, reply.result]));
   for (const tool of byId.get(2).tools.filter(tool => ['bridge_create', 'bridge_send'].includes(tool.name))) {
-    assert.deepEqual(tool.inputSchema.properties.thinking.enum, ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+    assert.deepEqual(tool.inputSchema.properties.thinking.enum, ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
     assert.equal(tool.inputSchema.properties.model.maxLength, 128);
     assert.ok(['thinking', 'model'].every(key => !tool.inputSchema.required.includes(key)));
   }

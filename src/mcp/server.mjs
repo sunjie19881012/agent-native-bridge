@@ -6,7 +6,7 @@ import manifest from '../../package.json' with { type: 'json' };
 import { createAdapters } from '../adapters/targets.mjs';
 import { startRemoteWatcher } from '../adapters/remote-watcher.mjs';
 import { readConfig } from '../shared/config.mjs';
-import { thinkingLevels } from '../shared/creation.mjs';
+import { thinkingLevels, supportsThinking } from '../shared/creation.mjs';
 import { BridgeError, errorDetails } from '../shared/errors.mjs';
 import { cachedCatalog, postSidecar, readLocalJson } from '../shared/bridge-cache.mjs';
 import { latestQuota } from '../sidecar/snapshot.mjs';
@@ -113,7 +113,7 @@ export function createToolInvoker(adapters, {
   } : undefined,
   acpDispatch = post === postSidecar ? async body => {
     if (!(await readLocalJson('sidecar-runtime.json'))?.dispatchQueue) return undefined;
-    return await post('/api/acp', body, { timeoutMs: 30_000, json: true }) ||
+    return await post('/api/acp', body, { timeoutMs: body.action === 'create' ? 90_000 : 30_000, json: true }) ||
       { result: 'unknown', reason: 'acp_sidecar_unavailable' };
   } : undefined
 } = {}) {
@@ -190,7 +190,7 @@ export function createToolInvoker(adapters, {
     }
     const now = clock();
     for (const [key, value] of recentSends) if (value.expiresAt <= now) recentSends.delete(key);
-    const key = createHash('sha256').update(JSON.stringify([args.target, args.sessionId, args.prompt])).digest('hex');
+    const key = createHash('sha256').update(JSON.stringify([args.target, args.sessionId, args.prompt, args.model, args.thinking])).digest('hex');
     const prior = recentSends.get(key);
     if (prior) return { result: 'not_sent', reason: 'duplicate_send', operationId: prior.operationId };
     const guard = { operationId, expiresAt: Infinity };
@@ -241,6 +241,9 @@ export function createToolInvoker(adapters, {
   }
 
   return async function invokeTool(name, args) {
+    if (['bridge_send', 'bridge_create'].includes(name) && args.thinking !== undefined && !supportsThinking(args.target, args.thinking)) {
+      throw new BridgeError('INVALID_ARGUMENTS', '目标端不支持所选思考强度。');
+    }
     if (excludedTargets.has(args.target)) {
       throw new BridgeError('TARGET_EXCLUDED', '当前 MCP 实例禁止访问该目标。');
     }

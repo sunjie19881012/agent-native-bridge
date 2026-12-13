@@ -204,12 +204,24 @@ function discussionAtRound(round) {
   return { ...native, room, engine: createDiscussions({ ...options, previous: { rooms: [room] } }), options };
 }
 
+test('DSH 能调整并重报，切换模型后不复用旧强度', async () => {
+  const { room, engine } = discussionAtRound(4);
+  const member = room.members[2];
+  member.model = 'deepseek/old';
+  member.thinking = 'high';
+  await engine.action({ action: 'readiness', roomId: room.id, memberId: member.id, model: 'deepseek/current', thinking: 'off' });
+  assert.equal(member.model, 'deepseek/current');
+  assert.equal(member.thinking, 'off');
+  assert.equal(member.job.kind, 'ready');
+});
+
 test('讨论中调整空闲成员单独重报，不回退轮次、不吞掉点名，也不沿用旧强度', async () => {
   const { room, engine, finish, calls } = discussionAtRound(4);
   const member = room.members[1];
   member.trigger = true;
   const change = { action: 'readiness', roomId: room.id, memberId: member.id, model: 'next', replaceSettings: true };
-  await assert.rejects(engine.action({ ...change, memberId: 'm2' }), /无法从讨论室/);
+  await assert.rejects(engine.action({ ...change, memberId: 'm0' }), /无法从讨论室/);
+  await assert.rejects(engine.action({ ...change, thinking: 'invalid' }), /请选择有效/);
   await engine.action(change);
   assert.equal(member.model, 'next');
   assert.equal(member.thinking, undefined);

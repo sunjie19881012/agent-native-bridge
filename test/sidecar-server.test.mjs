@@ -1720,9 +1720,9 @@ test('侧栏新建表单默认选中当前端，切端更新工作区与思考�
   get('create-target').value = dsh;
   await get('create-target').events.change();
   assert.equal(get('create-thinking').disabled, true);
-  assert.equal(get('create-thinking').children[0].textContent, 'DSH 仅支持原生设置');
+  assert.equal(get('create-thinking').children[0].textContent, '未取得模型列表，沿用原生设置');
   assert.equal(get('create-model').disabled, true);
-  assert.equal(get('create-model').children[0].textContent, 'DSH 仅支持原生设置');
+  assert.equal(get('create-model').children[0].textContent, '未取得模型列表，沿用原生设置');
   assert.equal(get('create-workspace-input').hidden, false);
   get('create-workspace-input').value = '/fixture/dsh';
   get('create-prompt').value = '';
@@ -1904,8 +1904,8 @@ test('新建面板只列原生模型和强度，切换不带旧档位，失败�
 
   get('create-target').value = dsh;
   await get('create-target').events.change();
-  assert.deepEqual(options(model), [['', 'DSH 仅支持原生设置']]);
-  assert.deepEqual(options(thinking), [['', 'DSH 仅支持原生设置']]);
+  assert.deepEqual(options(model), [['', '未取得模型列表，沿用原生设置']]);
+  assert.deepEqual(options(thinking), [['', '未取得模型列表，沿用原生设置']]);
   assert.ok(model.disabled && thinking.disabled);
 
   get('create-target').value = target;
@@ -3061,4 +3061,55 @@ test('侧栏 Markdown 保留原始标签与危险链接的字面内容且不创�
   assert.equal(nodes.filter(node => node.tag === 'a').length, 1);
   assert.equal(nodes.find(node => node.tag === 'a').href, 'http://example.test/');
   assert.ok(nodes.every(node => !['script', 'img', 'iframe'].includes(node.tag)));
+});
+
+test('MCP 的 ACP 创建入口保留显式模型与强度，不向其他端传递 DSH 的 off', async t => {
+  const agy = 'win-antigravity';
+  const calls = [];
+  const f = await fixture(t, {}, agy, { adapterMethods: { [agy]: {
+    create: async input => { calls.push(input); return { result: 'created', sessionId: 'test' }; }
+  } } });
+  const headers = { 'X-Bridge-Token': f.files.get(runtimeName).nudgeToken };
+  const create = { action: 'create', target: agy, title: 'test', workspacePath: 'C:\\fixture', model: 'neon', thinking: 'high' };
+  assert.equal((await f.request('POST', '/api/acp', create, headers)).status, 200);
+  assert.equal(calls[0].model, 'neon');
+  assert.equal(calls[0].thinking, 'high');
+  assert.equal((await f.request('POST', '/api/acp', { ...create, thinking: 'off' }, headers)).status, 400);
+  assert.equal(calls.length, 1);
+});
+
+test('直接发消息仅传递用户选择的覆盖值，切模型联动强度且不继承旧档位', async () => {
+  for (const mode of ['unknown', 'unchanged', 'model', 'thinking']) {
+    const row = panelRow('win-codex', 'demo');
+    if (mode !== 'unknown') row.runtime = { model: 'a', thinking: 'high' };
+    const snapshot = { prefs: { sessions: {} }, targets: { [row.target]: panelTarget([row]) } };
+    let sent;
+    const f = await panelFixture(snapshot, '', { grouped: false, dashboardToken: 'test', summary: { messages: [] },
+      requestOverride(route, options) {
+        if (route === '/api/projects?target=win-codex&sessionId=demo') return Response.json({
+          defaultModel: 'b', defaultThinking: 'low', models: [
+            { id: 'a', efforts: ['medium', 'high'] }, { id: 'b', efforts: ['low'], defaultThinking: 'low' }
+          ] });
+        if (route === '/api/dispatch-queue') {
+          sent = JSON.parse(options.body);
+          return Response.json({ result: 'accepted' });
+        }
+      } });
+    f.get('targets').children[0].events.click();
+    readerButton(f, '直接发消息').events.click();
+    await new Promise(resolve => setImmediate(resolve));
+    const nodes = descendants(f.get('direct-message'));
+    const [model, effort] = nodes.filter(n => n.tag === 'select');
+    assert.equal(model.value, mode === 'unknown' ? '' : 'a');
+    if (mode === 'model') {
+      model.value = 'b';
+      model.onchange();
+      assert.equal(effort.value, 'low');
+    }
+    if (mode === 'thinking') effort.value = 'medium';
+    nodes.find(n => n.tag === 'textarea').value = 'test';
+    await nodes.find(n => n.textContent === '仅发送' && n.tag === 'button').events.click();
+    assert.equal(sent.model, mode === 'model' ? 'b' : undefined);
+    assert.equal(sent.thinking, mode === 'model' ? 'low' : mode === 'thinking' ? 'medium' : undefined);
+  }
 });

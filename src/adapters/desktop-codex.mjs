@@ -1,3 +1,4 @@
+import { codexChoiceAllowed } from '../shared/codex-models.mjs';
 import { readPublicPage } from '../shared/conversation.mjs';
 import { createdSession, creationFailure, matchesWorkspace, workspaceLabel } from '../shared/creation.mjs';
 import { BridgeError, notSent, preflightFailure, unknownOutcome, writeFailure } from '../shared/errors.mjs';
@@ -226,14 +227,17 @@ export class DesktopCodex {
 
   async send({ sessionId, expectedWorkspace, prompt, operationId, mode, thinking, model }) {
     try {
+      if (!await codexChoiceAllowed(this, model, thinking)) return notSent('model_unsupported');
       return await this.withPipe(async client => {
         const { thread, turns } = await this.snapshot(client, sessionId, { expectedWorkspace: expectedWorkspace ?? null });
         const blocked = sendBlocked(sessionView(this.target, thread, turns[0]), mode);
         if (blocked) return blocked;
+        const overrides = supportedOverrides(client, 'send_message_to_thread', { thinking, model });
+        if (model && !overrides.model || thinking && !overrides.thinking) return notSent('model_unsupported');
         try {
           const receipt = await client.call('send_message_to_thread', {
             threadId: sessionId, hostId: 'local', prompt: '[AGY_BRIDGE_OP:' + operationId + ']\n' + prompt,
-            ...supportedOverrides(client, 'send_message_to_thread', { thinking, model })
+            ...overrides
           });
           if (receipt?.threadId !== sessionId) return unknownOutcome(operationId);
           return {
@@ -285,6 +289,7 @@ export class DesktopCodex {
 
   async create({ workspacePath, title, prompt, thinking, model }) {
     try {
+      if (!await codexChoiceAllowed(this, model, thinking)) return notSent('model_unsupported');
       return await this.withPipe(async client => {
         const projects = (await this.localProjects(client)).filter(project => matchesWorkspace(this.target, project.path, workspacePath));
         if (projects.length !== 1) return notSent(projects.length ? 'workspace_ambiguous' : 'workspace_not_found');
@@ -293,10 +298,12 @@ export class DesktopCodex {
         if (prompt === undefined && client.requiresInput('create_thread', 'prompt')) {
           return notSent('initial_prompt_required');
         }
+        const overrides = supportedOverrides(client, 'create_thread', { thinking, model });
+        if (model && !overrides.model || thinking && !overrides.thinking) return notSent('model_unsupported');
         try {
           const result = await client.call('create_thread', {
             title, ...(prompt !== undefined && { prompt }),
-            ...supportedOverrides(client, 'create_thread', { thinking, model }),
+            ...overrides,
             target: { type: 'project', projectId: project.projectId, environment: { type: 'local' } }
           });
           if (!localThread(result) || typeof result?.threadId !== 'string' || !result.threadId

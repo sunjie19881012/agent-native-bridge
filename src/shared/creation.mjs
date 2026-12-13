@@ -2,7 +2,11 @@ import { notSent } from './errors.mjs';
 import { workspaceKey } from './state.mjs';
 
 const reminder = '请在原窗口核对新会话的模型、思考强度与审批策略。';
-export const thinkingLevels = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+export const thinkingLevels = ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+
+export function supportsThinking(target, thinking) {
+  return thinkingLevels.includes(thinking) && (thinking !== 'off' || target === 'win-dsh' || target === '101-dsh');
+}
 
 export function workspaceLabel(workspacePath) {
   return workspacePath.split(/[\\/]+/).filter(Boolean).at(-1) || workspacePath;

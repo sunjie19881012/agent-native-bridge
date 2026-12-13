@@ -11,11 +11,12 @@ function syncLayout() {
     if (narrowBoard.matches) panel.setAttribute('popover', 'auto');
     else panel.removeAttribute('popover');
   }
-  if (narrowBoard.matches && reader) detail.showPopover();
+  if (narrowBoard.matches && reader && !byId('direct-message').open) detail.showPopover();
 }
 detail.addEventListener('toggle', event => {
-  if (event.newState === 'closed' && narrowBoard.matches && reader && !detail.matches(':popover-open')) closeReader();
+  if (event.newState === 'closed' && narrowBoard.matches && reader && !byId('direct-message').open && !detail.matches(':popover-open')) closeReader();
 });
+byId('direct-message').addEventListener('close', syncLayout, nativePanel?.listenerOptions);
 syncLayout();
 narrowBoard.addEventListener('change', syncLayout, nativePanel?.listenerOptions);
 setupGallery(byId('album'));

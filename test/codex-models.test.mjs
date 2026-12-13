@@ -14,7 +14,7 @@ import { validateConfig } from '../src/shared/config.mjs';
 const empty = { defaultModel: null, defaultThinking: null, models: [] };
 const config = "model = 'fixture-default' # model comment\nmodel_reasoning_effort = \"max\"";
 const cache = JSON.stringify({ identity: 'fixture-secret-data', models: [
-  { slug: 'fixture-secondary', priority: 20, display_name: 'Secondary', instructions_template: 'fixture-private-template',
+  { slug: 'fixture-secondary', priority: 20, default_reasoning_level: 'high', display_name: 'Secondary', instructions_template: 'fixture-private-template',
     supported_reasoning_levels: [{ effort: 'high' }, { effort: 'max', description: 'fixture-verbose-description' }] },
   { slug: 'fixture-hidden', priority: 0, visibility: 'hide' },
   { slug: 'fixture-default', priority: 10, supported_reasoning_levels: [{ effort: 'low' }, { effort: 'low' },
@@ -23,7 +23,7 @@ const cache = JSON.stringify({ identity: 'fixture-secret-data', models: [
 ] });
 const expected = { defaultModel: 'fixture-default', defaultThinking: 'max', models: [
   { id: 'fixture-default', label: 'fixture-default', efforts: ['low', 'none', 'ultra'] },
-  { id: 'fixture-secondary', label: 'Secondary', efforts: ['high', 'max'] }
+  { id: 'fixture-secondary', label: 'Secondary', defaultThinking: 'high', efforts: ['high', 'max'] }
 ] };
 
 test('Codex TOML 只识别顶层模型配置，兼容引号和注释并跳过其它多行值', () => {

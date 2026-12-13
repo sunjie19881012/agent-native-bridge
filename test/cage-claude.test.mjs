@@ -69,6 +69,20 @@ async function fixture(t, reply, settings = {}) {
 
 const returnArgs = (operationId, sessionId = session) => ({ sessionId, expectedWorkspace: workspace, operationId, prompt: '回执' });
 
+test('Cage 只在新建时查询模型，同一批请求复用只读结果', async t => {
+  const catalog = { models: [{ id: 'opus', label: 'Opus', efforts: ['high', 'xhigh'] }] };
+  const f = await fixture(t, ({ route, method }) => {
+    assert.equal(route, '/api/bridge/models');
+    assert.equal(method, 'GET');
+    return catalog;
+  });
+  const adapter = f.make();
+  assert.deepEqual(await adapter.models(session), { models: [] });
+  assert.deepEqual(await Promise.all([adapter.models(), adapter.models()]), [catalog, catalog]);
+  assert.equal((await adapter.send({ ...returnArgs('no-change'), model: 'opus' })).reason, 'model_unsupported');
+  assert.equal(f.calls.length, 1);
+});
+
 test('Cage 长讨论只投递一条消息，按 UTF-8 和客机 JSON 双重计量并保存完整原文', async t => {
   const sent = [];
   const f = await fixture(t, ({ method, body }) => {

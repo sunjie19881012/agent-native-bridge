@@ -63,6 +63,8 @@ function catalogParsers(thinkingLevels) {
       const efforts = Array.isArray(model.efforts) ? model.efforts : [];
       normalized.push({
         id, label: normalizeCodexModel(model.label) ?? id,
+        ...(efforts.includes(model.defaultThinking) && thinkingLevels.includes(model.defaultThinking)
+          && { defaultThinking: model.defaultThinking }),
         efforts: [...new Set(efforts.filter(effort => thinkingLevels.includes(effort)))]
       });
     }
@@ -82,7 +84,7 @@ function catalogParsers(thinkingLevels) {
     const visible = cache.models.filter(model => model && model.visibility !== 'hide')
       .sort((a, b) => priority(a) - priority(b));
     return combineCodexCatalog(null, visible.map(model => ({
-      id: model.slug, label: model.display_name,
+      id: model.slug, label: model.display_name, defaultThinking: model.default_reasoning_level,
       efforts: Array.isArray(model.supported_reasoning_levels)
         ? model.supported_reasoning_levels.map(level => typeof level === 'string' ? level : level?.effort) : []
     }))).models;
@@ -93,6 +95,16 @@ function catalogParsers(thinkingLevels) {
 
 const { normalizeCodexModel, parseCodexConfig, parseCodexModelsCache, combineCodexCatalog } = catalogParsers(thinkingLevels);
 export { normalizeCodexModel, parseCodexConfig, parseCodexModelsCache, combineCodexCatalog };
+
+// Check known combinations without treating a missing cache entry as an invalid
+// model. A configured desktop model may be newer than its local CLI cache.
+export async function codexChoiceAllowed(adapter, model, thinking) {
+  if (thinking === 'off') return false;
+  if (!model || !thinking || !adapter.models) return true;
+  const catalog = await adapter.models();
+  const entry = catalog?.models?.find(row => row.id === model);
+  return !entry || entry.efforts.includes(thinking);
+}
 
 export async function readLocalCodexModels({ codexHome = path.join(homedir(), '.codex'), readFile = readText } = {}) {
   const read = name => Promise.resolve().then(() => readFile(path.join(codexHome, name), 'utf8')).catch(() => null);

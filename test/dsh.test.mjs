@@ -38,6 +38,8 @@ function fixture(target, { auth = false, writes, createResponse, chat, inspected
     const { action, input } = JSON.parse(options.body);
     calls.push({ action, input });
     if (auth && options.headers.Cookie !== cookie) return new Response(null, { status: 401 });
+    if (action === 'models') return response({ hostId: id, defaultModel: 'ds/chat', defaultThinking: 'off',
+      models: [{ id: 'ds/chat', label: 'Chat', efforts: ['off', 'high'] }] });
     if (action === 'list') return response({ hostId: id, tasks });
     const row = tasks.find(task => task.nativeTaskId === input.nativeTaskId);
     assert.equal(input.workspacePath, row.workspacePath);
@@ -74,6 +76,24 @@ function fixture(target, { auth = false, writes, createResponse, chat, inspected
     adapter, calls, workspacePath, expectedWorkspace, setState(value) { state = value; tasks[0].running = value !== 'idle'; }
   };
 }
+
+for (const target of ['win-dsh', '101-dsh']) test(target + ' 会话设置走专用操作，核对原生确认并阻止旧插件误发', async () => {
+  const model = 'ds/chat', thinking = 'off';
+  const f = fixture(target, { writes(action, input) {
+    if (action === 'createWithModel') return response({ hostId: target + '-host', nativeTaskId: input.sessionId,
+      workspacePath: input.workspacePath, independent: true, model: { provider: 'ds', model: 'chat', reasoningEffort: 'high' } });
+    if (action === 'sendWithModel') return Response.json({ ok: false, error: { code: 'UNKNOWN_ACTION' } }, { status: 409 });
+    assert.fail(action);
+  } });
+  assert.equal((await f.adapter.models()).defaultThinking, thinking);
+  const send = await f.adapter.send({ sessionId: original, expectedWorkspace: f.workspacePath, prompt: 'test', model, thinking });
+  assert.equal(send.reason, 'model_unsupported');
+  const result = await f.adapter.create({ workspacePath: f.workspacePath, title: 'test', model, thinking, prompt: 'test' });
+  assert.equal(result.reason, 'model_unsupported');
+  const requests = f.calls.filter(c => c.action.endsWith('WithModel'));
+  assert.deepEqual(requests.map(c => c.input.thinking), ['off', 'off']);
+  assert.ok(!f.calls.some(c => c.action === 'send' || c.action === 'create'));
+});
 
 test('DSH 按相邻消息补齐派单轮次，并按 inspect 标记已完成回复', async () => {
   const ready = { id: 'answer', role: 'assistant', text: 'READY', turnId: '1' };

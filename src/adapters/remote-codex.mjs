@@ -5,7 +5,7 @@ import { connectDaemon } from './ssh-daemon.mjs';
 import { connectRemoteDesktop } from './ssh-desktop.mjs';
 import { DesktopCodex } from './desktop-codex.mjs';
 import { sshRelayArgs } from './ssh-relay.mjs';
-import { codexModelsRelay, combineCodexCatalog } from '../shared/codex-models.mjs';
+import { codexChoiceAllowed, codexModelsRelay, combineCodexCatalog } from '../shared/codex-models.mjs';
 import { readPublicPage } from '../shared/conversation.mjs';
 import { createdSession, creationFailure } from '../shared/creation.mjs';
 import { BridgeError, notSent, preflightFailure, unknownOutcome, writeFailure } from '../shared/errors.mjs';
@@ -34,6 +34,7 @@ export class RemoteCodex {
       this.desktop = new DesktopCodex({
         target, workspaces: config.workspaces, connect: () => connectRemoteDesktop(this.config, this.spawnProcess)
       });
+      this.desktop.models = () => this.models();
     }
   }
 
@@ -189,6 +190,7 @@ export class RemoteCodex {
 
   async send({ sessionId, expectedWorkspace, prompt, operationId, mode, thinking, model }) {
     if (this.desktop) return this.desktop.send({ sessionId, expectedWorkspace, prompt, operationId, mode, thinking, model });
+    if (!await codexChoiceAllowed(this, model, thinking)) return notSent('model_unsupported');
     try {
       return await this.withDaemon(async client => {
         const workspace = expectedWorkspace ?? null;
@@ -206,6 +208,7 @@ export class RemoteCodex {
 
         const steer = observed.status.state === 'active';
         const expectedTurnId = observed.status.activeTurnId;
+        if (steer && (model || thinking)) return notSent('model_unsupported');
         if (steer && !expectedTurnId) return notSent('target_execution_changed');
         try {
           const ack = await client.request(steer ? 'turn/steer' : 'turn/start', {
@@ -267,6 +270,8 @@ export class RemoteCodex {
 
   async create({ workspacePath, title, prompt, thinking, model }) {
     if (this.desktop) return this.desktop.create({ workspacePath, title, prompt, thinking, model });
+    if (!await codexChoiceAllowed(this, model, thinking)) return notSent('model_unsupported');
+    if (thinking && prompt === undefined) return notSent('initial_prompt_required');
     if (!workspaceKey(target, workspacePath)) return notSent('workspace_not_found');
     try {
       return await this.withDaemon(async client => {

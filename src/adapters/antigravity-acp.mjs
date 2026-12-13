@@ -277,7 +277,7 @@ export class AntigravityAcp {
     this.setOptions(row, reply.configOptions);
     this.defaults = structuredClone(row.options);
     const applied = await this.applyOptions(client, row, model, thinking);
-    return { result: 'created', sessionId: row.sessionId, workspacePath, title, ...(prompt && {
+    return { result: 'created', sessionId: row.sessionId, workspacePath, title, ...((prompt || !applied) && {
       promptDelivery: applied ? this.startPrompt(client, row, prompt, operationId) : notSent('model_unsupported')
     }) };
   }

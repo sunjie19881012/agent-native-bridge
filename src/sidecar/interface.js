@@ -12,10 +12,14 @@ function modelPicker(model, thinking, target, catalog, runtime = {}, reason = ''
   const option = (value, text = value) => Object.assign(document.createElement('option'), { value, textContent: text });
   const actual = value => value && value !== '未报告' ? value : '';
   const models = catalog?.models ?? [];
-  const current = actual(runtime?.model) || catalog?.defaultModel;
-  const currentEffort = actual(runtime?.thinking) || (current === catalog?.defaultModel ? catalog?.defaultThinking : '');
-  const native = target?.endsWith('-dsh') ? 'DSH 仅支持原生设置' : target === 'cage-claude' ? '请在 Cage 中调整' : '';
-  const unavailable = native || reason || (!models.length || catalog?.supportsModel === false ? '未取得模型列表，沿用原生设置' : '');
+  const existing = !!catalog?.existing;
+  const current = actual(catalog?.session?.model) || actual(runtime?.model) || (!existing && catalog?.defaultModel) || '';
+  const currentEffort = actual(catalog?.session?.thinking) || (current === actual(runtime?.model) && actual(runtime?.thinking))
+    || (!existing && current === catalog?.defaultModel ? catalog?.defaultThinking : '');
+  const unavailable = reason || (existing && target === 'cage-claude' ? '请在 Cage 中调整' : '')
+    || (!models.length || catalog?.supportsModel === false ? '未取得模型列表，沿用原生设置' : '');
+  model.original = existing ? current : '';
+  thinking.original = existing ? currentEffort : '';
   const disabled = (field, value, message) => {
     const text = value ? value + ' · ' + message : message;
     field.replaceChildren(option('', text));
@@ -33,25 +37,25 @@ function modelPicker(model, thinking, target, catalog, runtime = {}, reason = ''
   const selected = models.find(item => item.id === current);
   model.disabled = false;
   model.title = '';
-  model.replaceChildren(option('', current && !selected ? '沿用当前模型 (' + current + ')' : '沿用原生设置'),
+  model.replaceChildren(option('', current && !selected ? current + ' · 目录未列出，沿用设置' : existing ? '保持原会话模型' : '沿用原生设置'),
     ...models.map(item => option(item.id, item.label || item.id)));
   model.value = selected?.id ?? '';
   model.onchange = () => {
     const choice = models.find(item => item.id === model.value);
     const efforts = choice?.efforts ?? [];
-    const initial = (choice?.id ?? current) === current ? currentEffort : '';
+    const initial = (choice?.id ?? current) === current ? currentEffort : choice?.defaultThinking;
     if (inputs?.thinking === false) {
       disabled(thinking, initial, '当前接口不支持调整强度');
       return;
     }
     if (!efforts.length) {
-      disabled(thinking, initial, !choice ? '沿用原生设置' : target === 'win-antigravity'
+      disabled(thinking, initial, !choice ? existing ? '保持原会话强度' : '沿用原生设置' : target === 'win-antigravity'
         ? '该模型尚未回报可选强度' : '客户端未提供可选强度');
       return;
     }
     thinking.disabled = false;
     thinking.title = '';
-    thinking.replaceChildren(option('', '沿用原生设置'), ...efforts.map(value => option(value)));
+    thinking.replaceChildren(option('', existing && choice.id === current ? '保持原会话强度' : '沿用原生设置'), ...efforts.map(value => option(value)));
     thinking.value = efforts.includes(initial) ? initial : '';
   };
   model.onchange();
@@ -59,6 +63,15 @@ function modelPicker(model, thinking, target, catalog, runtime = {}, reason = ''
     disabled(model, selected?.label || current, '当前接口不支持切换模型');
     model.onchange = null;
   }
+}
+
+// An untouched selection must never overwrite an existing session on send.
+function modelOverrides(model, thinking) {
+  const changed = !model.disabled && model.value && model.value !== model.original;
+  return {
+    ...(changed && { model: model.value }),
+    ...(!thinking.disabled && thinking.value && (changed || thinking.value !== thinking.original) && { thinking: thinking.value })
+  };
 }
 
 // Both pages receive the host identity directly. Never infer it from the latest dispatch.
