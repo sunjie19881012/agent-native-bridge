@@ -6,11 +6,53 @@ const agentProfiles = {
 const validPanelId = value => typeof value === 'string' && value.length === 36
   && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value);
 
+function approvalLabel(mode) {
+  return ({ auto: 'Auto · 自动审核', default: '默认审批', 'workspace-write': '工作区写入',
+    'accept-edits': '自动接受编辑', plan: '规划模式', custom: '自定义审批', 'danger-full-access': '完全访问' })[mode] || mode;
+}
+
+function approvalPicker(model, target, catalog, runtime, reason, option) {
+  if (!['win-antigravity', 'win-dsh', '101-dsh'].includes(target)) {
+    if (model.approval) {
+      model.approval.parentElement.remove();
+      delete model.approval;
+    }
+    return;
+  }
+  if (!model.approval) {
+    const label = document.createElement('label');
+    label.className = 'approval-field';
+    label.textContent = '审批模式';
+    const field = document.createElement('select');
+    field.setAttribute('aria-label', '审批模式');
+    if (model.name === 'model') field.name = 'approvalMode';
+    label.append(field);
+    const anchor = model.closest('label,span,.create-row') ?? model;
+    anchor.after(label);
+    model.approval = field;
+  }
+  const field = model.approval;
+  const modes = catalog?.approvalModes ?? [];
+  const current = catalog?.session?.approvalMode || runtime?.approvalMode;
+  field.original = catalog?.existing ? current || '' : '';
+  const selected = catalog?.existing ? current : catalog?.defaultApprovalMode;
+  field.disabled = !!reason || !modes.length;
+  const fallback = reason || (current ? approvalLabel(current) + ' · 保持不变'
+    : catalog?.existing ? '保持原会话设置' : '沿用客户端设置');
+  field.replaceChildren(...(!modes.includes(selected) ? [option('', fallback)] : []),
+    ...modes.map(value => option(value, approvalLabel(value))));
+  field.value = modes.includes(selected) ? selected : '';
+  field.title = !modes.length ? fallback : target.endsWith('-dsh')
+    ? 'DSH Auto 可访问工作区外的文件，由原生审核器评估风险，必要时仍会请求确认'
+    : 'Auto 由 Antigravity 自动审核，必要时仍会请求确认';
+}
+
 // Each panel uses the same native catalog. A missing catalog never implies
 // that all effort levels are supported.
 function modelPicker(model, thinking, target, catalog, runtime = {}, reason = '') {
   const option = (value, text = value) => Object.assign(document.createElement('option'), { value, textContent: text });
   const actual = value => value && value !== '未报告' ? value : '';
+  approvalPicker(model, target, catalog, runtime, reason, option);
   const models = catalog?.models ?? [];
   const existing = !!catalog?.existing;
   const current = actual(catalog?.session?.model) || actual(runtime?.model) || (!existing && catalog?.defaultModel) || '';
@@ -68,7 +110,9 @@ function modelPicker(model, thinking, target, catalog, runtime = {}, reason = ''
 // An untouched selection must never overwrite an existing session on send.
 function modelOverrides(model, thinking) {
   const changed = !model.disabled && model.value && model.value !== model.original;
+  const approval = model.approval;
   return {
+    ...(approval && !approval.disabled && approval.value && approval.value !== approval.original && { approvalMode: approval.value }),
     ...(changed && { model: model.value }),
     ...(!thinking.disabled && thinking.value && (changed || thinking.value !== thinking.original) && { thinking: thinking.value })
   };

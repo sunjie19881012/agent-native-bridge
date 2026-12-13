@@ -11,7 +11,7 @@ import { bridgeTargets, quotaPeriodMs, readLocalJson } from '../shared/bridge-ca
 import { combineCodexCatalog, normalizeCodexModel } from '../shared/codex-models.mjs';
 import { readConfig, stateDirectory, writeJsonAtomic } from '../shared/config.mjs';
 import { hasDispatchedTurn } from '../shared/conversation.mjs';
-import { supportsThinking, workspaceProjects } from '../shared/creation.mjs';
+import { supportsApproval, supportsThinking, workspaceProjects } from '../shared/creation.mjs';
 import { getDeepSeekPricingTier, readDshUsageSummary } from '../shared/dsh-usage.mjs';
 import { errorDetails } from '../shared/errors.mjs';
 import { workspaceKey } from '../shared/state.mjs';
@@ -42,6 +42,7 @@ const validOperationId = value => typeof value === 'string' && /^[A-Za-z0-9][A-Z
 const themeModes = new Set(['auto', 'dark', 'light']);
 const creationMessages = {
   model_unsupported: '目标端未确认模型或思考强度，请重新读取模型列表后再试',
+  approval_mode_unsupported: '目标端未确认审批模式，消息未发送。请重新读取可选模式',
   initial_prompt_required: '该端新建会话需要填写首条消息',
   workspace_not_found: '未在目标端找到匹配的工作区项目',
   workspace_ambiguous: '目标端有多个同路径的工作区项目，请在原窗口核对',
@@ -267,15 +268,16 @@ export async function startSidecar({
     previous: savedDiscussions, directory, config: config.discussion, adapters, clock,
     save: value => save('discussions.json', value),
     cancelDispatch: operationId => dispatchQueue.edit(operationId, 'cancel'),
-    dispatch: (member, job, roomId) => enqueueDiscussion(member.target === 'cage-claude' ? { ...member, model: undefined, thinking: undefined } : member,
+    dispatch: (member, job, roomId) => enqueueDiscussion(member.target === 'cage-claude' ? { ...member, model: undefined, thinking: undefined }
+      : { ...member, approvalMode: job.approvalMode },
       job.prompt, job.operationId, { roomId, existingModerator: member.existing === true, deadline: job.deadline },
       null, job.retryDelivery ? job.recallAttempt : undefined)
   });
 
   function enqueueDiscussion(destination, prompt, operationId, notice = {}, source = null, recallAttempt) {
-    const { target, sessionId, workspacePath, model, thinking } = destination;
+    const { target, sessionId, workspacePath, model, thinking, approvalMode } = destination;
     return dispatchQueue.enqueue({ target, source, recallAttempt,
-      input: { sessionId, expectedWorkspace: workspacePath, operationId, prompt, model, thinking, mode: 'queue' },
+      input: { sessionId, expectedWorkspace: workspacePath, operationId, prompt, model, thinking, ...(approvalMode && { approvalMode }), mode: 'queue' },
       notice: { operationId, workspacePath, gitSummary: false, ...notice } });
   }
 
@@ -694,13 +696,18 @@ export async function startSidecar({
   async function listModels(target, sessionId) {
     const catalog = await Promise.resolve().then(() => adapters[target].models?.(sessionId)).catch(() => null);
     const result = combineCodexCatalog(catalog, catalog?.models);
+    if (Array.isArray(catalog?.approvalModes)) {
+      result.approvalModes = catalog.approvalModes.filter(mode => supportsApproval(target, mode));
+      if (result.approvalModes.includes(catalog.defaultApprovalMode)) result.defaultApprovalMode = catalog.defaultApprovalMode;
+    }
     if (sessionId && codexTargets.includes(target)) {
       const row = await Promise.resolve().then(() => adapters[target].status(sessionId)).catch(() => null);
       if (row?.sessionId === sessionId && row.runtime) {
         result.session = { model: normalizeCodexModel(row.runtime.model), thinking: normalizeCodexModel(row.runtime.thinking) };
       }
     } else if (sessionId && (target === 'win-antigravity' || catalog?.session)) {
-      result.session = catalog?.session ?? { model: result.defaultModel, thinking: result.defaultThinking };
+      result.session = catalog?.session ?? { model: result.defaultModel, thinking: result.defaultThinking,
+        ...(result.defaultApprovalMode && { approvalMode: result.defaultApprovalMode }) };
     }
     return result;
   }
@@ -730,7 +737,10 @@ export async function startSidecar({
   }
 
   async function createSession(body, uiConversationId, answer, hostView, fromDashboard) {
-    const { target, workspacePath, thinking } = body;
+    const { target, workspacePath, thinking, approvalMode } = body;
+    if (approvalMode !== undefined && !supportsApproval(target, approvalMode)) {
+      return answer(400, { error: 'approval_mode_unsupported', message: '请选择目标端支持的审批模式' });
+    }
     if (!isTarget(target) || !adapters[target]?.create) return answer(400, { error: 'invalid_target', message: '请选择已配置的目标端' });
     if (typeof workspacePath !== 'string' || workspacePath.length > 4096 || !workspaceKey(target, workspacePath)) {
       return answer(400, { error: 'invalid_workspace', message: '请填写目标端的工作区绝对路径' });
@@ -776,7 +786,7 @@ export async function startSidecar({
     const result = await adapters[target].create({
       workspacePath, title, ...(prompt !== undefined && { prompt: operationId ? '[AGY_BRIDGE_OP:' + operationId + ']\n' + prompt : prompt }),
       ...(target === antigravityCatalogTarget && operationId && { operationId }),
-      ...(thinking && { thinking }), ...(model && { model })
+      ...(thinking && { thinking }), ...(model && { model }), ...(approvalMode && { approvalMode })
     });
     if (result.result !== 'created') {
       const unknown = result.result === 'unknown';
@@ -796,7 +806,8 @@ export async function startSidecar({
   }
 
   async function discussionDispatch(body, answer) {
-    const { target, sessionId, workspacePath, operationId, model, thinking } = body;
+    const { target, sessionId, workspacePath, operationId, model, thinking, approvalMode } = body;
+    if (approvalMode !== undefined && !supportsApproval(target, approvalMode)) return answer(400, { error: '请选择有效的审批模式' });
     if (!isTarget(target) || !adapters[target]?.send || !workspaceKey(target, workspacePath)
         || !validOperationId(operationId) || typeof body.prompt !== 'string' || !body.prompt.trim() || body.prompt.length > 110_000
         || model !== undefined && !normalizeCodexModel(model) || thinking !== undefined && !supportsThinking(target, thinking)) {
@@ -821,13 +832,13 @@ export async function startSidecar({
     if (prompt.length > 128_000) return answer(400, { error: '派单内容与附件说明合计过长' });
     if (sessionId !== undefined) {
       if (!isSession(sessionId)) return answer(400, { error: '请选择现有会话' });
-      const result = await enqueueDiscussion({ target, sessionId, workspacePath, model, thinking }, prompt, operationId, {}, source);
+      const result = await enqueueDiscussion({ target, sessionId, workspacePath, model, thinking, approvalMode }, prompt, operationId, {}, source);
       heartbeat.nudge(target);
       return answer(200, result);
     }
     if (typeof body.title !== 'string' || !body.title.trim() || body.title.length > 120) return answer(400, { error: '请填写新会话标题' });
     const result = await discussions.dispatchNew(operationId, () => adapters[target].create({ workspacePath,
-      title: body.title.trim(), prompt: '[AGY_BRIDGE_OP:' + operationId + ']\n' + prompt, model, thinking, operationId }),
+      title: body.title.trim(), prompt: '[AGY_BRIDGE_OP:' + operationId + ']\n' + prompt, model, thinking, operationId, ...(approvalMode && { approvalMode }) }),
     async receipt => {
       if (receipt.result === 'created' && (receipt.promptDelivery?.result === 'accepted' || receipt.promptDelivery === undefined)) {
         await rememberDispatch({ target, sessionId: receipt.sessionId, workspacePath, action: 'create', tracking: true, operationId,
@@ -1081,11 +1092,12 @@ export async function startSidecar({
         return answer(200, { ok: true });
       }
       if (url.pathname === '/api/dispatch-queue') {
-        const { target, sessionId, expectedWorkspace, operationId, prompt, model, thinking, proof,
+        const { target, sessionId, expectedWorkspace, operationId, prompt, model, thinking, approvalMode, proof,
           conversationId, projectId, dispatchStartedAt, autoReadOnFinish, gitSummary, reviewTarget, reviewSessionId, reviewWorkspace } = body;
         if (!isTarget(target) || !adapters[target]?.send || !isSession(sessionId) || !validOperationId(operationId)
             || !workspaceKey(target, expectedWorkspace) || typeof prompt !== 'string' || !prompt.trim() || prompt.length > 128_000
             || invalidHostIds(body) || (model !== undefined && !normalizeCodexModel(model))
+            || approvalMode !== undefined && (!queueViaUi || !supportsApproval(target, approvalMode))
             || (thinking !== undefined && !supportsThinking(target, thinking))) {
           return answer(400, { error: 'invalid_queued_dispatch' });
         }
@@ -1125,7 +1137,7 @@ export async function startSidecar({
           return answer(200, { result: 'not_sent', reason: 'invalid_review_target' });
         }
         const result = await dispatchQueue.enqueue({ target, source,
-          input: { sessionId, expectedWorkspace, operationId, prompt, model, thinking, mode: 'queue' },
+          input: { sessionId, expectedWorkspace, operationId, prompt, model, thinking, ...(approvalMode && { approvalMode }), mode: 'queue' },
           notice: { operationId, workspacePath: expectedWorkspace, dispatchStartedAt, autoReadOnFinish, gitSummary, reviewer }
         });
         heartbeat.nudge(target);

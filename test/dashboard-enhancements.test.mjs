@@ -59,15 +59,15 @@ test('ACP 只读查询已有会话并合并并发请求，不把当前模型的�
         { id: 'thought_level', type: 'select', currentValue: 'high', options: [
           { value: 'low' }, { value: 'high' }
         ] },
-        { id: 'mode', type: 'select', options: [{ value: 'auto' }] }
+        { id: 'mode', type: 'select', currentValue: 'default', options: [{ value: 'default' }, { value: 'auto' }] }
       ] };
     }
   }) });
   const [catalog, direct] = await Promise.all([adapter.models(), adapter.models('fixture')]);
-  assert.deepEqual(catalog, { defaultModel: 'neon', defaultThinking: 'high', models: [
+  assert.deepEqual(catalog, { approvalModes: ['default', 'auto'], defaultApprovalMode: 'auto', defaultModel: 'neon', defaultThinking: 'high', models: [
     { id: 'neon', label: 'Neon', efforts: ['low', 'high'] }, { id: 'other', label: 'Other', efforts: [] }
   ] });
-  assert.deepEqual(direct, catalog);
+  assert.deepEqual(direct, { ...catalog, defaultApprovalMode: 'default' });
   assert.deepEqual(await adapter.models(), catalog);
   assert.equal((await adapter.models('unknown')).models.length, 0);
   assert.deepEqual(requests, ['session/load']);
@@ -104,6 +104,40 @@ test('ACP 切模型后使用新回报的强度，拒绝旧档位，保留原模�
     model: 'second', thinking: 'high', prompt: '不能发送', operationId: 'bad-level' });
   assert.equal(delivery.reason, 'model_unsupported');
   assert.deepEqual(calls, ['second']);
+});
+
+test('ACP 新会话先核对 Auto，已有会话仅按明确选择调整，未确认时不投递', async () => {
+  const workspacePath = 'E:\\fixture';
+  const calls = [];
+  let id = 0;
+  const option = currentValue => ({ id: 'mode', type: 'select', currentValue,
+    options: ['default', 'auto', 'plan', 'accept-edits'].map(value => ({ value })) });
+  const adapter = new AntigravityAcp({ catalog: () => null, open: async () => ({
+    async request(method, args) {
+      if (method === 'session/new') return { sessionId: 's' + ++id, configOptions: [option('default')] };
+      if (method === 'session/set_config_option') {
+        assert.equal(args.configId, 'mode');
+        calls.push([args.sessionId, args.value]);
+        return { configOptions: [option(args.sessionId === 's3' ? 'default' : args.value)] };
+      }
+      if (method === 'session/prompt') {
+        calls.push([args.sessionId, 'prompt']);
+        return new Promise(() => {});
+      }
+      assert.fail(method);
+    }
+  }) });
+  const newSession = { title: '设置', workspacePath };
+  await adapter.create({ ...newSession, prompt: 'test' });
+  assert.equal((await adapter.status('s1')).runtime.approvalMode, 'auto');
+  await adapter.create({ ...newSession, approvalMode: 'plan' });
+  await adapter.send({ sessionId: 's2', expectedWorkspace: workspacePath, prompt: 'test', operationId: 'keep' });
+  assert.equal((await adapter.status('s2')).runtime.approvalMode, 'plan');
+  const rejected = await adapter.create({ ...newSession, prompt: 'test' });
+  assert.equal(rejected.promptDelivery.reason, 'approval_mode_unsupported');
+  await adapter.create({ ...newSession, approvalMode: 'default' });
+  await adapter.send({ sessionId: 's4', expectedWorkspace: workspacePath, prompt: 'test', operationId: 'change', approvalMode: 'auto' });
+  assert.deepEqual(calls, [['s1','auto'], ['s1','prompt'], ['s2','plan'], ['s2','prompt'], ['s3','auto'], ['s4','auto'], ['s4','prompt']]);
 });
 
 test('ACP uses advertised model and reasoning options and confirms the resulting values', async () => {

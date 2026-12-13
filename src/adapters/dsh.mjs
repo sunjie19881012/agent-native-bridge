@@ -4,7 +4,8 @@ import { createdSession, creationFailure, matchesWorkspace, workspaceProjects } 
 import { BridgeError, notSent, preflightFailure, unknownOutcome } from '../shared/errors.mjs';
 import { checkIdentity, sendBlocked, sessionView, uuidPattern, withLatest, workspaceKey } from '../shared/state.mjs';
 
-const actions = new Set(['list', 'inspect', 'conversation', 'models', 'createWithModel', 'sendWithModel', 'create', 'send', 'interrupt']);
+const actions = new Set(['list', 'inspect', 'conversation', 'models', 'createWithModel', 'sendWithModel',
+  'createWithSettings', 'sendWithSettings', 'create', 'send', 'interrupt']);
 const mismatch = () => new BridgeError('SESSION_IDENTITY_MISMATCH', 'DSH 会话、主机或工作区与目标不符。');
 const invalid = () => new BridgeError('DSH_INVALID_RESPONSE', 'DSH Bridge 回执格式有误。');
 
@@ -107,7 +108,7 @@ export class DshAdapter {
     if (!response.ok || envelope?.ok !== true) {
       const rejected = new BridgeError('DSH_REJECTED', 'DSH Bridge 拒绝了请求。');
       if (envelope?.error?.code === 'BINDING_MISMATCH') throw mismatch();
-      if (['MODEL_UNSUPPORTED', 'UNKNOWN_ACTION', 'MODEL_BUSY'].includes(envelope?.error?.code)) {
+      if (['MODEL_UNSUPPORTED', 'APPROVAL_MODE_UNSUPPORTED', 'UNKNOWN_ACTION', 'MODEL_BUSY'].includes(envelope?.error?.code)) {
         throw new BridgeError(envelope.error.code, 'DSH 未应用会话设置');
       }
       throw rejected;
@@ -155,9 +156,11 @@ export class DshAdapter {
   }
 
   async models(sessionId) {
-    const identity = sessionId ? this.identity(sessionId, await this.directory()) : {};
+    const tasks = sessionId ? await this.directory() : [];
+    const identity = sessionId ? this.identity(sessionId, tasks) : {};
     const result = await this.call('models', identity);
     this.checkHost(result);
+    if (result.session) result.session.approvalMode ??= tasks.find(task => task.nativeTaskId === sessionId)?.approvalMode;
     return result;
   }
 
@@ -171,21 +174,27 @@ export class DshAdapter {
       status: { type: row.state, activeFlags: approval ? ['waitingOnApproval'] : [] },
       activeTurnId: row.activeExecutionId, updatedAt: row.updatedAt ?? row.createdAt
     };
-    return { ...withLatest(sessionView(this.target, thread, null, approval), latest), activeTurnId: row.activeExecutionId ?? null };
+    const view = withLatest(sessionView(this.target, thread, null, approval), latest);
+    if (typeof row.approvalMode === 'string') view.runtime = { ...view.runtime, approvalMode: row.approvalMode };
+    return { ...view, activeTurnId: row.activeExecutionId ?? null };
   }
 
   async inspect(sessionId, expectedWorkspace, tasks) {
-    const identity = this.identity(sessionId, tasks ?? await this.directory(), expectedWorkspace);
+    tasks ??= await this.directory();
+    const identity = this.identity(sessionId, tasks, expectedWorkspace);
     const result = await this.call('inspect', identity);
     this.checkSession(result, identity);
+    result.approvalMode ??= tasks.find(task => task.nativeTaskId === sessionId)?.approvalMode;
     return { identity, status: this.view(result, identity), deliveryModes: result.deliveryModes };
   }
 
   listed(task) {
-    return sessionView(this.target, {
+    const view = sessionView(this.target, {
       id: task.nativeTaskId, cwd: task.workspacePath, title: this.conceal(task.title),
       status: task.running ? 'active' : 'idle', updatedAt: task.updatedAt ?? task.createdAt
     });
+    if (typeof task.approvalMode === 'string') view.runtime = { ...view.runtime, approvalMode: task.approvalMode };
+    return view;
   }
 
   async projects() {
@@ -266,7 +275,7 @@ export class DshAdapter {
     return includeTurnStatus ? { ...view, recentTurns: [...completed].map(id => ({ id, status: 'completed' })) } : view;
   }
 
-  async send({ sessionId, expectedWorkspace, prompt, operationId = randomUUID(), mode = 'queue', model, thinking }) {
+  async send({ sessionId, expectedWorkspace, prompt, operationId = randomUUID(), mode = 'queue', model, thinking, approvalMode }) {
     let observed;
     try { observed = await this.inspect(sessionId, expectedWorkspace ?? null); }
     catch (error) { return preflightFailure(error, operationId); }
@@ -275,7 +284,8 @@ export class DshAdapter {
     if (Array.isArray(observed.deliveryModes) && !observed.deliveryModes.includes(mode)) return notSent('delivery_mode_unsupported');
     const nativeId = nativeRequestId(this.target, sessionId, operationId);
     try {
-      const result = await this.call(model || thinking ? 'sendWithModel' : 'send', {
+      const result = await this.call(approvalMode ? 'sendWithSettings' : model || thinking ? 'sendWithModel' : 'send', {
+        ...(approvalMode && { approvalMode }),
         ...(model && { model }), ...(thinking && { thinking }),
         ...observed.identity, operationId: nativeId, deliveryMode: mode, prompt: '[AGY_BRIDGE_OP:' + operationId + ']\n' + prompt
       });
@@ -285,6 +295,7 @@ export class DshAdapter {
       return { result: 'accepted', operationId, sessionId, turnId: null, beforeTurnId: observed.status.latestTurn?.id ?? null };
     } catch (error) {
       if (error.code === 'MODEL_BUSY') return notSent(mode === 'queue' ? 'queue_waiting_for_idle' : 'state_changed_before_send');
+      if (error.code === 'APPROVAL_MODE_UNSUPPORTED' || approvalMode && error.code === 'UNKNOWN_ACTION') return notSent('approval_mode_unsupported');
       if (['MODEL_UNSUPPORTED', 'UNKNOWN_ACTION'].includes(error.code)) return notSent('model_unsupported');
       if (['DSH_REQUEST_TOO_LARGE', 'DSH_UNAUTHORIZED', 'DSH_BRIDGE_AUTH_FAILED', 'SESSION_IDENTITY_MISMATCH'].includes(error.code)) {
         return preflightFailure(error, operationId);
@@ -307,7 +318,7 @@ export class DshAdapter {
     } catch { return unknownOutcome(); }
   }
 
-  async create({ workspacePath, title, prompt, operationId, model, thinking }) {
+  async create({ workspacePath, title, prompt, operationId, model, thinking, approvalMode }) {
     const sessionId = 'session-collab-' + (operationId
       ? nativeRequestId(this.target, 'create:' + workspaceKey(this.target, workspacePath), operationId) : randomUUID());
     let anchor, view;
@@ -326,15 +337,18 @@ export class DshAdapter {
     }
     try {
       if (!view) {
-        view = await this.call(model || thinking ? 'createWithModel' : 'create', { ...anchor, sessionId, title,
+        view = await this.call(approvalMode ? 'createWithSettings' : model || thinking ? 'createWithModel' : 'create', { ...anchor, sessionId, title,
+          ...(approvalMode ? { approvalMode } : { preferAuto: true }),
           ...(model && { model }), ...(thinking && { thinking }) });
         this.checkSession(view, { nativeTaskId: sessionId, workspacePath: anchor.workspacePath });
       }
     } catch (error) {
+      if (error.code === 'APPROVAL_MODE_UNSUPPORTED' || approvalMode && error.code === 'UNKNOWN_ACTION') return { ...notSent('approval_mode_unsupported'), sessionId };
       if (['MODEL_UNSUPPORTED', 'UNKNOWN_ACTION', 'MODEL_BUSY'].includes(error.code)) return { ...notSent('model_unsupported'), sessionId };
       return { ...creationFailure(error), sessionId };
     }
     const actual = view.runtime ?? this.view(view, { nativeTaskId: sessionId, workspacePath }).runtime;
+    if (approvalMode && actual?.approvalMode !== approvalMode) return { ...notSent('approval_mode_unsupported'), sessionId };
     if (model && actual?.model !== model || thinking && actual?.thinking !== thinking) {
       return { ...notSent('model_unsupported'), sessionId };
     }

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { supportsThinking } from '../shared/creation.mjs';
+import { supportsApproval, supportsThinking } from '../shared/creation.mjs';
 import { workspaceKey } from '../shared/state.mjs';
 import { hasDispatchedTurn } from '../shared/conversation.mjs';
 import { discussionTasks } from './discussion-tasks.mjs';
@@ -59,8 +59,8 @@ function publicRoom(room, viewer, full = false) {
     settingsVersion: room.settingsVersion ?? 0, maxRounds: rest.maxRounds, maxMessages: rest.maxMessages, phase: room.phase, summary: room.summary, summaryPath: room.summaryPath,
     summaryError: room.summaryError, backgroundStatus: room.backgroundStatus, hostNote: room.hostNote, attachments: room.attachments, conclusionDirectory: room.conclusionDirectory,
     members: members.map(member => {
-      const { id, name, role, target, model, thinking, workspacePath, sessionId, status, error, existing, ready } = member;
-      return { id, name, nickname: members.some(other => other !== member && other.target === target) ? name : nicknames[target], role, target, model, thinking, workspacePath, ...(owner && { sessionId }), status, error, existing, ready,
+      const { id, name, role, target, model, thinking, approvalMode, workspacePath, sessionId, status, error, existing, ready } = member;
+      return { id, name, nickname: members.some(other => other !== member && other.target === target) ? name : nicknames[target], role, target, model, thinking, approvalMode, workspacePath, ...(owner && { sessionId }), status, error, existing, ready,
         joining: member.joining, canRecheck: owner && canRecheck(room, member), recallAvailable: canRecall(member), needsSession: !sessionId };
     }),
     messages: visible };
@@ -95,7 +95,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
   const pending = room => room.members.some(member => member.job && !member.joining);
 
   function makeMember(raw, index, viewer) {
-    const { name, role, model, thinking, existingSessionId } = raw ?? {};
+    const { name, role, model, thinking, approvalMode, existingSessionId } = raw ?? {};
     const self = existingSessionId === 'self';
     if (self && !viewer) throw bad('当前会话仅可从已认证的 Cage MCP 选择');
     const target = self ? viewer.target : raw?.target;
@@ -103,7 +103,8 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     const sessionId = self ? viewer.sessionId : existingSessionId;
     const existing = existingSessionId !== undefined;
     if (!discussionTargets.includes(target)) throw bad('讨论室仅接收本机端，101 不参与讨论。独立派单仍可选择 101。');
-    if (existing && (role !== 'host' || !clean(sessionId, 200) || model !== undefined || thinking !== undefined)) {
+    if (approvalMode !== undefined && !supportsApproval(target, approvalMode)) throw bad('请选择有效的审批模式');
+    if (existing && (role !== 'host' || !clean(sessionId, 200) || model !== undefined || thinking !== undefined || approvalMode !== undefined)) {
       throw bad('只有主持人可以选现有会话，模型与思考强度沿用原会话');
     }
     if (!clean(name, 48) || /[\s@＠，。；、：！？,;:!?]/u.test(name) || name.toLowerCase() === 'all'
@@ -112,7 +113,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         || model !== undefined && !clean(model, 128) || thinking !== undefined && !supportsThinking(target, thinking)) {
       throw bad('检查成员名称、身份、端、工作区、模型和思考强度');
     }
-    return { id: 'member-' + (index + 1), name, target, role, workspacePath, model, thinking,
+    return { id: 'member-' + (index + 1), name, target, role, workspacePath, model, thinking, approvalMode,
       ...(existing && { existing, sessionId }), status: 'waiting', seen: 0 };
   }
 
@@ -168,7 +169,8 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
 
   function joinSettingsMatch(member) {
     return (!member.model || member.model === member.ready.model)
-      && (!member.thinking || member.thinking === member.ready.thinking);
+      && (!member.thinking || member.thinking === member.ready.thinking)
+      && (!member.approvalMode || member.approvalMode === member.ready.approvalMode);
   }
 
   function admitMember(room, member) {
@@ -180,16 +182,23 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     if (!canRecheck(room, member)) throw conflict('请等当前任务完成或处理未收到的回复后再调整');
     const model = clean(body.model, 128);
     const thinking = body.thinking;
+    const approvalMode = body.approvalMode;
+    if (approvalMode !== undefined && !supportsApproval(member.target, approvalMode)) throw bad('请选择有效的审批模式');
     if (body.model !== undefined && !model || thinking !== undefined && !supportsThinking(member.target, thinking)) throw bad('请选择有效的模型和思考强度');
-    if ((model || thinking) && (member.existing || !['win-codex', 'win-antigravity', 'win-dsh'].includes(member.target))) {
+    if ((model || thinking || approvalMode) && (member.existing || !['win-codex', 'win-antigravity', 'win-dsh'].includes(member.target))) {
       throw bad('此端无法从讨论室修改现有会话设置。可以在客户端调整后重报，或接受当前配置。');
     }
-    if (body.useNative === true || body.replaceSettings === true) { member.model = undefined; member.thinking = undefined; }
+    if (body.useNative === true || body.replaceSettings === true) {
+      member.model = undefined; member.thinking = undefined; member.approvalMode = undefined;
+    }
     if (model && model !== member.model) { member.model = model; member.thinking = undefined; }
     if (thinking) member.thinking = thinking;
+    if (approvalMode) member.approvalMode = approvalMode;
     member.ready = null;
     if (!member.joining && room.phase !== 'discussion') room.phase = 'check';
     prepare(room, member, 'ready');
+    // 仅这次用户要求的重报可以切换已有会话，后续轮次沿用原生设置。
+    if (approvalMode) member.job.approvalMode = approvalMode;
   }
 
   function storeTurn(room, member, job, text, runtime) {
@@ -209,7 +218,8 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         return;
       }
       member.ready = { model: clean(runtime?.model, 128) || clean(report?.model, 128) || '未报告',
-        thinking: clean(runtime?.thinking, 64) || clean(report?.thinking, 64) || '未报告' };
+        thinking: clean(runtime?.thinking, 64) || clean(report?.thinking, 64) || '未报告',
+        ...(runtime?.approvalMode && { approvalMode: runtime.approvalMode }) };
       member.status = job.resumeStatus ?? 'ready';
       // A changed selection authorizes the invitation only after the new READY matches.
       if (job.joinAfterReady && member.joining && joinSettingsMatch(member)
@@ -332,7 +342,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         await persist();
         const create = adapter.createDiscussion ?? adapter.create;
         const result = await create.call(adapter, { workspacePath: member.workspacePath, title: room.title + ' · ' + member.name,
-          model: member.model, thinking: member.thinking, operationId: job.operationId,
+          model: member.model, thinking: member.thinking, ...(member.approvalMode && { approvalMode: member.approvalMode }), operationId: job.operationId,
           prompt: '[AGY_BRIDGE_OP:' + job.operationId + ']\n' + job.prompt });
         if (member.job !== job) return;
         if (result.result !== 'created' || !result.sessionId) {
@@ -732,16 +742,18 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         if (!member?.joining || !member.ready || member.job || member.lostJob || !member.sessionId
             || room.backgroundStatus === 'pending' || room.messages.length >= room.maxMessages) throw conflict('请等待新成员就绪并核对讨论状态');
         if (body.expectedSessionId !== undefined && body.expectedSessionId !== member.sessionId) throw conflict('成员会话已更换，请重新核对设置');
-        if (body.model !== undefined || body.thinking !== undefined) {
+        if (body.model !== undefined || body.thinking !== undefined || body.approvalMode !== undefined) {
           requestReadiness(room, member, body);
           member.job.joinAfterReady = true;
         } else {
           if (!joinSettingsMatch(member)) {
-            if (body.acceptReported?.model !== member.ready.model || body.acceptReported?.thinking !== member.ready.thinking) {
+            if (body.acceptReported?.model !== member.ready.model || body.acceptReported?.thinking !== member.ready.thinking
+                || body.acceptReported?.approvalMode !== member.ready.approvalMode) {
               throw conflict('实际回报与选择不一致，请重新调整或确认按回报加入');
             }
             member.model = undefined;
             member.thinking = undefined;
+            member.approvalMode = undefined;
           }
           admitMember(room, member);
         }

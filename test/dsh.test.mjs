@@ -77,6 +77,21 @@ function fixture(target, { auth = false, writes, createResponse, chat, inspected
   };
 }
 
+for (const target of ['win-dsh', '101-dsh']) test(target + ' 审批模式随会话提交，插件拒绝或没有回报时不继续投递', async () => {
+  const f = fixture(target, { writes(action, input) {
+    if (action === 'createWithSettings') return response({ hostId: target + '-host', nativeTaskId: input.sessionId,
+      workspacePath: input.workspacePath, independent: true, approvalMode: 'workspace-write' });
+    assert.equal(action, 'sendWithSettings');
+    return Response.json({ ok: false, error: { code: 'APPROVAL_MODE_UNSUPPORTED' } }, { status: 409 });
+  } });
+  const result = await f.adapter.create({ workspacePath: f.workspacePath, title: 'test', prompt: 'test', approvalMode: 'auto' });
+  assert.equal(result.reason, 'approval_mode_unsupported');
+  assert.equal(f.calls.at(-1).input.approvalMode, 'auto');
+  const send = await f.adapter.send({ sessionId: original, expectedWorkspace: f.expectedWorkspace, prompt: 'test', approvalMode: 'auto' });
+  assert.equal(send.reason, 'approval_mode_unsupported');
+  assert.equal(f.calls.at(-1).input.approvalMode, 'auto');
+});
+
 for (const target of ['win-dsh', '101-dsh']) test(target + ' 会话设置走专用操作，核对原生确认并阻止旧插件误发', async () => {
   const model = 'ds/chat', thinking = 'off';
   const f = fixture(target, { writes(action, input) {
@@ -255,7 +270,8 @@ test('DSH 两个端都能新建，校验同工作区锚点和返回的原生身�
     });
     assert.match(empty.sessionId, /^session-collab-[a-f0-9-]{36}$/);
     assert.equal(f.calls.at(-1).input.nativeTaskId, original);
-    assert.deepEqual(Object.keys(f.calls.at(-1).input).sort(), ['nativeTaskId', 'sessionId', 'title', 'workspacePath']);
+    assert.deepEqual(Object.keys(f.calls.at(-1).input).sort(), ['nativeTaskId', 'preferAuto', 'sessionId', 'title', 'workspacePath']);
+    assert.equal(f.calls.at(-1).input.preferAuto, true);
     const prompted = await f.adapter.create({ ...args, prompt: 'mock first message' });
     assert.equal(prompted.promptDelivery.result, 'accepted');
     assert.equal(f.calls.at(-1).input.nativeTaskId, prompted.sessionId);

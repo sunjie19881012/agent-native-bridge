@@ -105,7 +105,7 @@ function sessionButton(item, selected) {
   const reply = summaries.get(key)?.messages?.findLast(m => m.role === 'assistant')?.text;
   const preview = row.question?.summary || pref.returnError || (queued && '回推排队中 · 第 ' + queued.position + ' 位')
     || pref.returnNotice || reply || (pref.mainSession && '主会话：' + mainSessionLabel(pref.mainSession))
-    || [row.runtime?.model, row.runtime?.thinking, row.runtime?.stage].filter(Boolean).join(' · ') || row.workspacePath;
+    || [row.runtime?.model, row.runtime?.thinking, approvalLabel(row.runtime?.approvalMode), row.runtime?.stage].filter(Boolean).join(' · ') || row.workspacePath;
   if (preview) control.append(el('span', 'session-preview', preview));
   return control;
 }
@@ -146,7 +146,7 @@ function readerInfo({ row, pref }) {
   const runtime = row.runtime ?? {};
   for (const [label, value] of [
     ['工作区', row.workspacePath], ['主会话', mainSessionLabel(pref.mainSession)],
-    ['模型', runtime.model], ['思考强度', runtime.thinking], ['阶段', runtime.stage],
+    ['模型', runtime.model], ['思考强度', runtime.thinking], ['审批模式', approvalLabel(runtime.approvalMode)], ['阶段', runtime.stage],
     ['耗时', elapsedTime(runtime)], ['Token', Number.isFinite(runtime.tokens) ? runtime.tokens.toLocaleString() : ''],
     ['最后活动', row.updatedAt && new Date(row.updatedAt).toLocaleString('zh-CN')],
     ['客户端', row.target], ['会话 ID', row.sessionId]
@@ -177,7 +177,7 @@ function sessionDetail(item) {
   title.title = title.textContent;
   const meta = el('div', 'reader-meta');
   meta.append(sessionBadge(row, code, info.reachable));
-  const model = [row.runtime?.model, row.runtime?.thinking].filter(Boolean).join(' · ');
+  const model = [row.runtime?.model, row.runtime?.thinking, approvalLabel(row.runtime?.approvalMode)].filter(Boolean).join(' · ');
   if (model) {
     const engine = el('span', 'reader-model', model);
     engine.title = model;

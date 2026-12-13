@@ -8,6 +8,11 @@ export function supportsThinking(target, thinking) {
   return thinkingLevels.includes(thinking) && (thinking !== 'off' || target === 'win-dsh' || target === '101-dsh');
 }
 
+export function supportsApproval(target, mode) {
+  if (target === 'win-antigravity') return ['default', 'auto', 'accept-edits', 'plan'].includes(mode);
+  return ['win-dsh', '101-dsh'].includes(target) && ['auto', 'workspace-write'].includes(mode);
+}
+
 export function workspaceLabel(workspacePath) {
   return workspacePath.split(/[\\/]+/).filter(Boolean).at(-1) || workspacePath;
 }

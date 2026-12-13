@@ -927,7 +927,8 @@ function testNode(tag) {
     classList: { toggle(name, on) { if (on) classes.add(name); else classes.delete(name); }, contains: name => classes.has(name) },
     set textContent(text) { ownText = text; this.children.length = 0; },
     get textContent() { return ownText + this.children.map(child => child.textContent).join(''); },
-    append(...nodes) { this.children.push(...nodes); },
+    append(...nodes) { this.children.push(...nodes); for (const node of nodes) if (typeof node === 'object') node.parentElement = this; },
+    closest() { return null; }, remove() {},
     replaceChildren(...nodes) { this.children.splice(0, this.children.length, ...nodes); },
     setAttribute(name, value) { this.attributes[name] = value; },
     addEventListener(name, handler) { this.events[name] = handler; },
@@ -1844,6 +1845,31 @@ test('桌面新建与已有会话支持的字段不同时，按新建接口置�
   assert.match(f.get('create-model').title, /不支持切换模型/);
   assert.equal(f.get('create-thinking').disabled, false);
   assert.equal(f.get('create-thinking').value, 'high');
+});
+
+test('DSH 新建默认 Auto，改选工作区写入后提交，再切到 Codex 不携带审批预设', async () => {
+  const dsh = 'win-dsh', codex = 'win-codex';
+  const snapshot = { prefs: { sessions: {} }, targets: { [dsh]: panelTarget([]), [codex]: panelTarget([]) } };
+  const posted = [];
+  const { get } = await panelFixture(snapshot, 'fixture_chat', { createRoute: (route, options) => {
+    if (route.startsWith('/api/projects')) return Response.json({ projects: [{ path: 'E:\\fixture' }],
+      approvalModes: ['auto', 'workspace-write'], defaultApprovalMode: 'auto', models: [] });
+    posted.push(JSON.parse(options.body));
+    return Response.json({ message: 'fixture' }, { status: 400 });
+  } });
+  await get('new-session').onclick();
+  for (const target of [dsh, codex]) {
+    get('create-target').value = target;
+    await get('create-target').events.change();
+    const field = get('create-model').approval;
+    if (target === dsh) {
+      assert.equal(field.value, 'auto');
+      field.value = 'workspace-write';
+    } else assert.equal(field, undefined);
+    get('create-prompt').value = 'hello';
+    await get('create-submit').onclick();
+  }
+  assert.deepEqual(posted.map(row => row.approvalMode), ['workspace-write', undefined]);
 });
 
 test('新建面板只列原生模型和强度，切换不带旧档位，失败保留选择', async () => {

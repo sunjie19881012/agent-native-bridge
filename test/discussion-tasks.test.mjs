@@ -17,13 +17,14 @@ test('成员浮层选定 xhigh 后，邀请卡确认携带修改；恢复原值�
   const calls = [], notices = [];
   const ui = new Function('room', 'roomAction', 'status', controls + '\n' + source
     + '\nreturn { updateJoinDraft, confirmJoin, joinLabel, joinSummary };')(room, (...args) => calls.push(args), text => notices.push(text));
-  const model = { value: member.ready.model, original: member.ready.model };
+  const model = { value: member.ready.model, original: member.ready.model, approval: { value: 'auto', original: 'default' } };
   const effort = { value: 'xhigh', original: 'high' };
   ui.updateJoinDraft(member, model, effort);
-  assert.match(ui.joinSummary(member), /xhigh/);
+  assert.match(ui.joinSummary(member), /xhigh.*Auto/);
   assert.equal(ui.joinLabel(member), '核对并加入');
   ui.confirmJoin(structuredClone(member), room);
-  assert.deepEqual(calls[0], ['confirm-join', { memberId: 'm3', expectedSessionId: 'gemini', thinking: 'xhigh' }]);
+  assert.deepEqual(calls[0], ['confirm-join', { memberId: 'm3', expectedSessionId: 'gemini', thinking: 'xhigh', approvalMode: 'auto' }]);
+  model.approval.value = 'default';
   effort.value = 'high';
   ui.updateJoinDraft(member, model, effort);
   ui.confirmJoin(member, room);

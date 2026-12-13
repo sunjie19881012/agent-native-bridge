@@ -5,7 +5,7 @@ import { nativeRpc } from '../shared/rpc.mjs';
 import { workspaceKey } from '../shared/state.mjs';
 import { BridgeError, notSent } from '../shared/errors.mjs';
 import { formatConversation, publicMessage, redact } from '../shared/conversation.mjs';
-import { workspaceProjects } from '../shared/creation.mjs';
+import { supportsApproval, workspaceProjects } from '../shared/creation.mjs';
 
 const target = 'win-antigravity';
 const sessionTimeout = { timeoutMs: 60_000 };
@@ -185,6 +185,8 @@ export class AntigravityAcp {
 
   setOptions(row, options) {
     row.options = options;
+    const approvalMode = this.sessionOption(row, 'mode')?.currentValue;
+    if (row.sessionId && approvalMode) row.runtime = { ...row.runtime, approvalMode };
     const id = this.sessionOption(row, 'model')?.currentValue;
     if (id) this.modelEfforts.set(id, optionValues(this.effortOption(row)).map(item => item.value));
   }
@@ -231,7 +233,10 @@ export class AntigravityAcp {
     const source = {};
     this.setOptions(source, options);
     const model = this.sessionOption(source, 'model');
+    const mode = this.sessionOption(source, 'mode');
+    const approvalModes = optionValues(mode).map(item => item.value).filter(value => supportsApproval(target, value));
     return {
+      ...(mode && { approvalModes, defaultApprovalMode: !sessionId && approvalModes.includes('auto') ? 'auto' : mode.currentValue }),
       defaultModel: model?.currentValue, defaultThinking: this.effortOption(source)?.currentValue,
       models: optionValues(model).map(({ value, name }) => ({
         id: value, label: name, efforts: this.modelEfforts.get(value) ?? []
@@ -239,8 +244,7 @@ export class AntigravityAcp {
     };
   }
 
-  async applyOptions(client, row, model, thinking) {
-    if (!model && !thinking) return true;
+  async applyOptions(client, row, model, thinking, approvalMode) {
     const update = async (option, value) => {
       if (!option || !optionValues(option).some(item => item.value === value)) return false;
       if (option.currentValue === value) return true;
@@ -254,13 +258,20 @@ export class AntigravityAcp {
     const effortOption = this.effortOption(row);
     if (thinking && !effortOption) {
       const base = (model ?? modelOption?.currentValue)?.replace(/-(?:minimal|low|medium|high|xhigh|max|ultra)$/, '');
-      return Boolean(base) && update(modelOption, base + '-' + thinking);
+      if (!base) return 'model_unsupported';
+      model = base + '-' + thinking;
+      thinking = undefined;
     }
-    if (model && !await update(modelOption, model)) return false;
-    return !thinking || update(this.effortOption(row), thinking);
+    if (model && !await update(modelOption, model)) return 'model_unsupported';
+    if (thinking && !await update(this.effortOption(row), thinking)) return 'model_unsupported';
+    if (approvalMode !== undefined && (!supportsApproval(target, approvalMode)
+        || !await update(this.sessionOption(row, 'mode'), approvalMode))) return 'approval_mode_unsupported';
+    // 模式切换可能同时刷新模型和思考强度，发消息前以最后一次回报为准。
+    if (model && this.sessionOption(row, 'model')?.currentValue !== model
+        || thinking && this.effortOption(row)?.currentValue !== thinking) return 'model_unsupported';
   }
 
-  async create({ workspacePath, title, prompt, model, thinking, operationId = randomUUID() }) {
+  async create({ workspacePath, title, prompt, model, thinking, approvalMode, operationId = randomUUID() }) {
     if (!workspaceKey(target, workspacePath)) return notSent('workspace_not_found');
     const client = await this.connection().catch(() => null);
     if (!client) return notSent('antigravity_acp_unavailable');
@@ -276,9 +287,12 @@ export class AntigravityAcp {
     row.loading = Promise.resolve();
     this.setOptions(row, reply.configOptions);
     this.defaults = structuredClone(row.options);
-    const applied = await this.applyOptions(client, row, model, thinking);
-    return { result: 'created', sessionId: row.sessionId, workspacePath, title, ...((prompt || !applied) && {
-      promptDelivery: applied ? this.startPrompt(client, row, prompt, operationId) : notSent('model_unsupported')
+    if (approvalMode === undefined && optionValues(this.sessionOption(row, 'mode')).some(item => item.value === 'auto')) {
+      approvalMode = 'auto';
+    }
+    const failure = await this.applyOptions(client, row, model, thinking, approvalMode);
+    return { result: 'created', sessionId: row.sessionId, workspacePath, title, ...((prompt || failure) && {
+      promptDelivery: failure ? notSent(failure) : this.startPrompt(client, row, prompt, operationId)
     }) };
   }
 
@@ -289,7 +303,7 @@ export class AntigravityAcp {
     return this.send({ sessionId, expectedWorkspace, prompt, operationId: randomUUID(), mode: 'queue' });
   }
 
-  async send({ sessionId, expectedWorkspace, prompt, operationId, mode, model, thinking, recall }) {
+  async send({ sessionId, expectedWorkspace, prompt, operationId, mode, model, thinking, approvalMode, recall }) {
     const existing = this.rows.get(sessionId);
     const descriptor = existing ?? this.descriptor(sessionId);
     const workspace = workspaceKey(target, expectedWorkspace);
@@ -320,7 +334,8 @@ export class AntigravityAcp {
     try { await row.loading; } catch { return notSent('antigravity_session_load_failed'); }
     if (row.state !== 'idle') return notSent('queue_waiting_for_idle');
     if (this.operations.has(operationId)) return notSent('duplicate_send');
-    if (!await this.applyOptions(client, row, model, thinking)) return notSent('model_unsupported');
+    const failure = await this.applyOptions(client, row, model, thinking, approvalMode);
+    if (failure) return notSent(failure);
     if (row.state !== 'idle' || this.operations.has(operationId)) return notSent('queue_waiting_for_idle');
     return this.startPrompt(client, row, prompt, operationId);
   }
@@ -336,7 +351,8 @@ export class AntigravityAcp {
     const model = this.sessionOption(row, 'model')?.currentValue;
     const thinking = this.effortOption(row)?.currentValue
       ?? /-(minimal|low|medium|high|xhigh|max|ultra)$/.exec(model ?? '')?.[1];
-    row.runtime = { stage: '等待 Antigravity 开始', ...(model && { model }), ...(thinking && { thinking }) };
+    const approvalMode = this.sessionOption(row, 'mode')?.currentValue;
+    row.runtime = { stage: '等待 Antigravity 开始', ...(model && { model }), ...(thinking && { thinking }), ...(approvalMode && { approvalMode }) };
     row.state = 'pending_start';
     row.updatedAt = new Date(this.clock()).toISOString();
     row.reply = '';

@@ -557,6 +557,7 @@ const friendlyErrors = {
   bridge_not_ready: '会话暂不能接收消息',
   cage_launch_settings_unavailable: 'Cage 未确认启动模型或强度，请核对原会话',
   model_unsupported: '此端不支持所选模型或思考强度',
+  approval_mode_unsupported: '未确认审批模式，消息未发送，请重新选择',
   target_offline: '会话离线',
   offline: '会话离线',
   unanswered: '未回应',
@@ -673,17 +674,18 @@ function openFloating(panel, anchor) {
 
 function settingsNotice(member) {
   if (!member.ready) return '';
-  const differences = ['model', 'thinking'].filter(key => member[key] && member[key] !== member.ready[key]);
-  return differences.length ? '请求 ' + differences.map(key => member[key]).join(' · ') + '，请核对实际回报' : '';
+  const differences = ['model', 'thinking', 'approvalMode'].filter(key => member[key] && member[key] !== member.ready[key]);
+  return differences.length ? '请求 ' + differences.map(key => key === 'approvalMode' ? approvalLabel(member[key]) : member[key]).join(' · ') + '，请核对实际回报' : '';
 }
 // The invitation card and the member popover confirm the same draft.
 const joinDrafts = new Map();
 function joinKey(member) {
-  return JSON.stringify([member.sessionId, member.ready?.model, member.ready?.thinking, member.model, member.thinking]);
+  return JSON.stringify([member.sessionId, member.ready?.model, member.ready?.thinking, member.ready?.approvalMode,
+    member.model, member.thinking, member.approvalMode]);
 }
 function updateJoinDraft(member, model, effort) {
   const selection = modelOverrides(model, effort);
-  if (selection.model || selection.thinking) joinDrafts.set(member.id, { key: joinKey(member), selection });
+  if (selection.model || selection.thinking || selection.approvalMode) joinDrafts.set(member.id, { key: joinKey(member), selection });
   else joinDrafts.delete(member.id);
 }
 function joinLabel(member) {
@@ -691,8 +693,9 @@ function joinLabel(member) {
 }
 function joinSummary(member) {
   const draft = joinDrafts.get(member.id)?.selection;
-  const actual = member.ready.model + ' · ' + member.ready.thinking;
-  if (draft) return '待核对 ' + (draft.model ?? member.ready.model) + ' · ' + (draft.thinking ?? '原生设置');
+  const actual = [member.ready.model, member.ready.thinking, approvalLabel(member.ready.approvalMode)].filter(Boolean).join(' · ');
+  if (draft) return '待核对 ' + [draft.model ?? member.ready.model, draft.thinking ?? (draft.model ? '原生设置' : member.ready.thinking),
+    approvalLabel(draft.approvalMode ?? member.ready.approvalMode)].filter(Boolean).join(' · ');
   return settingsNotice(member) ? '实际 ' + actual + '，' + settingsNotice(member) : actual;
 }
 function confirmJoin(member, value) {
@@ -756,11 +759,12 @@ function memberActions(member, value) {
       modelPicker(model, effort, member.target, null, current, '正在读取…');
       void catalog(member.target, member.sessionId).then(data => {
         modelPicker(model, effort, member.target, data, current);
-        apply.disabled = model.disabled && effort.disabled;
+        apply.disabled = model.disabled && effort.disabled && model.approval?.disabled !== false;
         if (!confirm || !fields.isConnected || room?.id !== value.id) return;
         const draft = joinDrafts.get(member.id)?.selection;
         if (draft?.model) { model.value = draft.model; model.onchange?.(); }
         if (draft?.thinking) effort.value = draft.thinking;
+        if (draft?.approvalMode && model.approval) model.approval.value = draft.approvalMode;
         fields.addEventListener('change', () => {
           updateJoinDraft(member, model, effort);
           confirm.textContent = joinLabel(member);
@@ -805,7 +809,7 @@ function renderMembers(value) {
     caption.append(node('span', ' ' + roleNames[member.role]));
     identity.append(caption, node('small', [
       targetNames[member.target] ?? member.target, member.ready?.model ?? member.model,
-      member.ready?.thinking ?? member.thinking, member.existing && '沿用现有会话'
+      member.ready?.thinking ?? member.thinking, approvalLabel(member.ready?.approvalMode), member.existing && '沿用现有会话'
     ].filter(Boolean).join(' · ')));
     card.title = name + ' · ' + roleNames[member.role] + ' · ' + identity.lastChild.textContent;
     card.append(avatar(name, member.target), identity, memberBadge(member));
@@ -865,7 +869,8 @@ function phaseCard(value) {
     const person = row.insertCell();
     person.append(node('span', undefined, 'dot role-' + member.role), document.createTextNode(displayName(member) + ' · ' + roleNames[member.role]));
     const model = row.insertCell();
-    model.textContent = [member.ready?.model ?? member.model ?? '沿用默认', member.ready?.thinking ?? member.thinking].filter(Boolean).join(' · ');
+    model.textContent = [member.ready?.model ?? member.model ?? '沿用默认', member.ready?.thinking ?? member.thinking,
+      approvalLabel(member.ready?.approvalMode)].filter(Boolean).join(' · ');
     if (!member.ready) model.append(chip('待确认', 'chip model-pending'));
     else if (settingsNotice(member)) model.append(chip(settingsNotice(member), 'chip model-pending'));
     row.insertCell().append(memberBadge(member));

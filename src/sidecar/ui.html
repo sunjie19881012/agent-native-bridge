@@ -79,7 +79,7 @@
   .create-panel { display: grid; gap: 6px; padding: 8px; margin-top: 6px; border: 1px solid var(--accent-border);
     border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow); }
   .create-row { display: flex; gap: 5px; align-items: center; }
-  .create-row select, .create-panel input, .create-panel textarea { width: 100%; min-width: 0; padding: 4px 6px;
+  .create-panel select, .create-panel input, .create-panel textarea { width: 100%; min-width: 0; padding: 4px 6px;
     font: inherit; font-size: 11.5px; color: var(--text); background: var(--surface-subtle);
     border: 1px solid var(--border); border-radius: var(--radius-sm); }
   .create-panel textarea { resize: vertical; min-height: 54px; line-height: 1.4; }
@@ -292,6 +292,9 @@
     color: var(--ink); border: 1px solid var(--strong); border-radius: 9px; font: inherit; }
   .message-model { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 8px; font-size: 13px; }
   .message-model select { margin-top: 4px; }
+  .approval-field { display: grid; gap: 4px; font-size: 13px; min-width: 0; }
+  .approval-field select { width: 100%; min-width: 0; }
+  .message-model .approval-field { grid-column: 1 / -1; grid-row: 2; }
   #direct-message textarea { min-height: 120px; resize: vertical; }
   #direct-message label, #direct-message footer { display: flex; align-items: center; gap: 8px; }
   #direct-message footer { justify-content: flex-end; flex-wrap: wrap; }
@@ -1257,7 +1260,7 @@
       const snapshot = JSON.stringify(body);
       if (snapshot !== previous) operationId = crypto.randomUUID();
       previous = snapshot;
-      const controls = [prompt, git, reviewer, cancel, send, model, thinking].filter(control => !control.disabled);
+      const controls = [prompt, git, reviewer, cancel, send, model, thinking, model.approval].filter(control => control && !control.disabled);
       controls.forEach(control => { control.disabled = true; });
       error.textContent = '';
       try {
@@ -1265,6 +1268,7 @@
         if (!['queued', 'accepted'].includes(result?.result)) {
           if (result?.result === 'not_sent') previous = undefined;
           if (result?.reason === 'model_unsupported') throw new Error('目标端不支持所选模型或强度，消息未发送');
+          if (result?.reason === 'approval_mode_unsupported') throw new Error('目标端未确认审批模式，消息未发送');
           throw new Error(result?.result === 'not_sent' ? '消息未发出，请检查目标会话后重试' : '送达情况未知，请先核对目标会话');
         }
         dialog.close();
@@ -1752,11 +1756,12 @@
     if (desktopMode && !desktopSource) return feedback('尚未关联来源会话，请重新打开指挥中心');
     const cageSessionId = prompt.trim() && target !== 'cage-claude' ? cageConversation : null;
     const thinking = createThinking.disabled ? '' : createThinking.value;
+    const { approvalMode } = modelOverrides(createModel, createThinking);
     const model = createModel.disabled ? '' : createModel.value;
     if (!workspacePath) return feedback('请选择或填写目标端的工作区绝对路径');
     if (requiresPrompt && !prompt.trim()) return feedback('该端新建会话需要填写首条消息');
     const inputs = [createTarget, createWorkspace, createPath, createTitle, createPrompt, createThinking,
-      createModel, createCancel, createSubmit];
+      createModel, createModel.approval, createCancel, createSubmit].filter(Boolean);
     const disabled = inputs.map(input => input.disabled);
     creating = true;
     inputs.forEach(input => { input.disabled = true; });
@@ -1766,12 +1771,14 @@
         target, workspacePath, ...(title && { title }), ...(prompt.trim() && { prompt }),
         ...(cageSessionId && { cageSessionId }),
         ...(desktopSource && prompt.trim() && { desktopSource }),
-        ...(thinking && { thinking }), ...(model && { model })
+        ...(thinking && { thinking }), ...(model && { model }), ...(approvalMode && { approvalMode })
       });
       closeCreatePanel();
       createTitle.value = createPrompt.value = createPath.value = createThinking.value = createModel.value = '';
       update(next.state);
-      feedback(['cage_launch_settings_unavailable', 'model_unsupported'].includes(next.created.promptDelivery?.reason)
+      feedback(next.created.promptDelivery?.reason === 'approval_mode_unsupported'
+        ? '会话已创建，审批模式未确认，未发送消息。请核对原生设置'
+        : ['cage_launch_settings_unavailable', 'model_unsupported'].includes(next.created.promptDelivery?.reason)
         ? '会话已创建，模型或强度未确认，未发送消息。请在原窗口核对' : next.created.bound ? '已创建并绑定主会话' : cageSessionId || desktopSource && prompt.trim()
         ? '已创建会话，但首条消息未确认送达，未绑定主会话' : '已创建会话');
     } catch (error) {
