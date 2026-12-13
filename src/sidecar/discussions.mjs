@@ -166,6 +166,32 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     touch(room);
   }
 
+  function joinSettingsMatch(member) {
+    return (!member.model || member.model === member.ready.model)
+      && (!member.thinking || member.thinking === member.ready.thinking);
+  }
+
+  function admitMember(room, member) {
+    delete member.joining;
+    prepare(room, member, room.round === 1 ? 'initial' : 'join');
+  }
+
+  function requestReadiness(room, member, body) {
+    if (!canRecheck(room, member)) throw conflict('请等当前任务完成或处理未收到的回复后再调整');
+    const model = clean(body.model, 128);
+    const thinking = body.thinking;
+    if (body.model !== undefined && !model || thinking !== undefined && !supportsThinking(member.target, thinking)) throw bad('请选择有效的模型和思考强度');
+    if ((model || thinking) && (member.existing || !['win-codex', 'win-antigravity', 'win-dsh'].includes(member.target))) {
+      throw bad('此端无法从讨论室修改现有会话设置。可以在客户端调整后重报，或接受当前配置。');
+    }
+    if (body.useNative === true || body.replaceSettings === true) { member.model = undefined; member.thinking = undefined; }
+    if (model && model !== member.model) { member.model = model; member.thinking = undefined; }
+    if (thinking) member.thinking = thinking;
+    member.ready = null;
+    if (!member.joining && room.phase !== 'discussion') room.phase = 'check';
+    prepare(room, member, 'ready');
+  }
+
   function storeTurn(room, member, job, text, runtime) {
     member.job = null;
     member.status = 'replied';
@@ -185,6 +211,11 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       member.ready = { model: clean(runtime?.model, 128) || clean(report?.model, 128) || '未报告',
         thinking: clean(runtime?.thinking, 64) || clean(report?.thinking, 64) || '未报告' };
       member.status = job.resumeStatus ?? 'ready';
+      // A changed selection authorizes the invitation only after the new READY matches.
+      if (job.joinAfterReady && member.joining && joinSettingsMatch(member)
+          && room.state === 'running' && room.backgroundStatus !== 'pending' && room.messages.length < room.maxMessages) {
+        admitMember(room, member);
+      }
       return;
     }
     if (job.kind === 'ready-review') {
@@ -700,8 +731,20 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         const member = room.members.find(row => row.id === body.memberId);
         if (!member?.joining || !member.ready || member.job || member.lostJob || !member.sessionId
             || room.backgroundStatus === 'pending' || room.messages.length >= room.maxMessages) throw conflict('请等待新成员就绪并核对讨论状态');
-        delete member.joining;
-        prepare(room, member, room.round === 1 ? 'initial' : 'join');
+        if (body.expectedSessionId !== undefined && body.expectedSessionId !== member.sessionId) throw conflict('成员会话已更换，请重新核对设置');
+        if (body.model !== undefined || body.thinking !== undefined) {
+          requestReadiness(room, member, body);
+          member.job.joinAfterReady = true;
+        } else {
+          if (!joinSettingsMatch(member)) {
+            if (body.acceptReported?.model !== member.ready.model || body.acceptReported?.thinking !== member.ready.thinking) {
+              throw conflict('实际回报与选择不一致，请重新调整或确认按回报加入');
+            }
+            member.model = undefined;
+            member.thinking = undefined;
+          }
+          admitMember(room, member);
+        }
       } else if (body.action === 'confirm-ready' && canManage(room, viewer) && room.phase === 'approve' && room.state === 'running') {
         room.phase = 'discussion';
         if (host(room).existing) {
@@ -710,19 +753,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         } else for (const member of room.members) prepare(room, member, 'initial');
       } else if (body.action === 'readiness' && canManage(room, viewer) && room.state === 'running') {
         const member = room.members.find(row => row.id === body.memberId);
-        if (!canRecheck(room, member)) throw conflict('请等当前任务完成或处理未收到的回复后再调整');
-        const model = clean(body.model, 128);
-        const thinking = body.thinking;
-        if (body.model !== undefined && !model || thinking !== undefined && !supportsThinking(member.target, thinking)) throw bad('请选择有效的模型和思考强度');
-        if ((model || thinking) && (member.existing || !['win-codex', 'win-antigravity', 'win-dsh'].includes(member.target))) {
-          throw bad('此端无法从讨论室修改现有会话设置。可以在客户端调整后重报，或接受当前配置。');
-        }
-        if (body.useNative === true || body.replaceSettings === true) { member.model = undefined; member.thinking = undefined; }
-        if (model && model !== member.model) { member.model = model; member.thinking = undefined; }
-        if (thinking) member.thinking = thinking;
-        member.ready = null;
-        if (!member.joining && room.phase !== 'discussion') room.phase = 'check';
-        prepare(room, member, 'ready');
+        requestReadiness(room, member, body);
       } else if (['recall', 'recheck'].includes(body.action) && ['running', 'closing'].includes(room.state)) {
         const sender = room.members.find(member => sameSource(member, viewer));
         const member = room.members.find(row => row.id === body.memberId || row.name === body.memberId);

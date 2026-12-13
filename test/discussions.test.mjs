@@ -21,7 +21,7 @@ const readyAnswer = 'READY {"model":"fixture-model","thinking":"high"}';
 const initial = { action: 'create', requestId: 'create-fixture', title: '讨论测试', topic: '首轮议题', members };
 const blob = { name: 'example.png', type: 'image/png', base64: 'aGVsbG8=' };
 
-function fixture() {
+function fixture(roster = members) {
   const sessions = new Map();
   const calls = [];
   const current = target => [...sessions.values()].filter(row => row.target === target);
@@ -33,7 +33,7 @@ function fixture() {
     row.message = { role: 'user', turnId: id, operationId, text: prompt };
     return { result: 'accepted', turnId: id, operationId };
   }
-  const adapters = Object.fromEntries(members.map(({ target }) => [target, {
+  const adapters = Object.fromEntries(roster.map(({ target }) => [target, {
     verifyOrigin: async () => ({ sessionId: owner.sessionId, expectedWorkspace: shared }),
     async create({ workspacePath, operationId, prompt, model, thinking }) {
       const sessionId = target + '-room';
@@ -190,11 +190,11 @@ test('discussion isolates round one, resumes durable member turns and closes wit
   await engine.close();
 });
 
-function discussionAtRound(round) {
-  const native = fixture();
+function discussionAtRound(round, roster = members) {
+  const native = fixture(roster);
   const room = { id: 'mentions', title: '点名追问', state: 'running', phase: 'discussion',
     round, sentRound: round, maxRounds: 20, maxMessages: 60, sequence: 9, eventSequence: 9, messages: [],
-    members: members.map((member, index) => {
+    members: roster.map((member, index) => {
       const sessionId = member.target + '-room';
       native.sessions.set(sessionId, { sessionId, workspacePath: member.workspacePath, state: 'idle' });
       return { ...member, id: 'm' + index, sessionId, seen: 9, status: 'replied' };
@@ -300,6 +300,69 @@ test('暂停中增员，恢复后独立报到，确认前不泄露议题，确�
   await resumed.tick();
   assert.equal(calls[2].target, 'cage-claude');
   assert.match(calls[2].prompt, /我的补充/);
+});
+
+function pendingGemini() {
+  const target = 'win-antigravity';
+  const model = 'gemini-4-neon';
+  const state = discussionAtRound(5, [members[0], members[1], { ...members[2], target, name: '吉米尼' }]);
+  const { room, adapters, sessions, options } = state;
+  const member = room.members[2];
+  Object.assign(member, { joining: true, status: 'ready', ready: { model, thinking: 'high' } });
+  room.topic = '仅入场后可见的议题';
+  const sent = [];
+  options.dispatch = (row, job) => {
+    sent.push({ kind: job.kind, model: row.model, thinking: row.thinking, prompt: job.prompt });
+    return adapters[row.target].send({ sessionId: row.sessionId, ...job });
+  };
+  const confirm = { action: 'confirm-join', roomId: room.id, memberId: member.id, expectedSessionId: member.sessionId };
+  const engine = createDiscussions({ ...options, previous: { rooms: [room] } });
+  const report = thinking => {
+    sessions.get(member.sessionId).runtime = { model, thinking };
+    state.finish(target, 'READY {"model":"gemini-4-neon","thinking":"xhigh"}');
+  };
+  return { ...state, member, sent, confirm, engine, report };
+}
+
+test('吉米尼确认加入时修改强度，重启后仍先按 xhigh 核对，再用 xhigh 发送议题一次', async () => {
+  const { room, member, engine, confirm, report, options, sent } = pendingGemini();
+  await assert.rejects(engine.action({ ...confirm, thinking: 'invalid' }), /有效/);
+  await assert.rejects(engine.action({ ...confirm, expectedSessionId: 'old' }), /会话已更换/);
+  await engine.action({ ...confirm, thinking: 'xhigh' });
+  assert.ok(member.joining);
+  assert.equal(member.ready, null);
+  await assert.rejects(engine.action(confirm), /就绪/);
+  await engine.tick();
+  assert.equal(sent[0].thinking, 'xhigh');
+  assert.match(sent[0].prompt, /READY/);
+  assert.doesNotMatch(sent[0].prompt, /仅入场后可见/);
+  const resumed = createDiscussions({ ...options, previous: structuredClone({ rooms: [room] }) });
+  report('xhigh');
+  await resumed.tick();
+  await resumed.tick();
+  await resumed.tick();
+  assert.deepEqual(sent.map(row => [row.kind, row.thinking]), [['ready', 'xhigh'], ['join', 'xhigh']]);
+  assert.match(sent[1].prompt, /仅入场后可见/);
+  await assert.rejects(resumed.action(confirm), /就绪/);
+});
+
+test('原生强度与选择不符时留在待确认，不能按旧回报静默加入', async () => {
+  const { member, engine, confirm, report, sent } = pendingGemini();
+  await engine.action({ ...confirm, thinking: 'xhigh' });
+  await engine.tick();
+  report('high');
+  await engine.tick();
+  await engine.tick();
+  assert.equal(sent.length, 1);
+  assert.equal(member.ready.thinking, 'high');
+  assert.equal(member.thinking, 'xhigh');
+  assert.ok(member.joining);
+  await assert.rejects(engine.action(confirm), /实际回报/);
+  await assert.rejects(engine.action({ ...confirm, acceptReported: { ...member.ready, thinking: 'low' } }), /实际回报/);
+  await engine.action({ ...confirm, acceptReported: member.ready });
+  await engine.tick();
+  assert.equal(sent[1].kind, 'join');
+  assert.equal(sent[1].thinking, undefined);
 });
 
 test('未确认加入的成员不接收全员提及，也不会阻塞收尾', async () => {

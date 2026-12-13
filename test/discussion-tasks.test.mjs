@@ -9,6 +9,30 @@ const people = [
 ];
 const page = await readFile(new URL('../src/sidecar/discussion.html', import.meta.url), 'utf8');
 
+test('成员浮层选定 xhigh 后，邀请卡确认携带修改；恢复原值不覆盖，切换会话不误投', async () => {
+  const controls = await readFile(new URL('../src/sidecar/interface.js', import.meta.url), 'utf8');
+  const source = page.slice(page.indexOf('function settingsNotice'), page.indexOf('function memberActions'));
+  const member = { id: 'm3', sessionId: 'gemini', joining: true, ready: { model: 'gemini-4-neon', thinking: 'high' } };
+  const room = { id: 'active', members: [member] };
+  const calls = [], notices = [];
+  const ui = new Function('room', 'roomAction', 'status', controls + '\n' + source
+    + '\nreturn { updateJoinDraft, confirmJoin, joinLabel, joinSummary };')(room, (...args) => calls.push(args), text => notices.push(text));
+  const model = { value: member.ready.model, original: member.ready.model };
+  const effort = { value: 'xhigh', original: 'high' };
+  ui.updateJoinDraft(member, model, effort);
+  assert.match(ui.joinSummary(member), /xhigh/);
+  assert.equal(ui.joinLabel(member), '核对并加入');
+  ui.confirmJoin(structuredClone(member), room);
+  assert.deepEqual(calls[0], ['confirm-join', { memberId: 'm3', expectedSessionId: 'gemini', thinking: 'xhigh' }]);
+  effort.value = 'high';
+  ui.updateJoinDraft(member, model, effort);
+  ui.confirmJoin(member, room);
+  assert.deepEqual(calls[1], ['confirm-join', { memberId: 'm3', expectedSessionId: 'gemini' }]);
+  ui.confirmJoin({ ...member, sessionId: 'old' }, room);
+  assert.equal(calls.length, 2);
+  assert.equal(notices.length, 1);
+});
+
 test('批量派单途中切换到下一单的目标会话，跳过该单并允许改派', async () => {
   const controls = await readFile(new URL('../src/sidecar/interface.js', import.meta.url), 'utf8');
   const submitCode = page.slice(page.indexOf('async function submitDrafts'), page.indexOf("$('dispatch-dialog').oncancel"));

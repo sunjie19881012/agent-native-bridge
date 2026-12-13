@@ -676,6 +676,37 @@ function settingsNotice(member) {
   const differences = ['model', 'thinking'].filter(key => member[key] && member[key] !== member.ready[key]);
   return differences.length ? '请求 ' + differences.map(key => member[key]).join(' · ') + '，请核对实际回报' : '';
 }
+// The invitation card and the member popover confirm the same draft.
+const joinDrafts = new Map();
+function joinKey(member) {
+  return JSON.stringify([member.sessionId, member.ready?.model, member.ready?.thinking, member.model, member.thinking]);
+}
+function updateJoinDraft(member, model, effort) {
+  const selection = modelOverrides(model, effort);
+  if (selection.model || selection.thinking) joinDrafts.set(member.id, { key: joinKey(member), selection });
+  else joinDrafts.delete(member.id);
+}
+function joinLabel(member) {
+  return joinDrafts.has(member.id) ? '核对并加入' : settingsNotice(member) ? '按回报加入' : '确认加入';
+}
+function joinSummary(member) {
+  const draft = joinDrafts.get(member.id)?.selection;
+  const actual = member.ready.model + ' · ' + member.ready.thinking;
+  if (draft) return '待核对 ' + (draft.model ?? member.ready.model) + ' · ' + (draft.thinking ?? '原生设置');
+  return settingsNotice(member) ? '实际 ' + actual + '，' + settingsNotice(member) : actual;
+}
+function confirmJoin(member, value) {
+  const latest = room?.members.find(row => row.id === member.id);
+  const draft = joinDrafts.get(member.id);
+  if (room?.id !== value.id || !latest?.joining || !latest.ready || joinKey(latest) !== joinKey(member)
+      || draft && draft.key !== joinKey(member)) {
+    status('成员状态已变化，请重新核对设置');
+    return;
+  }
+  const selection = draft?.selection;
+  const fields = selection ?? (settingsNotice(member) ? { acceptReported: member.ready } : {});
+  void roomAction('confirm-join', { memberId: member.id, expectedSessionId: member.sessionId, ...fields });
+}
 function memberActions(member, value) {
   const menu = $('member-menu');
   menu.replaceChildren();
@@ -687,6 +718,7 @@ function memberActions(member, value) {
     void roomAction(action, { memberId: member.id, ...fields });
   };
   const actions = node('div', undefined, 'row');
+  let confirm;
   if (member.recallAvailable && member.status === 'unanswered') {
     const recall = button(member.needsSession ? '补建会话' : '召回', () => act('recall'));
     recall.className = 'primary small-button';
@@ -694,7 +726,12 @@ function memberActions(member, value) {
     if (!member.needsSession) actions.append(button('换新会话并邀请', () => act('reinvite')));
   }
   if (member.joining && member.ready && value.state === 'running') {
-    actions.append(button('确认加入', () => act('confirm-join')));
+    confirm = button(joinLabel(member), () => {
+      menu.hidePopover();
+      confirmJoin(member, value);
+    });
+    confirm.disabled = value.backgroundStatus === 'pending';
+    actions.append(confirm);
   }
   if (member.sessionId && ['running', 'paused'].includes(value.state)) {
     const fields = node('div', undefined, 'grid');
@@ -720,6 +757,19 @@ function memberActions(member, value) {
       void catalog(member.target, member.sessionId).then(data => {
         modelPicker(model, effort, member.target, data, current);
         apply.disabled = model.disabled && effort.disabled;
+        if (!confirm || !fields.isConnected || room?.id !== value.id) return;
+        const draft = joinDrafts.get(member.id)?.selection;
+        if (draft?.model) { model.value = draft.model; model.onchange?.(); }
+        if (draft?.thinking) effort.value = draft.thinking;
+        fields.addEventListener('change', () => {
+          updateJoinDraft(member, model, effort);
+          confirm.textContent = joinLabel(member);
+          const card = document.getElementById('invite-' + member.id);
+          if (card) {
+            card.querySelector('.grow').textContent = joinSummary(member);
+            card.querySelector('button').textContent = joinLabel(member);
+          }
+        });
       }).catch(() => modelPicker(model, effort, member.target, null, current));
     } else {
       modelPicker(model, effort, member.target, null, current, member.existing ? '沿用原会话设置' : '请在 Cage 中调整');
@@ -845,6 +895,13 @@ function renderRoom(value) {
   const sameRoom = room?.id === value?.id;
   room = value;
   if (key === renderKey) return;
+  const menu = $('member-menu');
+  if (menu.matches(':popover-open') && !sameRoom) menu.hidePopover();
+  if (!sameRoom) joinDrafts.clear();
+  for (const [id, draft] of joinDrafts) {
+    const member = value?.members.find(row => row.id === id);
+    if (!member?.joining || !member.ready || draft.key !== joinKey(member)) joinDrafts.delete(id);
+  }
   renderKey = key;
   const controls = $('room-controls');
   const toolbar = $('room-track');
@@ -915,11 +972,12 @@ function renderRoom(value) {
   }
   for (const member of value.members.filter(row => row.joining && row.ready && value.state === 'running')) {
     const card = node('section', undefined, 'phase-card invite-card');
-    const confirm = button('确认加入', () => roomAction('confirm-join', { memberId: member.id }));
+    card.id = 'invite-' + member.id;
+    const confirm = button(joinLabel(member), () => confirmJoin(member, value));
     confirm.className = 'primary small-button';
     confirm.disabled = value.backgroundStatus === 'pending';
     card.append(avatar(displayName(member), member.target), node('strong', displayName(member) + ' · ' + roleNames[member.role]),
-      node('span', member.ready.model + ' · ' + member.ready.thinking, 'muted grow'), confirm);
+      node('span', joinSummary(member), 'muted grow'), confirm);
     stream.append(card);
   }
   stream.scrollTop = stick ? stream.scrollHeight : sameRoom ? scroll : 0;
