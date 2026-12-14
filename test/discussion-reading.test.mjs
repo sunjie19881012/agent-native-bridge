@@ -1,0 +1,49 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import test from 'node:test';
+
+const page = await readFile(new URL('../src/sidecar/discussion.html', import.meta.url), 'utf8');
+const source = page.slice(page.indexOf('function participation('), page.indexOf('function filterSpeaker('));
+const { participation, readingDefaults, roundOpen } = new Function(source + 'return { participation, readingDefaults, roundOpen }')();
+
+test('按发言人统计，忽略就绪、背景和召回通知，迟到的回复归入原轮次', () => {
+  const room = {
+    members: [{ id: 'a' }, { id: 'b' }, { id: 'c', joining: true }],
+    phase: 'discussion', round: 20,
+    messages: [
+      { author: 'a', round: 0, kind: 'readiness' },
+      { author: 'a', round: 1, kind: 'background' },
+      { author: 'b', round: 1 }, { author: 'b', round: 1 },
+      { author: 'owner', round: 2 }, { author: 'system', round: 2, kind: 'recall' },
+      { author: 'a', round: 19 }, { author: 'a', round: 2 }
+    ]
+  };
+  const before = structuredClone(room);
+  const { rounds, stats } = participation(room);
+  assert.deepEqual(rounds.map(row => row.number), [0, 1, 2, 19, 20]);
+  assert.deepEqual(rounds.map(row => [...row.speakers]), [[], ['b'], ['a'], ['a'], []]);
+  assert.deepEqual(rounds[2].entries.map(row => row.author), ['owner', 'system', 'a']);
+  assert.equal(rounds[1].knownRoster, false);
+  assert.deepEqual(rounds[1].roster.map(member => member.id), ['b']);
+  assert.equal(rounds[2].knownRoster, true);
+  assert.deepEqual(rounds.at(-1).roster.map(member => member.id), ['a', 'b']);
+  assert.deepEqual([...stats.values()], [{ count: 2, last: 19 }, { count: 2, last: 1 }, { count: 0, last: 0 }]);
+  assert.deepEqual(room, before);
+});
+
+test('精简只自动展开当前轮，手动选择优先，完整和成员筛选可查全部历史', () => {
+  const view = readingDefaults();
+  for (const current of [1, 6, 20, 40]) {
+    for (let i = 1; i <= current; i++) assert.equal(roundOpen(i, current, view), i === current);
+  }
+  view.rounds.set(2, true);
+  view.rounds.set(20, false);
+  assert.ok(roundOpen(2, 20, view));
+  assert.ok(!roundOpen(20, 20, view));
+  assert.ok(roundOpen(2, 21, view));
+  assert.ok(roundOpen(21, 21, view));
+  assert.ok(roundOpen(1, 40, { ...view, full: true }));
+  assert.ok(roundOpen(1, 40, { ...view, speaker: 'b' }));
+  assert.ok(!roundOpen(2, 20, readingDefaults()));
+  assert.deepEqual(participation({ members: [], messages: [], phase: 'approve', round: 1 }).rounds, []);
+});

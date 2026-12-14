@@ -121,9 +121,7 @@ a { color: var(--accent); }
   margin: 0; border-radius: 12px 0 0 12px; padding: 18px; }
 h2 { font-size: 16px; margin: 0 0 5px; }
 h3 { font-size: 14px; }
-small, .muted, .round { color: var(--muted); }
-.round { display: flex; align-items: center; gap: 10px; font-size: 12px; margin: 0 0 12px; }
-.round::before, .round::after { content: ''; flex: 1; border-top: 1px solid var(--line); }
+small, .muted { color: var(--muted); }
 .pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 4px 0; }
 textarea { resize: vertical; min-height: 72px; width: 100%; }
 .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
@@ -267,7 +265,33 @@ progress::-webkit-progress-value { background: var(--blue); border-radius: 4px; 
 .role-owner .avatar { color: #193770; background: #e4edff; border-radius: 10px; width: 36px; height: 36px; }
 .message-head .chip { color: var(--role-color); font-weight: 600; font-size: 12px; background: color-mix(in srgb,var(--role-color) 15%,transparent); }
 .message { --md-line: var(--line); --md-fill: var(--base); margin-bottom: 0; }
-.round { color: var(--sub); font-weight: 600; margin: 20px 0; }
+#stream { overflow-anchor: none; }
+.view-switch { display: flex; margin-left: auto; padding: 2px; background: var(--base); border-radius: 8px; }
+.view-switch button { padding: 2px 9px; font-size: 12px; min-height: 25px; border-radius: 6px; color: var(--sub); }
+.room-toolbar .speaker-filter { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.participation { margin-top: 8px; font-size: 12px; color: var(--sub); }
+.participation summary { padding: 4px 0; font-weight: 600; }
+.participation summary span { margin-left: 10px; font-weight: 400; }
+.participation-list { display: grid; gap: 4px; padding-top: 4px; }
+.participation-list button { display: grid; grid-template-columns: minmax(0,1fr) auto auto minmax(55px,26%); text-align: left;
+  align-items: center; padding: 6px 8px; font-size: 12px; white-space: normal; }
+.participation-list strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.participation-list .state-badge { justify-self: end; padding: 1px 4px; overflow-wrap: anywhere; }
+.round { display: flex; width: 100%; flex-wrap: wrap; gap: 6px 12px; align-items: center;
+  text-align: left; margin: 0 0 9px; padding: 9px 12px; color: var(--sub); background: var(--base);
+  font-size: 12px; white-space: normal; }
+.round strong { color: var(--ink); font-size: 13px; }
+.round[aria-expanded=true] { margin-bottom: 16px; }
+.round.current { background: var(--soft); border-color: transparent; }
+.round.current strong { color: var(--blue); }
+.round-speakers { display: flex; flex-wrap: wrap; gap: 3px 10px; margin-left: auto; overflow-wrap: anywhere; }
+.round-speakers .spoke { color: var(--good); }
+#stream .message { display: flow-root; }
+#stream .message.preview { max-height: 6lh; overflow: clip; mask-image: linear-gradient(black 83%, transparent); }
+.bubble .read-more { color: var(--blue); font-size: 12px; font-weight: 600; padding: 2px 0;
+  min-height: 26px; margin-top: 4px; background: transparent; border: 0; }
+.bubble .read-more:hover { text-decoration: underline; }
+.role-owner .read-more { color: white; }
 .md-table :is(td,th) + :is(td,th) { border-left: 1px solid var(--md-line); }
 .md-table :is(td,th) { padding: 8px 12px; }
 #post { padding: 6px var(--pad) 18px; border: none; }
@@ -293,6 +317,9 @@ progress::-webkit-progress-value { background: var(--blue); border-radius: 4px; 
   #layout { grid-template-columns: minmax(0,1fr); }
   #intro { padding-block: 11px; }
   #details { padding: 10px var(--pad); background: var(--base); }
+  #details .member-list { overflow-x: auto; }
+  .participation { margin-top: 3px; }
+  .participation-list { max-height: 18vh; overflow: auto; }
   .member-card, .member-card.role-host { flex: 1 0 180px; padding: 7px 9px; border-color: var(--line); background: var(--paper); }
   .member-card .portrait { width: 32px; height: 32px; }
   .member-identity span { display: none; }
@@ -323,6 +350,9 @@ progress::-webkit-progress-value { background: var(--blue); border-radius: 4px; 
   .member-identity { max-width: 100%; }
   .room-toolbar progress { width: 38px; }
   .room-toolbar { font-size: 11px; gap: 5px; }
+  .view-switch button { padding-inline: 5px; }
+  .round-speakers { width: 100%; }
+  .round { padding: 7px 9px; }
   #post button:not(.primary) { padding-inline: 3px; }
   #send-hint { width: 100%; order: 1; }
   #dispatch-dialog :is(header,footer) { padding: 8px; }
@@ -895,11 +925,188 @@ function phaseCard(value) {
   return card;
 }
 
-function renderRoom(value) {
+// 召回可能补回早先轮次的消息。按原轮次归组，同一成员在一轮内只计一次参与。
+function participation(value) {
+  const stats = new Map(value.members.map(member => [member.id, { count: 0, last: 0 }]));
+  const rounds = new Map();
+  function group(number) {
+    if (!rounds.has(number)) rounds.set(number, { number, entries: [], speakers: new Set() });
+    return rounds.get(number);
+  }
+  for (const entry of value.messages) {
+    const round = group(entry.round || 0);
+    round.entries.push(entry);
+    const stat = stats.get(entry.author);
+    if (!stat || entry.kind || !round.number) continue;
+    stat.count++;
+    stat.last = Math.max(stat.last, round.number);
+    round.speakers.add(entry.author);
+  }
+  if (value.phase === 'discussion') group(value.round);
+  // 老房间没有历史成员快照。成员首次发言前无法证明已经加入，避免把后来加入的人标成缺席。
+  const ordered = [...rounds.values()].sort((a,b) => a.number - b.number);
+  const roster = value.members.filter(member => !member.joining);
+  const seen = new Set();
+  for (const round of ordered) {
+    for (const id of round.speakers) seen.add(id);
+    round.roster = round.number === value.round ? roster : roster.filter(member => seen.has(member.id));
+    round.knownRoster = round.roster.length === roster.length;
+  }
+  return { stats, rounds: ordered };
+}
+
+function readingDefaults() {
+  return { full: false, overview: false, speaker: null, rounds: new Map(), expanded: new Set() };
+}
+let reading = readingDefaults();
+
+function roundOpen(number, current, view) {
+  return view.rounds.get(number) ?? (view.full || !!view.speaker || number === current);
+}
+
+function filterSpeaker(id) {
+  const next = id === reading.speaker ? null : id;
+  if (!reading.speaker) {
+    reading.unfiltered = { rounds: reading.rounds, position: readingPosition($('stream')) };
+  }
+  reading.speaker = next;
+  reading.rounds = next ? new Map() : reading.unfiltered.rounds;
+  renderRoom(room, next ? 'filter' : 'restore');
+  if (!next) delete reading.unfiltered;
+}
+
+function viewControls(value) {
+  const modes = node('div', undefined, 'view-switch');
+  for (const full of [false, true]) {
+    const choice = button(full ? '完整' : '精简', () => {
+      if (reading.full === full) return;
+      reading.full = full;
+      reading.rounds.clear();
+      reading.unfiltered?.rounds.clear();
+      renderRoom(room, 'mode');
+    }, reading.full === full);
+    choice.className = 'ghost';
+    choice.title = full ? '展开所有轮次和全文' : '收起历史轮次，预览长消息';
+    modes.append(choice);
+  }
+  const selected = value.members.find(member => member.id === reading.speaker);
+  if (selected) {
+    const reset = button('只看 ' + displayName(selected) + ' ×', () => filterSpeaker(null), true);
+    reset.className = 'small-button speaker-filter';
+    reset.title = '清除成员筛选';
+    return [reset, modes];
+  }
+  return [modes];
+}
+
+function participationPanel(value, stats) {
+  const panel = node('details', undefined, 'participation');
+  const title = node('summary', '参与情况');
+  const list = node('div', undefined, 'participation-list');
+  const active = [...stats.values()].filter(stat => stat.count).length;
+  title.append(node('span', active + ' 人发言 · 点成员只看其发言'));
+  panel.open = reading.overview;
+  panel.ontoggle = () => { if (panel.isConnected) reading.overview = panel.open; };
+  for (const member of value.members) {
+    const stat = stats.get(member.id);
+    const line = button('', () => filterSpeaker(member.id), member.id === reading.speaker);
+    line.append(node('strong', displayName(member)), node('span', stat.count + ' 次'),
+      node('span', stat.last ? '最近第 ' + stat.last + ' 轮' : '尚未发言', 'muted'), memberBadge(member));
+    list.append(line);
+  }
+  panel.append(title, list);
+  return panel;
+}
+
+function roundHeader(value, group, open) {
+  const { number, speakers } = group;
+  const current = number === value.round;
+  const toggle = button('', () => {
+    reading.rounds.set(number, !open);
+    renderRoom(room, 'round');
+    $('round-' + number).focus({ preventScroll: true });
+  });
+  toggle.id = 'round-' + number;
+  toggle.dataset.round = number;
+  toggle.className = current ? 'round current' : 'round';
+  toggle.setAttribute('aria-expanded', open);
+  toggle.append(node('strong', (open ? '▾  ' : '▸  ') + '第 ' + number + ' 轮' + (number === 1 ? ' · 独立作答' : '')));
+  const names = node('span', undefined, 'round-speakers');
+  const { roster, knownRoster } = group;
+  const replies = knownRoster ? speakers.size + '/' + roster.length + ' 已回复' : speakers.size + ' 人已回复';
+  const count = node('span', reading.speaker
+    ? group.entries.filter(entry => !entry.kind && entry.author === reading.speaker).length + ' 次发言'
+    : replies);
+  if (!reading.speaker && !knownRoster) count.title = '本轮没有完整的成员记录，仅列出截至该轮已发过言的成员';
+  for (const member of roster) {
+    if (reading.speaker && member.id !== reading.speaker) continue;
+    const spoke = speakers.has(member.id);
+    const label = node('span', (spoke ? '✓ ' : '· ') + displayName(member), spoke ? 'spoke' : '');
+    label.title = spoke ? '本轮已发言' : '本轮无发言记录';
+    names.append(label);
+  }
+  toggle.append(count, names);
+  return toggle;
+}
+
+function measureMessages(stream) {
+  const messages = [...stream.querySelectorAll('.message-row .message')];
+  // 先集中读取布局，再修改样式。表格、列表和自动换行都算进实际高度。
+  const long = messages.map(body => body.scrollHeight > 8 * parseFloat(getComputedStyle(body).lineHeight) + 1);
+  messages.forEach((body, i) => {
+    const row = body.closest('article');
+    const key = row.id;
+    const previous = row.querySelector('.read-more');
+    if (!long[i] || reading.full) {
+      body.classList.remove('preview');
+      previous?.remove();
+      return;
+    }
+    const expanded = reading.expanded.has(key);
+    body.classList.toggle('preview', !expanded);
+    if (previous) return;
+    const size = [...body.textContent.trim()].length.toLocaleString('zh-CN');
+    const more = button('', () => {
+      const hide = reading.expanded.has(key);
+      if (hide) reading.expanded.delete(key);
+      else reading.expanded.add(key);
+      body.classList.toggle('preview', hide);
+      update();
+      if (hide && row.getBoundingClientRect().top < stream.getBoundingClientRect().top) {
+        stream.scrollTop += row.getBoundingClientRect().top - stream.getBoundingClientRect().top - 8;
+      }
+    });
+    function update() {
+      const open = reading.expanded.has(key);
+      more.textContent = open ? '收起全文  ↑' : '展开全文 · ' + size + ' 字  ↓';
+      more.setAttribute('aria-expanded', open);
+    }
+    more.className = 'read-more';
+    update();
+    body.after(more);
+  });
+}
+
+let streamWidth;
+new ResizeObserver(([entry], observer) => {
+  if (!entry.target.isConnected) return observer.disconnect();
+  if (entry.contentRect.width !== streamWidth) measureMessages(entry.target);
+  streamWidth = entry.contentRect.width;
+}).observe($('stream'));
+
+function readingPosition(stream) {
+  const top = stream.getBoundingClientRect().top;
+  const anchor = [...stream.children].find(item => item.id && item.getBoundingClientRect().bottom > top);
+  if (anchor) return { id: anchor.id, round: Number(anchor.dataset.round), offset: anchor.getBoundingClientRect().top - top };
+}
+
+function renderRoom(value, action) {
   const key = JSON.stringify(value);
   const sameRoom = room?.id === value?.id;
+  const previousRound = room?.round;
   room = value;
-  if (key === renderKey) return;
+  if (!action && key === renderKey) return;
+  if (!sameRoom) reading = readingDefaults();
   const menu = $('member-menu');
   if (menu.matches(':popover-open') && !sameRoom) menu.hidePopover();
   if (!sameRoom) joinDrafts.clear();
@@ -913,7 +1120,13 @@ function renderRoom(value) {
   const stream = $('stream');
   const details = $('details');
   const scroll = stream.scrollTop;
-  const stick = sameRoom && stream.scrollHeight - scroll - stream.clientHeight < 44 && scroll > 0;
+  const stick = !action && sameRoom && stream.scrollHeight - scroll - stream.clientHeight < 44;
+  const anchor = action === 'restore' ? reading.unfiltered.position : sameRoom && !stick && readingPosition(stream);
+  if (anchor && !action && previousRound !== value.round && anchor.round === previousRound) {
+    reading.rounds.set(previousRound, true);
+  }
+  const memberScroll = details.querySelector('.member-list')?.scrollLeft ?? 0;
+  const overviewScroll = details.querySelector('.participation-list')?.scrollTop ?? 0;
   controls.replaceChildren();
   toolbar.replaceChildren();
   stream.replaceChildren();
@@ -936,7 +1149,7 @@ function renderRoom(value) {
   const badge = chip('● ' + state, 'state-badge ' + (isReadiness ? 'warn' : value.state === 'running' ? 'ok' : 'info'));
   toolbar.append(badge, progress, node('span', '第 ' + value.round + ' / ' + value.maxRounds + ' 轮'),
     node('span', '消息 ' + value.messages.length + ' / ' + value.maxMessages),
-    node('span', value.members.length + ' 位成员', 'member-count'));
+    node('span', value.members.length + ' 位成员', 'member-count'), ...viewControls(value));
   const minutes = button('纪要', () => $('minutes-drawer').showModal());
   minutes.className = 'small-button narrow-only';
   controls.append(minutes);
@@ -957,23 +1170,36 @@ function renderRoom(value) {
     more.setAttribute('aria-haspopup', 'true');
     controls.append(more);
   }
-  const topic = topicWithReferences(value.topic ?? '');
-  stream.append(messageRow({ name: '老板', role: 'owner', text: topic.text,
-    attachments: [...topic.references, ...(value.attachments ?? [])] }));
+  const { stats, rounds } = participation(value);
+  if (!reading.speaker) {
+    const topic = topicWithReferences(value.topic ?? '');
+    const first = messageRow({ name: '老板', role: 'owner', text: topic.text,
+      attachments: [...topic.references, ...(value.attachments ?? [])] });
+    first.id = 'discussion-topic';
+    stream.append(first);
+  }
   const phase = phaseCard(value);
   if (phase) stream.append(phase);
-  let lastRound;
-  for (const entry of value.messages) {
-    if (phase && entry.kind === 'readiness') continue;
-    if (entry.round && lastRound !== entry.round) {
-      lastRound = entry.round;
-      stream.append(node('div', '第 ' + lastRound + ' 轮' + (lastRound === 1 ? ' · 各自独立作答' : ''), 'round'));
+  for (const group of rounds) {
+    if (reading.speaker && !group.speakers.has(reading.speaker)) continue;
+    const open = !group.number || roundOpen(group.number, value.round, reading);
+    if (group.number) stream.append(roundHeader(value, group, open));
+    for (const entry of group.entries) {
+      if (phase && entry.kind === 'readiness') continue;
+      if (reading.speaker && (entry.author !== reading.speaker || entry.kind)) continue;
+      if (!open && entry.author !== 'owner' && entry.author !== 'system') continue;
+      const author = value.members.find(member => member.id === entry.author);
+      const row = messageRow({ name: author ? displayName(author) : entry.author === 'system' ? '讨论室' : '老板',
+        target: author?.target, role: entry.role ?? author?.role ?? (entry.author === 'system' ? 'system' : 'owner'), text: entry.content, time: entry.at,
+        kind: entry.kind === 'background' ? '背景摘要' : undefined, attachments: entry.attachments,
+        to: (entry.to ?? []).map(id => value.members.find(member => member.id === id)).filter(Boolean).map(member => '@' + displayName(member)) });
+      row.id = 'message-' + (entry.id ?? entry.sequence);
+      row.dataset.round = group.number;
+      stream.append(row);
     }
-    const author = value.members.find(member => member.id === entry.author);
-    stream.append(messageRow({ name: author ? displayName(author) : entry.author === 'system' ? '讨论室' : '老板',
-      target: author?.target, role: entry.role ?? author?.role ?? (entry.author === 'system' ? 'system' : 'owner'), text: entry.content, time: entry.at,
-      kind: entry.kind === 'background' ? '背景摘要' : undefined, attachments: entry.attachments,
-      to: (entry.to ?? []).map(id => value.members.find(member => member.id === id)).filter(Boolean).map(member => '@' + displayName(member)) }));
+  }
+  if (reading.speaker && !stats.get(reading.speaker)?.count) {
+    stream.append(node('p', '该成员尚未发言', 'muted'));
   }
   for (const member of value.members.filter(row => row.joining && row.ready && value.state === 'running')) {
     const card = node('section', undefined, 'phase-card invite-card');
@@ -985,9 +1211,8 @@ function renderRoom(value) {
       node('span', joinSummary(member), 'muted grow'), confirm);
     stream.append(card);
   }
-  stream.scrollTop = stick ? stream.scrollHeight : sameRoom ? scroll : 0;
   const wideHeading = node('h2', '讨论成员  ' + value.members.length, 'wide-only');
-  details.append(wideHeading, renderMembers(value));
+  details.append(wideHeading, renderMembers(value), participationPanel(value, stats));
   const wideMinutes = node('section', undefined, 'wide-minutes');
   const expand = button('⤢', () => $('minutes-drawer').showModal());
   expand.title = '展开纪要';
@@ -998,6 +1223,19 @@ function renderRoom(value) {
   renderMinutes(wideMinutes, value);
   details.append(wideMinutes);
   renderMinutes($('minutes-content'), value);
+  if (sameRoom) {
+    details.querySelector('.member-list').scrollLeft = memberScroll;
+    details.querySelector('.participation-list').scrollTop = overviewScroll;
+  }
+  measureMessages(stream);
+  const restored = anchor && $(anchor.id);
+  const current = $('round-' + value.round);
+  if (stick) stream.scrollTop = stream.scrollHeight;
+  else if (reading.speaker && action === 'filter') stream.scrollTop = 0;
+  else if (restored) stream.scrollTop += restored.getBoundingClientRect().top - stream.getBoundingClientRect().top - anchor.offset;
+  else if (current && !phase && value.round > 1) {
+    stream.scrollTop += current.getBoundingClientRect().top - stream.getBoundingClientRect().top - 12;
+  } else stream.scrollTop = sameRoom && !action ? scroll : 0;
 }
 
 let roomListKey;
