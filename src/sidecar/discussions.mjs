@@ -47,7 +47,7 @@ function canRecheck(room, member) {
   return ['check', 'review', 'approve'].includes(room.phase) && !room.members.some(row => row.job && !row.joining);
 }
 
-function publicRoom(room, viewer, full = false) {
+function publicRoom(room, viewer, full = false, approvalFor) {
   const owner = !viewer || sameSource(room.owner ?? {}, viewer);
   const member = viewer && room.members.find(row => sameSource(row, viewer));
   if (!owner && (!member || member.joining)) return null;
@@ -60,7 +60,9 @@ function publicRoom(room, viewer, full = false) {
     summaryError: room.summaryError, backgroundStatus: room.backgroundStatus, hostNote: room.hostNote, attachments: room.attachments, conclusionDirectory: room.conclusionDirectory,
     members: members.map(member => {
       const { id, name, role, target, model, thinking, approvalMode, workspacePath, sessionId, status, error, existing, ready } = member;
+      const question = !viewer && approvalFor?.(room, member);
       return { id, name, nickname: members.some(other => other !== member && other.target === target) ? name : nicknames[target], role, target, model, thinking, approvalMode, workspacePath, ...(owner && { sessionId }), status, error, existing, ready,
+        ...(question && { status: 'waiting_approval', question }),
         joining: member.joining, canRecheck: owner && canRecheck(room, member), recallAvailable: canRecall(member), needsSession: !sessionId };
     }),
     messages: visible };
@@ -93,6 +95,15 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
   }).join('\n');
   const canManage = (room, viewer) => !viewer || sameSource(room.owner ?? {}, viewer);
   const pending = room => room.members.some(member => member.job && !member.joining);
+
+  // 审批属于当前 ACP 连接。按派发轮次实时核对，不把审批详情写入房间记录或返回给 MCP 成员。
+  function roomApproval(room, member) {
+    if (!['running', 'paused', 'closing'].includes(room.state) || member.target !== 'win-antigravity'
+        || !member.sessionId || !['observe', 'recover'].includes(member.job?.stage)) return;
+    const turnId = member.job.turnId ?? member.job.opMarker ?? member.job.operationId;
+    const question = adapters[member.target]?.pendingQuestion?.(member.sessionId, { turnId, workspacePath: member.workspacePath });
+    if (question?.kind === 'approval') return { ...question, turnId };
+  }
 
   function makeMember(raw, index, viewer) {
     const { name, role, model, thinking, approvalMode, existingSessionId } = raw ?? {};
@@ -674,6 +685,12 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
 
   return {
     paused: id => locate(id)?.state === 'paused',
+    pendingApproval({ roomId, memberId, target, sessionId, turnId }) {
+      const room = locate(roomId);
+      const member = room?.members.find(row => row.id === memberId && row.target === target && row.sessionId === sessionId);
+      const question = member && roomApproval(room, member);
+      return question && question.turnId === turnId ? question : undefined;
+    },
     async dispatchNew(id, create, accepted) {
       if (Object.hasOwn(newDispatches, id)) return newDispatches[id];
       newDispatches[id] = { result: 'unknown', reason: 'creation_receipt_unavailable' };
@@ -727,7 +744,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         return { room: publicRoom(room, viewer) };
       }
       const room = locate(body.roomId);
-      const projection = room && publicRoom(room, viewer, body.full === true);
+      const projection = room && publicRoom(room, viewer, body.full === true, roomApproval);
       if (!projection) throw Object.assign(new Error('讨论不存在或当前会话没有权限'), { status: 404 });
       if (body.action === 'read') {
         if (!viewer && (room.summary || room.hostNote)) {
@@ -820,7 +837,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       } else throw conflict('当前状态不支持这项操作');
       touch(room);
       await persist();
-      return { room: publicRoom(room, viewer) };
+      return { room: publicRoom(room, viewer, false, roomApproval) };
     },
     async tick() {
       if (stopped) return;

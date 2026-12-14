@@ -239,6 +239,15 @@ body > .status { grid-row: 2; }
 #room-picker { max-width: none; }
 .room-toolbar { margin-top: 8px; gap: 10px; color: var(--sub); font-size: 12px; }
 .room-toolbar span { white-space: nowrap; }
+#room-approvals { max-height: min(26vh, 240px); overflow: auto; }
+.room-approval { margin-top: 7px; padding: 9px 12px; border-radius: 9px; background: var(--cream);
+  color: var(--ink); font-size: 13px; display: flex; align-items: center; flex-wrap: wrap; gap: 7px 12px; }
+.room-approval p { margin: 0; flex: 1 1 240px; overflow-wrap: anywhere; white-space: pre-wrap; }
+.room-approval strong { color: var(--gold); display: block; }
+.room-approval .row { min-width: 0; flex-wrap: wrap; }
+.room-approval button { white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
+.member-card.waiting-approval { border-color: var(--gold); background: var(--cream); }
+.member-card.waiting-approval .state-badge { font-weight: 700; }
 .room-toolbar progress { border: 0; width: 94px; height: 6px; border-radius: 4px; overflow: hidden; appearance: none; }
 progress::-webkit-progress-bar { background: var(--line); }
 progress::-webkit-progress-value { background: var(--blue); border-radius: 4px; }
@@ -393,6 +402,7 @@ mark { background: var(--soft); color: var(--blue); border-radius: 4px; padding:
         <div class="row" id="room-controls"></div>
       </div>
       <div class="room-toolbar" id="room-track"></div>
+      <div id="room-approvals" aria-live="polite"></div>
     </section>
     <section id="stream" aria-label="讨论消息" tabindex="0"></section>
     <form id="post" hidden>
@@ -534,6 +544,8 @@ let localDiscussionTargets = [];
 let dispatchRoom;
 let createId;
 let refreshing = false;
+let refreshAfterApproval = false;
+const submittingApprovals = new Set();
 const catalogs = new Map();
 
 function node(tag, text, cls) {
@@ -605,6 +617,7 @@ function readableError(error) {
 
 function chip(text, cls = 'chip') { return node('span', text, cls); }
 function memberBadge(member) {
+  if (member.status === 'waiting_approval') return chip('待审批', 'state-badge warn');
   if (member.joining && member.status === 'ready') return chip('待确认加入', 'state-badge warn');
   const kind = member.error === 'cage_receipt_unavailable' ? 'warn'
     : member.error ? 'error' : ['ready', 'replied'].includes(member.status) ? 'ok'
@@ -746,6 +759,10 @@ function memberActions(member, value) {
   const heading = node('div', undefined, 'row');
   heading.append(node('strong', displayName(member), 'grow'), chip(roleNames[member.role]), memberBadge(member));
   menu.append(heading);
+  if (member.question) {
+    menu.append(approvalCard(value, member, false));
+    return menu;
+  }
   const act = (action, fields = {}) => {
     menu.hidePopover();
     void roomAction(action, { memberId: member.id, ...fields });
@@ -817,6 +834,49 @@ function memberActions(member, value) {
   return menu;
 }
 
+function approvalCard(value, member, showName = true) {
+  const { id, turnId, summary, options } = member.question;
+  const card = node('section', undefined, 'room-approval');
+  const info = node('p');
+  if (showName) info.append(node('strong', displayName(member) + ' · 待审批'));
+  info.append(document.createTextNode(summary || '工具调用'));
+  const choices = node('div', undefined, 'row');
+  const key = JSON.stringify([value.id, member.sessionId, turnId, id]);
+  card.dataset.approval = key;
+  for (const option of options) {
+    const label = option.label === 'Allow' ? '允许' : option.label === 'Deny' ? '拒绝' : option.label;
+    const choice = button(label, async () => {
+      if (submittingApprovals.has(key) || !card.isConnected || activeRoom !== value.id) return;
+      submittingApprovals.add(key);
+      for (const panel of document.querySelectorAll('.room-approval')) {
+        if (panel.dataset.approval !== key) continue;
+        for (const control of panel.querySelectorAll('button')) control.disabled = true;
+      }
+      try {
+        status('');
+        await api('/api/answer', { target: member.target, sessionId: member.sessionId, roomId: value.id,
+          memberId: member.id, turnId, questionId: id, optionId: option.id });
+      } catch (error) {
+        if (activeRoom === value.id) status(error.status === 409 ? '这条审批已处理或已变化，请核对最新请求。'
+          : '未确认审批结果，请核对当前请求后再试。');
+      } finally {
+        submittingApprovals.delete(key);
+        if (activeRoom === value.id) {
+          const menu = $('member-menu');
+          if (menu.matches(':popover-open') && menu.dataset.member === member.id) menu.hidePopover();
+          renderKey = undefined;
+          if (refreshing) refreshAfterApproval = true;
+          else await refresh();
+        }
+      }
+    });
+    choice.disabled = submittingApprovals.has(key);
+    choices.append(choice);
+  }
+  card.append(info, choices);
+  return card;
+}
+
 function renderMembers(value) {
   const list = node('div', undefined, 'member-list');
   for (const member of value.members) {
@@ -831,9 +891,10 @@ function renderMembers(value) {
       openFloating(memberActions(member, value), card);
     });
     card.className = 'member-card role-' + member.role;
+    if (member.question) card.classList.add('waiting-approval');
     card.setAttribute('aria-haspopup', 'true');
     const name = displayName(member);
-    card.setAttribute('aria-label', name + ' · ' + roleNames[member.role]);
+    card.setAttribute('aria-label', name + ' · ' + roleNames[member.role] + (member.question ? ' · 待审批' : ''));
     const identity = node('span', undefined, 'member-identity');
     const caption = node('strong', name);
     caption.append(node('span', ' ' + roleNames[member.role]));
@@ -1104,11 +1165,14 @@ function renderRoom(value, action) {
   const key = JSON.stringify(value);
   const sameRoom = room?.id === value?.id;
   const previousRound = room?.round;
-  room = value;
   if (!action && key === renderKey) return;
   if (!sameRoom) reading = readingDefaults();
   const menu = $('member-menu');
-  if (menu.matches(':popover-open') && !sameRoom) menu.hidePopover();
+  if (menu.matches(':popover-open')) {
+    const question = data => data?.members.find(member => member.id === menu.dataset.member)?.question;
+    if (!sameRoom || JSON.stringify(question(room)) !== JSON.stringify(question(value))) menu.hidePopover();
+  }
+  room = value;
   if (!sameRoom) joinDrafts.clear();
   for (const [id, draft] of joinDrafts) {
     const member = value?.members.find(row => row.id === id);
@@ -1129,6 +1193,8 @@ function renderRoom(value, action) {
   const overviewScroll = details.querySelector('.participation-list')?.scrollTop ?? 0;
   controls.replaceChildren();
   toolbar.replaceChildren();
+  $('room-approvals').replaceChildren(...(value?.members ?? []).filter(member => member.question)
+    .map(member => approvalCard(value, member)));
   stream.replaceChildren();
   details.replaceChildren();
   $('minutes-content').replaceChildren();
@@ -1292,7 +1358,13 @@ async function refresh() {
     const next = current ? (await discuss({ action: 'read', roomId: current })).room : undefined;
     if (activeRoom === current) renderRoom(next);
   } catch (error) { status(error.message); }
-  finally { refreshing = false; }
+  finally {
+    refreshing = false;
+    if (refreshAfterApproval) {
+      refreshAfterApproval = false;
+      void refresh();
+    }
+  }
 }
 async function roomAction(action, fields = {}) {
   try { renderRoom((await discuss({ action, roomId: room.id, ...fields })).room); await refresh(); }

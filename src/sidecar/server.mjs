@@ -1120,7 +1120,9 @@ export async function startSidecar({
           return answer(400, { error: 'invalid_answer' });
         }
         const adapter = adapters[target];
-        const pending = await adapter.pendingQuestion?.(sessionId);
+        const inRoom = body.roomId !== undefined;
+        if (inRoom && (!fromDashboard || url.pathname !== '/api/answer')) return answer(403, { error: 'human_answer_required' });
+        const pending = inRoom ? discussions.pendingApproval(body) : await adapter.pendingQuestion?.(sessionId);
         if (!pending || pending.id !== questionId || !pending.options.some(option => option.id === optionId)) {
           return answer(409, { error: 'question_already_changed' });
         }

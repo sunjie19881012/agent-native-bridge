@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFile, mkdtemp } from 'node:fs/promises';
+import { readFile, mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -8,6 +8,7 @@ import { createToolInvoker } from '../src/mcp/server.mjs';
 import { preflightFailure, BridgeError } from '../src/shared/errors.mjs';
 import { createDiscussions, mentionedMembers } from '../src/sidecar/discussions.mjs';
 import { startSidecar } from '../src/sidecar/server.mjs';
+import { AntigravityAcp } from '../src/adapters/antigravity-acp.mjs';
 
 const local = 'C:\\discussion-fixture';
 const shared = '/home/fixture/work';
@@ -62,6 +63,85 @@ function fixture(roster = members) {
   adapters['101-codex'] = adapters['win-dsh'];
   return { adapters, finish, calls, sessions };
 }
+
+test('讨论室只给看板显示本轮 ACP 审批，拒绝过期选项，处理后原轮次收录回复', async t => {
+  const target = 'win-antigravity';
+  const turnId = 'e8-approval-fixture';
+  const sessionId = target + '-room';
+  const { room, adapters } = discussionAtRound(10, [members[0], { target, name: '吉米尼', role: 'participant', workspacePath: local }, ...members.slice(1)]);
+  const member = room.members[1];
+  member.status = 'thinking';
+  member.job = { kind: 'followup', stage: 'observe', round: 10, through: 9, operationId: turnId, turnId };
+  const replies = [];
+  let request, finish;
+  const adapter = adapters[target] = new AntigravityAcp({ catalog: () => null, open: async (_, event) => {
+    request = id => event({ method: 'session/request_permission', id, params: {
+      sessionId, toolCall: { title: 'File fixture.md' },
+      options: [{ optionId: 'yes', name: 'Allow' }, { optionId: 'session', name: '本会话允许' }, { optionId: 'no', name: 'Deny' }]
+    } });
+    return {
+      close() {}, respond: (id, value) => replies.push([id, value.outcome.optionId]),
+      async request(method) {
+        if (method === 'session/new') return { sessionId };
+        if (method === 'session/prompt') return new Promise(resolve => { finish = () => {
+          event({ method: 'session/update', params: { sessionId, update: {
+            sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '本轮回复' }
+          } } });
+          resolve({ stopReason: 'end_turn' });
+        }; });
+      }
+    };
+  } });
+  await adapter.create({ workspacePath: local, title: '测试', prompt: '检查', operationId: turnId });
+  const directory = await mkdtemp(path.join(tmpdir(), 'discussion-approval-'));
+  const saved = path.join(directory, 'discussions.json');
+  await writeFile(saved, JSON.stringify({ rooms: [room] }));
+  let tick;
+  const app = await startSidecar({ mode: 'standalone', port: 0, directory, config: {}, adapters,
+    timers: { setTimeout, clearTimeout, setInterval: callback => { tick = callback; }, clearInterval() {} },
+    readAntigravity: () => null, readAgyQuota: async () => null, lookupRunning: () => [] });
+  t.after(() => app.close());
+  const url = 'http://127.0.0.1:' + app.port;
+  const { token } = await fetch(url + '/api/dashboard-session').then(res => res.json());
+  const post = (route, body) => fetch(url + route, { method: 'POST', body: JSON.stringify(body),
+    headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': token } });
+  const read = async () => (await (await post('/api/discussions', { action: 'read', roomId: room.id })).json()).room;
+  const input = { roomId: room.id, memberId: member.id, target, sessionId, turnId, questionId: '11', optionId: 'session' };
+  const answer = fields => post('/api/answer', { ...input, ...fields }).then(response => response.status);
+  assert.equal((await read()).members[1].status, 'thinking');
+  request(11);
+  await tick();
+  const waiting = (await read()).members[1];
+  assert.equal(waiting.status, 'waiting_approval');
+  assert.equal(waiting.question.summary, 'File fixture.md');
+  assert.deepEqual(waiting.question.options.map(option => option.id), ['yes', 'session', 'no']);
+  assert.equal(waiting.question.nativeId, undefined);
+  assert.equal(adapter.pendingQuestion(sessionId, { turnId, workspacePath: 'C:/different' }), undefined);
+  assert.equal(adapter.pendingQuestion(sessionId, { turnId: 'other', workspacePath: local }), undefined);
+  const engine = createDiscussions({ previous: { rooms: [room] }, adapters, save: async () => {} });
+  const origin = { target: room.members[0].target, sessionId: room.members[0].sessionId };
+  const view = await engine.action({ action: 'read', roomId: room.id, full: true }, origin);
+  assert.equal(view.room.members[1].question, undefined);
+  for (const mismatch of [{ roomId: 'other' }, { memberId: 'm0' }, { sessionId: 'old' }, { turnId: 'old' }, { optionId: 'fake' }]) {
+    assert.equal(await answer(mismatch), 409);
+  }
+  assert.deepEqual(replies, []);
+  assert.equal(await answer({}), 200);
+  assert.equal(await answer({}), 409);
+  assert.equal((await read()).members[1].status, 'thinking');
+  request(12);
+  assert.equal(await answer({}), 409);
+  assert.equal(await answer({ questionId: '12', optionId: 'no' }), 200);
+  assert.deepEqual(replies, [[11, 'session'], [12, 'no']]);
+  finish();
+  await delay(0);
+  await tick();
+  const result = await read();
+  assert.equal(result.members[1].status, 'replied');
+  assert.equal(result.members[1].question, undefined);
+  assert.deepEqual(result.messages.map(entry => [entry.round, entry.content]), [[10, '本轮回复']]);
+  assert.doesNotMatch(await readFile(saved, 'utf8'), /File fixture|waiting_approval/);
+});
 
 test('mention parsing excludes senders, recognizes Chinese punctuation and avoids email addresses', () => {
   const names = members.map((member, index) => ({ ...member, id: String(index) }));

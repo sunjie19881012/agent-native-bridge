@@ -13,6 +13,9 @@ const sessionTimeout = { timeoutMs: 60_000 };
 const optionValues = option => option?.options?.flatMap(entry => entry.options ?? [entry]) ?? [];
 const executionUpdates = new Set(['tool_call', 'tool_call_update', 'plan']);
 const notStarted = 'antigravity_start_unconfirmed';
+const publicQuestion = question => question && {
+  id: question.id, kind: question.kind, options: question.options, summary: question.summary
+};
 
 export async function openAntigravityAcp(program, onEvent, onClose, start = spawn) {
   const child = start(program, ['acp', '--stdio'], { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
@@ -145,7 +148,7 @@ export class AntigravityAcp {
   }
   projection(row) {
     const { target, sessionId, workspacePath, title, state, updatedAt, latestTurn, runtime, question } = row;
-    const pending = question && { id: question.id, kind: question.kind, options: question.options, summary: question.summary };
+    const pending = publicQuestion(question);
     const disk = row.cli ?? this.cli?.summary(sessionId)?.cli;
     const owned = Boolean(this.client && row.loading);
     const cli = (disk || row.createdInCli) && { ...disk, connected: owned,
@@ -179,7 +182,17 @@ export class AntigravityAcp {
     return this.projection(row);
   }
   async projects() { return workspaceProjects(target, this.all().map(row => ({ path: row.workspacePath }))); }
-  pendingQuestion(id) { return this.projection(this.rows.get(id) ?? {}).question; }
+  pendingQuestion(id, scope) {
+    const row = this.rows.get(id);
+    if (!row?.question) return;
+    if (scope) {
+      const expected = workspaceKey(target, scope.workspacePath);
+      if (!expected || expected !== workspaceKey(target, row.workspacePath)
+          || !scope.turnId || scope.turnId !== row.latestTurn?.id
+          || row.state !== 'waiting_approval' || !row.prompt || row.prompt.finished || row.prompt.cancelRequested) return;
+    }
+    return publicQuestion(row.question);
+  }
   async answerQuestion(id, questionId, optionId) {
     const row = this.rows.get(id);
     const pending = row?.question;
