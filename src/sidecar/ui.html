@@ -121,6 +121,9 @@
   .workspace { flex: 1; color: var(--faint); font: 10.5px Consolas, "Cascadia Code", monospace; }
   #desktop-source { margin-top: 6px; font: inherit; flex: none; font-size: 12px;
     color: var(--accent); background: var(--accent-soft); border-radius: var(--radius-sm); padding: 4px 8px; }
+  #desktop-source:has(button):not([hidden]) { display: flex; align-items: center; gap: 8px; }
+  #desktop-source span { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; }
+  #desktop-source button { flex: none; padding: 3px 8px; font-size: 12px; color: var(--accent); }
   .actions { align-items: flex-start; gap: 5px; margin-top: 7px; }
   .actions-main { min-width: 0; gap: 4px; flex-wrap: wrap; }
   .actions-end { flex: none; gap: 3px; }
@@ -1048,8 +1051,14 @@
     for (const job of state.dispatchQueue ?? []) {
       if (job.returnFor || job.target !== row.target || job.sessionId !== row.sessionId) continue;
       const queueRow = el('div', 'actions');
-      queueRow.append(el('span', 'workspace', job.status === 'queued' ? '排队中 · 第 ' + job.position + ' 位'
-        : job.status === 'sending' ? '正在派单' : job.status === 'unknown' ? '派单结果待核对' : '派单失败'));
+      const label = job.notificationFrom ? '主动消息' : '派单';
+      let status = label + '失败';
+      if (job.status === 'queued') status = (job.notificationFrom ? label : '') + '排队中 · 第 ' + job.position + ' 位';
+      else if (job.status === 'sending') status = job.notificationFrom ? '正在发给主会话' : '正在派单';
+      else if (job.status === 'unknown') status = label + '结果待核对';
+      else if (job.reason === 'main_session_changed') status = '绑定已变化，消息未发出';
+      else if (job.reason === 'main_notification_expired') status = '消息已过期';
+      queueRow.append(el('span', 'workspace', status));
       if (job.status === 'queued') {
         for (const [action, label] of [['up', '上移'], ['down', '下移'], ['cancel', '取消']]) {
           const button = el('button', '', label);
@@ -1181,22 +1190,22 @@
     return el('span', 'badge own-badge', '当前会话');
   }
 
-  function openMessage(row) {
+  function openMessage(row, notifyMain = false) {
     const owner = messageOwner();
     if (!owner) return feedback('尚未识别当前对话，请先打开来源会话');
     const { target, sessionId, workspacePath: expectedWorkspace } = row;
     if (isOwnSession(row)) return feedback('请选择其他会话');
-    const bind = !!owner.key && !(owner.fields.cageSessionId && target === 'cage-claude');
+    const bind = !notifyMain && !!owner.key && !(owner.fields.cageSessionId && target === 'cage-claude');
     const dialog = byId('direct-message');
-    const heading = el('h2', '', '直接发消息');
+    const heading = el('h2', '', notifyMain ? '联系主会话' : '直接发消息');
     heading.id = 'message-heading';
-    const recipient = el('p', '', '发给 ' + target + ' · ' + (row.title || sessionId));
-    recipient.title = expectedWorkspace + ' · ' + sessionId;
+    const recipient = el('p', '', '发给 ' + (notifyMain ? mainSessionLabel(row) : target + ' · ' + (row.title || sessionId)));
+    recipient.title = notifyMain ? sessionId : expectedWorkspace + ' · ' + sessionId;
     const source = desktopSource || (owner.fields.cageSessionId
       ? { target: 'cage-claude', sessionId: cageConversation } : { target: 'antigravity', sessionId: hostConversation() });
     const sourceInfo = state.targets[source.target];
     const sourceTitle = sourceInfo && mergedSessions(sourceInfo).get(source.sessionId)?.title;
-    const route = el('p', 'route', bind
+    const route = el('p', 'route', notifyMain ? '忙时自动排队，不改变绑定，也不自动回推。' : bind
       ? '完成后回推到当前对话 · ' + mainSessionLabel({ ...source, title: sourceTitle })
       : owner.key ? 'Cage 会话之间暂不支持回推，本次仅发送' : '独立看板未关联当前对话，本次仅发送');
     const model = el('select'), thinking = el('select');
@@ -1207,14 +1216,16 @@
     modelLabel.append(model);
     effortLabel.append(thinking);
     options.append(modelLabel, effortLabel);
-    modelPicker(model, thinking, target, null, row.runtime, '正在读取…');
-    void request('/api/projects?target=' + encodeURIComponent(target) + '&sessionId=' + encodeURIComponent(sessionId))
-      .catch(() => null).then(data => modelPicker(model, thinking, target,
-        { ...data, existing: true, inputs: data?.capabilities?.send }, row.runtime));
+    if (!notifyMain) {
+      modelPicker(model, thinking, target, null, row.runtime, '正在读取…');
+      void request('/api/projects?target=' + encodeURIComponent(target) + '&sessionId=' + encodeURIComponent(sessionId))
+        .catch(() => null).then(data => modelPicker(model, thinking, target,
+          { ...data, existing: true, inputs: data?.capabilities?.send }, row.runtime));
+    }
     const prompt = el('textarea');
-    prompt.placeholder = '输入消息，Ctrl + Enter 发送';
+    prompt.placeholder = notifyMain ? '输入问题或进展，Ctrl + Enter 发送' : '输入消息，Ctrl + Enter 发送';
     prompt.setAttribute('aria-label', '消息内容');
-    prompt.maxLength = 128000;
+    prompt.maxLength = notifyMain ? 3000 : 128000;
     const git = el('input');
     git.type = 'checkbox';
     const gitLabel = el('label');
@@ -1235,11 +1246,11 @@
     const error = el('p');
     error.setAttribute('role', 'alert');
     const cancel = button('取消', () => dialog.close());
-    const send = button(bind ? '发送并绑定' : '仅发送', submit);
+    const send = button(notifyMain ? '发给主会话' : bind ? '发送并绑定' : '仅发送', submit);
     send.className = 'primary';
     const actions = el('footer');
     actions.append(cancel, send);
-    dialog.replaceChildren(heading, recipient, route, options, prompt, gitLabel, reviewer, error, actions);
+    dialog.replaceChildren(heading, recipient, route, ...(notifyMain ? [prompt] : [options, prompt, gitLabel, reviewer]), error, actions);
     dialog.oncancel = event => { if (send.disabled) event.preventDefault(); };
     dialog.showModal();
     prompt.focus();
@@ -1254,7 +1265,8 @@
       if (send.disabled) return;
       if (!prompt.value.trim()) return error.textContent = '请填写消息';
       if (owner.key !== messageOwner()?.key || isOwnSession(row)) return error.textContent = '当前对话已切换，请切回原对话再发送';
-      const body = { target, sessionId, expectedWorkspace, directMessage: true, ...modelOverrides(model, thinking),
+      const body = notifyMain ? { ...owner.fields, dispatchId: row.dispatchId, message: prompt.value }
+        : { target, sessionId, expectedWorkspace, directMessage: true, ...modelOverrides(model, thinking),
         ...(bind ? owner.fields : { unbound: true }), prompt: prompt.value, gitSummary: git.checked,
         ...(reviewer.value && JSON.parse(reviewer.value)) };
       const snapshot = JSON.stringify(body);
@@ -1264,9 +1276,10 @@
       controls.forEach(control => { control.disabled = true; });
       error.textContent = '';
       try {
-        const result = await request('/api/dispatch-queue', { ...body, operationId });
+        const result = await request(notifyMain ? '/api/notify-main' : '/api/dispatch-queue', { ...body, operationId });
         if (!['queued', 'accepted'].includes(result?.result)) {
           if (result?.result === 'not_sent') previous = undefined;
+          if (notifyMain && result?.message) throw new Error(result.message);
           if (result?.reason === 'model_unsupported') throw new Error('目标端不支持所选模型或强度，消息未发送');
           if (result?.reason === 'approval_mode_unsupported') throw new Error('目标端未确认审批模式，消息未发送');
           throw new Error(result?.result === 'not_sent' ? '消息未发出，请检查目标会话后重试' : '送达情况未知，请先核对目标会话');
@@ -1590,6 +1603,18 @@
           + (embeddedDsh ? '当前 DSH 对话' : nativePanel ? '当前 Codex 对话' : '固定 Codex 对话') + ' · ' + (owner?.title || desktopSource.sessionId)
         : nativePanel ? 'Codex 未提供线程 ID，当前仅可查看' : '尚未关联来源会话，暂不能派单';
       banner.title = currentId;
+    }
+    const main = prefs.sessions?.[currentId]?.mainSession;
+    if (desktopMode || cageConversation !== undefined) {
+      const banner = byId('desktop-source');
+      if (!desktopMode) banner.hidden = true;
+      if (main?.dispatchId && main.target !== 'discussion-moderator' && messageOwner()?.key && !isOwnSession(main)) {
+        const label = desktopMode ? banner.textContent : '主会话 · ' + mainSessionLabel(main);
+        const contact = button('联系主会话', () => openMessage(main, true));
+        contact.title = '发给 ' + mainSessionLabel(main);
+        banner.replaceChildren(el('span', '', label), contact);
+        banner.hidden = false;
+      }
     }
     const { pairedVisibleCount, outsideApprovalCount, otherPairedApprovalCount, effectiveOnlyCurrent } =
       conversationScope(state, currentId);

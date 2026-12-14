@@ -22,6 +22,7 @@ import { agyPollMs, readAntigravityQuota } from './antigravity-quota.mjs';
 import { cageAutoReadSources, cageReturnOperation, cageUnknownPrefix, createAutoRead, priorCageQuotaError, sendHostMessage } from './auto-read.mjs';
 import { listRunningConversations, readConversationInfo } from './conversation-title.mjs';
 import { createDispatchQueue } from './dispatch-queue.mjs';
+import { mainNotificationJob, checkMainNotification, deliverMainNotification } from './main-notification.mjs';
 import { createDiscussions, discussionTargets } from './discussions.mjs';
 import { interfacePages } from './interface.mjs';
 import { gitDispatchSummary, gitRunner } from './git-summary.mjs';
@@ -121,6 +122,7 @@ export async function startSidecar({
   ]);
   const targets = [...bridgeTargets, ...optionalTargets.filter(target => adapters[target])];
   const cage = adapters['cage-claude'];
+  adapters['win-antigravity']?.enableNotifications?.(directory);
   const hasDsh = targets.some(target => dshTargets.includes(target));
   const isTarget = value => targets.includes(value);
   let state = initialSnapshot(previous, targets);
@@ -225,11 +227,16 @@ export async function startSidecar({
   const commit = next => { state = next; return save('state.json', next); };
   const dispatchQueue = createDispatchQueue({ previous: savedQueue,
     save: value => save('dispatch-queue.json', value),
+    checkNotification: job => checkMainNotification(job, { preference, adapters, hostConversation, clock }),
     async deliverCageReturn(job) {
       await writes; // Do not call Cage until the route is durable.
       return autoRead.deliverCageReturn(job);
     },
     async deliver(job) {
+      if (job.notice.mainNotification) {
+        return deliverMainNotification(job, { preference, adapters, clock,
+          sendHost: (...args) => callHost('send', sendMessage, args, true) });
+      }
       if (job.notice.roomId && discussions.paused(job.notice.roomId)) return { result: 'not_sent', reason: 'queue_waiting_for_idle' };
       const adapter = adapters[job.target];
       if (job.notice.existingModerator) {
@@ -258,7 +265,7 @@ export async function startSidecar({
       if (result?.result === 'accepted' && git.head) job.notice.dispatchGitHead = git.head;
       return result;
     },
-    accepted: ({ target, sessionId, result, source, notice }) => notice.roomId || notice.desktopReturn ? undefined : rememberDispatch({
+    accepted: ({ target, sessionId, result, source, notice }) => notice.roomId || notice.desktopReturn || notice.mainNotification ? undefined : rememberDispatch({
       ...notice, target, sessionId, action: 'send', turnId: result.turnId,
       beforeTurnId: result.beforeTurnId, receipt: result.receipt
     }, source)
@@ -727,6 +734,43 @@ export async function startSidecar({
 
   const desktopUnavailable = { error: 'desktop_source_unavailable', message: '无法核对来源会话或目标与来源相同，本次操作未执行' };
 
+  async function notifyMain(body, viaMcp, fromDashboard) {
+    const refused = (reason, message) => ({ result: 'not_sent', reason, message });
+    if (!validOperationId(body.operationId) || typeof body.message !== 'string' || !body.message.trim()
+        || body.message.length > 3000 || body.message.includes('\0')) {
+      return refused('invalid_notification', '请填写 1 到 3000 字的消息和有效的操作编号');
+    }
+    let sender;
+    if (viaMcp && body.proof !== undefined) {
+      const origin = await verifyOrigin(body.proof);
+      if (origin) sender = { ...origin, target: 'cage-claude' };
+    } else if (viaMcp && body.acpKey !== undefined) {
+      const id = adapters['win-antigravity']?.notificationSender?.(body.acpKey);
+      if (validHostId(id)) sender = { target: 'win-antigravity', sessionId: id };
+    } else if (viaMcp && validHostId(body.conversationId)) {
+      sender = { target: 'win-antigravity', sessionId: body.conversationId };
+    } else if (!viaMcp && fromDashboard) {
+      if (body.cageSessionId !== undefined) {
+        if (isSession(body.cageSessionId)) sender = await cageDestination(body.cageSessionId);
+      } else sender = await desktopDestination(body, true);
+    }
+    if (!sender) return refused('sender_unavailable', '无法核对当前执行会话，消息未发送');
+    const key = sender.target + ':' + sender.sessionId;
+    const main = preference(key).mainSession;
+    if (!main?.dispatchId || !isSession(main.sessionId) || main.target === 'discussion-moderator') {
+      return refused('main_session_unavailable', '当前会话没有可联系的主会话');
+    }
+    const target = main.target === 'antigravity' ? 'win-antigravity' : main.target;
+    if ((target === sender.target && main.sessionId === sender.sessionId)
+        || (body.dispatchId !== undefined && body.dispatchId !== main.dispatchId)
+        || (viaMcp && (!Array.isArray(body.allowedTargets) || !body.allowedTargets.includes(target)))
+        || (main.target !== 'antigravity' && (!isTarget(target) || !workspaceKey(target, main.expectedWorkspace)))) {
+      return refused('main_session_changed', '主会话已变化或不可访问，请重新核对绑定');
+    }
+    const result = await dispatchQueue.enqueue(mainNotificationJob(sender, main, body, clock()));
+    return { result: result.result, operationId: body.operationId, ...(result.reason && { reason: result.reason }) };
+  }
+
   // A dashboard return address is not a credential for MCP dispatch.
   async function cageDestination(sessionId) {
     const destination = await Promise.resolve().then(() => cage?.status(sessionId)).catch(() => null);
@@ -929,7 +973,7 @@ export async function startSidecar({
       }
       const queueViaUi = url.pathname === '/api/dispatch-queue' && !request.headers['x-bridge-token']
         && (fromDashboard || relayed || (uiToken && tokenMatches(request.headers['x-sidecar-token'], uiToken)));
-      const internal = !queueViaUi && ['/api/nudge', '/api/catalog', '/api/origin-dispatch', '/api/dispatch-queue', '/api/origin-answer', '/api/acp', '/api/discussion-mcp'].includes(url.pathname);
+      const internal = !queueViaUi && ['/api/nudge', '/api/catalog', '/api/origin-dispatch', '/api/dispatch-queue', '/api/origin-answer', '/api/acp', '/api/discussion-mcp', '/api/notify-main-mcp'].includes(url.pathname);
       if (internal && !tokenMatches(request.headers['x-bridge-token'], nudgeToken)) return answer(401, { error: 'invalid_token' });
       if (!internal && !fromDashboard && !relayed && (dashboardListener || independent
           || (uiToken && !tokenMatches(request.headers['x-sidecar-token'], uiToken)))) {
@@ -994,6 +1038,9 @@ export async function startSidecar({
         : ['/api/dispatch-queue', '/api/acp'].includes(url.pathname) ? 800 * 1024 : undefined;
       const body = await bodyJson(request, bodyLimit);
       if (!object(body)) return answer(400, { error: 'invalid_json' });
+      if (url.pathname === '/api/notify-main' || url.pathname === '/api/notify-main-mcp') {
+        return answer(200, await notifyMain(body, internal, fromDashboard));
+      }
       if (url.pathname === '/api/agy-cli') {
         const target = antigravityCatalogTarget;
         const adapter = adapters[target];
@@ -1309,7 +1356,7 @@ export async function startSidecar({
   connectionTimer?.unref?.();
   const discussionTimer = timers.setInterval?.(async () => {
     try {
-      await dispatchQueue.tick({ discussionsOnly: true });
+      await dispatchQueue.tick({ discussionsOnly: true, includeNotifications: true });
       await discussions.tick();
     } catch { /* The next tick retries persisted state. */ }
   }, 4000);

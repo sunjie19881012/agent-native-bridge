@@ -28,7 +28,7 @@ const toolDefinition = (name, description, properties, required, readOnlyHint) =
   annotations: { readOnlyHint }
 });
 
-function defineTools(targetNames, autoWake, cageOriginStdin) {
+function defineTools(targetNames, autoWake, cageOriginStdin, hostId) {
   const target = { type: 'string', enum: targetNames };
   const session = { target, sessionId };
   const writeSession = { ...session, expectedWorkspace: { ...text(4096), description: '目标会话预期的绝对工作区路径。' } };
@@ -78,7 +78,11 @@ function defineTools(targetNames, autoWake, cageOriginStdin) {
           description: cageOriginStdin ? '有首条消息时，默认将结果回推到发起派单的已授权 Cage 会话。传 false 关闭。'
             : '有首条消息时，默认将本轮结果回推到发起对话。传 false 关闭。' }
       })
-    }, ['target', 'workspacePath', 'title'], false)
+    }, ['target', 'workspacePath', 'title'], false),
+    ...(cageOriginStdin || validHostId(hostId) ? [toolDefinition('bridge_notify_main',
+      '向当前绑定的主会话主动提问或报告进展。忙时排队，不派单、不自动回推。同一消息重试须沿用 operationId。',
+      { message: text(3000), operationId: { ...text(128), pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$' } },
+      ['message'], false)] : [])
   ];
 }
 const isObject = value => Boolean(value && typeof value === 'object' && !Array.isArray(value));
@@ -104,7 +108,7 @@ function validateArgs(tool, args) {
 
 export function createToolInvoker(adapters, {
   clock = Date.now, loadState = () => readLocalJson('state.json'), post = postSidecar, launchWatcher, env = process.env,
-  excludedTargets = new Set(), autoWake = true, cageOrigin,
+  excludedTargets = new Set(), autoWake = true, cageOrigin, acpKey,
   dispatchClock = () => performance.timeOrigin + performance.now(),
   queueDispatch = post === postSidecar ? async body => {
     if (!(await readLocalJson('sidecar-runtime.json'))?.dispatchQueue) return undefined;
@@ -247,6 +251,15 @@ export function createToolInvoker(adapters, {
     if (excludedTargets.has(args.target)) {
       throw new BridgeError('TARGET_EXCLUDED', '当前 MCP 实例禁止访问该目标。');
     }
+    if (name === 'bridge_notify_main') {
+      if (cageOrigin !== undefined && !hasCageOrigin) return originUnavailable;
+      if (!hasCageOrigin && !host.conversationId && !acpKey) return { result: 'not_sent', reason: 'sender_unavailable' };
+      const operationId = args.operationId ?? randomUUID();
+      const body = { operationId, message: args.message, allowedTargets: toolTargets.filter(id => !excludedTargets.has(id)),
+        ...(hasCageOrigin ? { proof: cageOrigin } : acpKey ? { acpKey } : { conversationId: host.conversationId }) };
+      return await post('/api/notify-main-mcp', body, { timeoutMs: 45_000, json: true })
+        || { result: 'unknown', operationId, message: '未确认送达，重试请沿用原操作编号' };
+    }
     if (name.startsWith('bridge_discussion_')) {
       if (!hasCageOrigin) throw new BridgeError('CAGE_ORIGIN_REQUIRED', '讨论室需要已登记的 Cage 会话。');
       const { membersJson, ...input } = args;
@@ -346,7 +359,9 @@ export async function serve(adapters, {
     excludedTargets = new Set([...excludedTargets, 'cage-claude']);
     autoWake = false;
   }
-  const toolDefinitions = defineTools(toolTargets.filter(id => !excludedTargets.has(id)), autoWake, cageOriginStdin);
+  const toolDefinitions = defineTools(toolTargets.filter(id => !excludedTargets.has(id)), autoWake, cageOriginStdin,
+    options.acpKey || (options.env ?? process.env).ANTIGRAVITY_CONVERSATION_ID)
+    .filter(tool => !options.acpKey || tool.name === 'bridge_notify_main');
   const toolsByName = new Map(toolDefinitions.map(tool => [tool.name, tool]));
   let invokeTool = cageOriginStdin ? null : createToolInvoker(adapters, { ...options, excludedTargets, autoWake });
   const lines = createInterface({ input, crlfDelay: Infinity });
@@ -436,7 +451,8 @@ export async function serve(adapters, {
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   try {
     const { values } = parseArgs({
-      options: { 'exclude-targets': { type: 'string' }, 'no-auto-wake': { type: 'boolean' }, 'cage-origin-stdin': { type: 'boolean' } }
+      options: { 'exclude-targets': { type: 'string' }, 'no-auto-wake': { type: 'boolean' },
+        'cage-origin-stdin': { type: 'boolean' }, 'notify-main-only': { type: 'boolean' } }
     });
     const exclusions = values['exclude-targets'] ?? process.env.AGENT_BRIDGE_EXCLUDE_TARGETS ?? '';
     const excludedTargets = new Set(exclusions.split(',').map(value => value.trim()).filter(Boolean));
@@ -444,12 +460,18 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
         || [...excludedTargets].some(id => !toolTargets.includes(id))) {
       throw new BridgeError('INVALID_ARGUMENTS', '请为 --exclude-targets 或 AGENT_BRIDGE_EXCLUDE_TARGETS 提供有效目标。');
     }
-    const config = await readConfig();
-    const originStdin = values['cage-origin-stdin'] || process.env.AGENT_NATIVE_BRIDGE_CAGE_ORIGIN_STDIN === '1';
-    await serve(createAdapters(config), {
-      excludedTargets, autoWake: !values['no-auto-wake'], cageOriginStdin: originStdin,
-      launchWatcher: input => startRemoteWatcher(config.remote, input)
-    });
+    if (values['notify-main-only']) {
+      const acpKey = process.env.AGENT_BRIDGE_NOTIFY_KEY;
+      if (!validHostId(acpKey)) throw new BridgeError('INVALID_ARGUMENTS', '缺少后台会话标识');
+      await serve({}, { excludedTargets, acpKey });
+    } else {
+      const config = await readConfig();
+      const originStdin = values['cage-origin-stdin'] || process.env.AGENT_NATIVE_BRIDGE_CAGE_ORIGIN_STDIN === '1';
+      await serve(createAdapters(config), {
+        excludedTargets, autoWake: !values['no-auto-wake'], cageOriginStdin: originStdin,
+        launchWatcher: input => startRemoteWatcher(config.remote, input)
+      });
+    }
   } catch (error) {
     process.stderr.write(errorDetails(error).message + '\n');
     process.exitCode = 1;

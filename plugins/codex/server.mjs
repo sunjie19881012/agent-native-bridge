@@ -36,7 +36,7 @@ function panelResource(text) {
 }
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 const readRoutes = ['/api/state', '/api/summary', '/api/projects'];
-const writeRoutes = ['/api/refresh', '/api/prefs', '/api/create', '/api/dispatch-queue', '/api/dispatch-queue/edit',
+const writeRoutes = ['/api/refresh', '/api/prefs', '/api/create', '/api/dispatch-queue', '/api/dispatch-queue/edit', '/api/notify-main',
   '/api/review-triage', '/api/answer', '/api/agy-cli', '/api/discussions', '/api/cage-quota/reset'];
 const panelTools = resourceUri => [
   {
@@ -51,6 +51,15 @@ const panelTools = resourceUri => [
       panel: { type: 'string' }, path: { type: 'string' }, body: { type: 'object' }
     }, required: ['panel', 'path'], additionalProperties: false },
     _meta: { ui: { visibility: ['app'] } }
+  },
+  {
+    name: 'bridge_notify_main', title: '联系主会话',
+    description: '向当前执行会话绑定的主会话主动提问或报告进展。忙时排队，不派单、不自动回推。重试同一条消息时沿用 operationId。',
+    inputSchema: { type: 'object', properties: {
+      message: { type: 'string', minLength: 1, maxLength: 3000 },
+      operationId: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$' }
+    }, required: ['message'], additionalProperties: false },
+    annotations: { readOnlyHint: false, destructiveHint: false }
   }
 ];
 
@@ -84,14 +93,19 @@ export function createPanelServer({ port = 17788, request = fetch, html, target 
       throw new Error('无效的面板操作');
     }
     if ((!owner.threadId || !threadId) && body !== undefined) throw new Error('未取得 Codex 线程 ID，面板只读');
-    if (body && ['/api/create', '/api/dispatch-queue'].includes(route)) {
+    if (body && ['/api/create', '/api/dispatch-queue', '/api/notify-main'].includes(route)) {
       if (body.desktopSource && (body.desktopSource.sessionId !== owner.threadId || body.desktopSource.target !== target)) {
         throw new Error('派单来源与当前 Codex 对话不一致');
       }
-      if (route === '/api/dispatch-queue' || body.prompt?.trim()) {
+      if (route === '/api/notify-main' && body.cageSessionId !== undefined) throw new Error('请使用当前 Codex 对话');
+      if (route !== '/api/create' || body.prompt?.trim()) {
         body.desktopSource = { target, sessionId: owner.threadId };
       }
     }
+    return dashboardRequest(path, body);
+  }
+
+  async function dashboardRequest(path, body) {
     const send = key => local(path, { method: body ? 'POST' : 'GET',
       headers: { 'X-Sidecar-Token': key, 'Content-Type': 'application/json' },
       ...(body && { body: JSON.stringify(body) }) });
@@ -132,6 +146,26 @@ export function createPanelServer({ port = 17788, request = fetch, html, target 
     }
     if (method !== 'tools/call') return error(-32601, 'Method not found');
     const threadId = params?._meta?.threadId;
+    if (params?.name === 'bridge_notify_main') {
+      const args = params.arguments ?? {};
+      const { message, operationId = randomUUID() } = args;
+      if (typeof threadId !== 'string' || !uuid.test(threadId)) return error(-32602, '无法核对当前 Codex 对话');
+      if (Object.keys(args).some(k => !['message', 'operationId'].includes(k))
+          || typeof message !== 'string' || !message.trim() || message.length > 3000
+          || typeof operationId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(operationId)) {
+        return error(-32602, '请提供消息和可选的操作编号');
+      }
+      let receipt;
+      try {
+        const { status, data } = await dashboardRequest('/api/notify-main', {
+          desktopSource: { target, sessionId: threadId }, message, operationId
+        });
+        if (status === 200 && data?.result) receipt = data;
+        else if (status === 404) receipt = { result: 'not_sent', message: '请先更新指挥中心', operationId };
+      } catch { /* A lost HTTP response does not prove non-delivery. */ }
+      receipt ??= { result: 'unknown', message: '未确认送达，重试请沿用原操作编号', operationId };
+      return ok({ content: [{ type: 'text', text: JSON.stringify(receipt) }] });
+    }
     if (params?.name === 'command_center') {
       if (Object.keys(params.arguments ?? {}).length) return error(-32602, 'No arguments expected');
       const panel = randomUUID();

@@ -39,7 +39,9 @@ export async function readConversationInfo(conversationId, options) {
   const result = await queryConversations('GetConversation', { conversationId }, options);
   const conversation = result?.payload?.conversation ?? result?.payload;
   if (!conversation || typeof conversation !== 'object' || Array.isArray(conversation)) return null;
-  return { title: titleOf(conversation, result.csrf), createTime: parseCreateTime(conversation.metadata?.createTime) };
+  const runState = conversation.state?.runState;
+  return { title: titleOf(conversation, result.csrf), createTime: parseCreateTime(conversation.metadata?.createTime),
+    ...(['RUN_STATE_IDLE', 'RUN_STATE_RUNNING'].includes(runState) && { runState }) };
 }
 
 export async function readConversationTitle(conversationId, options) {

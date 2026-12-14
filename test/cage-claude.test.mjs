@@ -11,6 +11,8 @@ import { createToolInvoker } from '../src/mcp/server.mjs';
 import { stateDirectory, validateConfig } from '../src/shared/config.mjs';
 import { windowsTarget } from '../src/shared/targets.mjs';
 import { createAutoRead } from '../src/sidecar/auto-read.mjs';
+import { checkMainNotification, deliverMainNotification, mainNotificationJob } from '../src/sidecar/main-notification.mjs';
+import { createDispatchQueue } from '../src/sidecar/dispatch-queue.mjs';
 import { heartbeatMs } from '../src/sidecar/heartbeat.mjs';
 import { applySamples, initialSnapshot, recordDispatch, watchIds } from '../src/sidecar/snapshot.mjs';
 
@@ -151,6 +153,27 @@ test('讨论室的 Cage 建会话和超过十条消息都不占已满的主动�
     assert.equal(db.prepare('SELECT COUNT(*) AS count FROM sends WHERE is_return=0').get().count, 10);
     assert.equal(db.prepare('SELECT COUNT(*) AS count FROM sends WHERE is_return=2').get().count, 13);
   } finally { db.close(); }
+});
+
+test('派单额度已满仍可主动联系 Cage 主会话，原派单限额保持不变', async t => {
+  const received = [];
+  const f = await fixture(t, ({ method, body }) => {
+    if (method === 'GET') return detail();
+    received.push(body.text);
+    return detail(session, { acknowledged_request_id: body.request_id });
+  }, { maxSendsPer5h: 1 });
+  const cage = f.make();
+  assert.equal((await cage.send(returnArgs('order'))).result, 'accepted');
+  const mainSession = { target, sessionId: session, expectedWorkspace: workspace, dispatchId: 'origin' };
+  const context = { preference: () => ({ mainSession }), clock: () => now, adapters: { [target]: cage } };
+  const job = mainNotificationJob({ target: 'win-codex', sessionId: other }, mainSession,
+    { message: '请确认范围', operationId: 'question' }, now);
+  const queue = createDispatchQueue({ save() {}, accepted() {},
+    checkNotification: row => checkMainNotification(row, context),
+    deliver: row => deliverMainNotification(row, context) });
+  assert.equal((await queue.enqueue(job)).result, 'accepted');
+  assert.match(received[1], /请确认范围/);
+  assert.equal((await cage.send(returnArgs('ordinary'))).reason, 'cage_rate_limit_exceeded');
 });
 
 test('Cage 收信进程拒绝未就绪会话时保留原请求编号，允许就绪后重试', async t => {

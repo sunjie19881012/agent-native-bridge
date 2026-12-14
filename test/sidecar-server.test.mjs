@@ -2330,6 +2330,38 @@ test('等待审批每轮只提醒一次，既不读正文也不计数，中断�
 const cageRecipient = { target: 'cage-claude', sessionId: 'cage-discussion',
   title: '克小姐调度会话', workspacePath: '/cage/myWork', state: 'idle' };
 
+test('联系主会话只带当前会话和派单编号，切换窗口不能误发', async () => {
+  const sessionId = randomUUID();
+  const mainSession = { target, sessionId: id, title: '原任务', dispatchId: 'order' };
+  const snapshot = { mode: 'standalone', prefs: { sessions: { ['cage-claude:' + sessionId]: { mainSession } } },
+    targets: { [target]: panelTarget([panelRow(target, id)]) } };
+  const messages = [];
+  const f = await panelFixture(snapshot, '', { dashboardToken: 'test', webView: true, requestOverride(route, options) {
+    if (route === '/api/notify-main') {
+      messages.push(JSON.parse(options.body));
+      return Response.json({ result: 'queued' });
+    }
+  } });
+  const select = sessionId => f.hostMessage({ kind: 'cage-wsl-conversation', sessionId });
+  select(sessionId);
+  const banner = f.get('desktop-source');
+  assert.match(banner.textContent, /联系主会话/);
+  banner.children.at(-1).events.click();
+  const dialog = f.get('direct-message');
+  assert.match(dialog.textContent, /原任务/);
+  assert.doesNotMatch(dialog.textContent, /发送并绑定|附 Git 摘要/);
+  dialog.children.find(node => node.tag === 'textarea').value = '请确认范围';
+  const send = dialog.children.at(-1).children.at(-1);
+  select(randomUUID());
+  await send.events.click();
+  assert.equal(messages.length, 0);
+  select(sessionId);
+  await send.events.click();
+  assert.equal(messages.length, 1);
+  assert.deepEqual(messages[0], { cageSessionId: sessionId, message: '请确认范围',
+    dispatchId: 'order', operationId: messages[0].operationId });
+});
+
 test('卡片直接发消息：已完成会话可发送，心跳保留草稿，切换 Cage 会话不能误发', async () => {
   assert.doesNotMatch(pages.dashboard, /dispatch-alone|追加派单/);
   const row = { ...panelRow(target, id), outcome: 'completed' };

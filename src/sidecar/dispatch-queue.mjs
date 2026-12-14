@@ -6,7 +6,7 @@ const fingerprint = (target, input, source, notice) => createHash('sha256')
     notice?.reviewer, notice?.gitSummary, notice?.autoReadOnFinish])).digest('hex');
 const resultFor = job => job.result ?? { result: 'queued', operationId: job.operationId };
 
-export function createDispatchQueue({ previous, save, deliver, accepted, deliverCageReturn }) {
+export function createDispatchQueue({ previous, save, deliver, accepted, deliverCageReturn, checkNotification }) {
   const jobs = Array.isArray(previous?.jobs) ? previous.jobs.filter(job => job?.operationId) : [];
   for (const job of jobs) {
     if (job.status === 'sending') {
@@ -44,13 +44,22 @@ export function createDispatchQueue({ previous, save, deliver, accepted, deliver
         await persist();
         return;
       }
-      job.status = 'sending';
-      await persist();
       let result;
-      try {
-        result = await deliver(job);
-      } catch {
-        result = { result: 'unknown', reason: 'dispatch_receipt_unknown' };
+      if (job.notice?.mainNotification) {
+        // A status lookup is safe to repeat after a restart. Persist 'sending'
+        // only at the boundary of a real write, and respect concurrent edits.
+        result = await checkNotification(job);
+        if (job.status !== 'queued' || result?.result === 'queued'
+            || jobs.find(row => belongs(row, job) && row.status === 'queued') !== job) return;
+      }
+      if (!result) {
+        job.status = 'sending';
+        await persist();
+        try {
+          result = await deliver(job);
+        } catch {
+          result = { result: 'unknown', reason: 'dispatch_receipt_unknown' };
+        }
       }
       if (result?.result === 'not_sent' && ['queue_waiting_for_idle', 'state_changed_before_send', 'waiting_approval'].includes(result.reason)) {
         job.status = 'queued';
@@ -94,14 +103,14 @@ export function createDispatchQueue({ previous, save, deliver, accepted, deliver
       if (!wait && !notice?.cageReturn) await run(job);
       return resultFor(job);
     },
-    async tick({ discussionsOnly = false, returnsOnly = false } = {}) {
+    async tick({ discussionsOnly = false, returnsOnly = false, includeNotifications = false } = {}) {
       const next = new Map();
       for (const job of jobs) {
         if (!['queued', 'accepted'].includes(job.status)) continue;
         const key = job.target + ':' + job.sessionId;
         if (!next.has(key)) next.set(key, job);
       }
-      const ready = [...next.values()].filter(job => (!discussionsOnly || job.notice?.roomId)
+      const ready = [...next.values()].filter(job => (!discussionsOnly || job.notice?.roomId || includeNotifications && job.notice?.mainNotification)
         && (!returnsOnly || job.notice?.cageReturn));
       await Promise.allSettled(ready.map(run));
     },
@@ -141,6 +150,7 @@ export function createDispatchQueue({ previous, save, deliver, accepted, deliver
         }
         const receipt = job.notice?.cageReturn;
         return { target, sessionId, operationId, status, position, reason: job.result?.reason,
+          ...(job.notice?.mainNotification && { notificationFrom: job.notice.mainNotification.key }),
           ...(receipt && { returnFor: receipt.sessionKey, total: totals.get(key), waitReason: job.waitReason }) };
       });
     },

@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import { nativeRpc } from '../shared/rpc.mjs';
 import { workspaceKey } from '../shared/state.mjs';
@@ -42,6 +43,27 @@ export async function openAntigravityAcp(program, onEvent, onClose, start = spaw
 }
 
 export class AntigravityAcp {
+  // Only the owning sidecar can resolve these per-session handles. Never expose
+  // them in the catalog, transcript, tool arguments or persisted preferences.
+  #notificationKeys = new Map();
+  #notificationDirectory;
+
+  enableNotifications(directory) { this.#notificationDirectory = directory; }
+
+  notificationSender(key) { return this.#notificationKeys.get(key); }
+
+  notificationServer() {
+    if (!this.#notificationDirectory) return { mcpServers: [], bind() {} };
+    const key = randomUUID();
+    return {
+      mcpServers: [{ name: 'command-center-notify', command: process.execPath,
+        args: [fileURLToPath(new URL('../mcp/server.mjs', import.meta.url)), '--notify-main-only'],
+        env: [{ name: 'AGENT_BRIDGE_NOTIFY_KEY', value: key },
+          { name: 'AGENT_NATIVE_BRIDGE_HOME', value: this.#notificationDirectory }] }],
+      bind: id => this.#notificationKeys.set(key, id)
+    };
+  }
+
   constructor({ program, catalog, cli, open = openAntigravityAcp, clock = Date.now, timers = globalThis, startTimeoutMs = 60_000 }) {
     Object.assign(this, { program, catalog, cli, open, clock, timers, startTimeoutMs });
     this.rows = new Map();
@@ -54,6 +76,7 @@ export class AntigravityAcp {
   async connection() {
     this.client ??= this.open(this.program, message => this.event(message), () => {
       this.client = undefined;
+      this.#notificationKeys.clear();
       for (const row of this.rows.values()) {
         row.loading = null;
         if (row.prompt) {
@@ -276,13 +299,15 @@ export class AntigravityAcp {
     const client = await this.connection().catch(() => null);
     if (!client) return notSent('antigravity_acp_unavailable');
     let reply;
-    try { reply = await client.request('session/new', { cwd: workspacePath, mcpServers: [] }, sessionTimeout); }
+    const notification = this.notificationServer();
+    try { reply = await client.request('session/new', { cwd: workspacePath, mcpServers: notification.mcpServers }, sessionTimeout); }
     catch (error) {
       return error.code === 'NATIVE_REJECTED' ? notSent('antigravity_acp_unavailable')
         : { result: 'unknown', reason: 'antigravity_creation_unconfirmed' };
     }
     if (typeof reply?.sessionId !== 'string') throw new BridgeError('INVALID_NATIVE_RESPONSE', 'Antigravity 未返回会话编号。');
     const row = this.newRow(reply.sessionId, workspacePath, title);
+    notification.bind(row.sessionId);
     row.createdInCli = true;
     row.loading = Promise.resolve();
     this.setOptions(row, reply.configOptions);
@@ -324,7 +349,9 @@ export class AntigravityAcp {
     const row = this.rows.get(sessionId) ?? this.newRow(sessionId, descriptor.workspacePath, descriptor.title);
     if (!row.loading) {
       if (!client.load) return notSent('antigravity_session_read_only');
-      row.loading = client.request('session/load', { sessionId, cwd: row.workspacePath, mcpServers: [] }, sessionTimeout).then(reply => {
+      const notification = this.notificationServer();
+      row.loading = client.request('session/load', { sessionId, cwd: row.workspacePath, mcpServers: notification.mcpServers }, sessionTimeout).then(reply => {
+        notification.bind(sessionId);
         this.setOptions(row, reply.configOptions);
       }).catch(error => {
         row.loading = null;
@@ -478,5 +505,9 @@ export class AntigravityAcp {
       ...(disk?.steps && { steps: disk.steps, cli: { ...disk.row?.cli, stepCount: disk.count } }) };
   }
 
-  async close() { const client = await this.client?.catch(() => null); client?.close(); }
+  async close() {
+    this.#notificationKeys.clear();
+    const client = await this.client?.catch(() => null);
+    client?.close();
+  }
 }
