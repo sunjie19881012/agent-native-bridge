@@ -149,7 +149,18 @@ dialog { width: min(710px, calc(100% - 20px)); max-height: 93vh; overflow: auto;
 dialog::backdrop { background: #09101c80; }
 .results, .host-results { max-height: 245px; overflow: auto; display: grid; gap: 5px; }
 .results button, .host-results button { text-align: left; }
-#post-file-list { overflow-wrap: anywhere; }
+.file-tray { width: 100%; min-width: 0; font-size: 13px; }
+.file-tray:empty { display: none; }
+.file-tray:not(:empty) { margin-bottom: 6px; }
+.file-summary { color: var(--sub); margin: 4px 0; }
+.file-grid { display: grid; gap: 5px; grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr)); max-height: min(116px, 16vh); overflow: auto; }
+.file-item, .file-warning { display: flex; align-items: center; gap: 6px; min-width: 0; padding: 3px 5px 3px 9px; border-radius: 8px; background: var(--soft); }
+.file-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.file-size { color: var(--sub); white-space: nowrap; }
+.file-warning { margin-top: 5px; color: var(--failure); background: var(--failure-soft); }
+.file-warning > div { flex: 1; min-width: 0; max-height: 10vh; overflow: auto; overflow-wrap: anywhere; }
+.file-tray button, #post .file-tray button:not(.primary) { flex: none; padding: 0; width: 28px; height: 28px; min-height: 0; font-size: 18px; color: inherit; background: transparent; border: none; }
+.file-tray button:hover, #post .file-tray button:not(.primary):hover { background: var(--paper); color: var(--failure); }
 #send-hint { font-size: 11px; }
 #dispatch-dialog { width: min(1160px, calc(100% - 20px)); padding: 0; overflow: hidden; }
 #dispatch-dialog[open] { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; height: min(820px, 93dvh); }
@@ -410,6 +421,7 @@ mark { background: var(--soft); color: var(--blue); border-radius: 4px; padding:
     <button type="button" id="stream-latest" hidden>↓ 回到最新</button>
     <form id="post" hidden>
       <div class="drop" id="post-drop">
+        <div class="file-tray" id="post-file-list" aria-live="polite"></div>
         <textarea id="message" aria-label="发言" aria-describedby="send-hint" placeholder="输入发言，@ 提及成员" maxlength="24000"></textarea>
         <div class="row" id="mentions" hidden aria-label="提及成员"></div>
         <div class="row">
@@ -418,7 +430,7 @@ mark { background: var(--soft); color: var(--blue); border-radius: 4px; padding:
           <button type="button" data-picker="post-files" title="文件" aria-label="文件"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 13 16 6a3 3 0 0 1 4 4L10 20a5 5 0 0 1-7-7l10-10M7 15l10-10"/></svg></button>
           <input id="post-images" type="file" accept="image/*" multiple hidden>
           <input id="post-files" type="file" multiple hidden>
-          <small class="grow" id="post-file-list"></small>
+          <span class="grow"></span>
           <small id="send-hint">Ctrl + Enter 发送，Enter 换行</small>
           <button id="send-message" class="primary" type="submit" aria-keyshortcuts="Control+Enter"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M21 3 9 14m12-11-7 18-4.6-7L3 10z"/></svg>发送</button>
         </div>
@@ -467,7 +479,8 @@ mark { background: var(--soft); color: var(--blue); border-radius: 4px; padding:
     <div class="drop row" id="create-drop">
       <button type="button" data-picker="create-images">图片</button><button type="button" data-picker="create-files">文件</button>
       <input id="create-images" type="file" accept="image/*" multiple hidden><input id="create-files" type="file" multiple hidden>
-      <small id="create-file-list">支持拖拽和粘贴</small>
+      <small>支持拖拽和粘贴</small>
+      <div class="file-tray" id="create-file-list" aria-live="polite"></div>
     </div>
     <h3>成员</h3>
     <div id="members-form"></div>
@@ -1393,41 +1406,114 @@ async function roomAction(action, fields = {}) {
   catch (error) { status(error.message); }
 }
 
+function fileSize(bytes) {
+  if (bytes < 1024) return bytes + ' B';
+  if (bytes < 1024 * 1024) return Number((bytes / 1024).toFixed(1)) + ' KiB';
+  return Number((bytes / (1024 * 1024)).toFixed(2)) + ' MiB';
+}
+function selectFiles(pending, incoming) {
+  const singleLimit = 4 * 1024 * 1024;
+  const totalLimit = 16 * 1024 * 1024;
+  const files = [...pending];
+  const errors = [];
+  let total = files.reduce((sum, file) => sum + file.size, 0);
+  for (const file of incoming) {
+    let reason;
+    if (file.size > singleLimit) reason = '单个文件限 4 MiB，超出 ' + fileSize(file.size - singleLimit);
+    else if (files.length >= 8) reason = '最多添加 8 个附件';
+    else if (total + file.size > totalLimit) reason = '合计限 16 MiB，加入后超出 ' + fileSize(total + file.size - totalLimit);
+    if (reason) errors.push(file.name + '（' + fileSize(file.size) + '）未添加，' + reason);
+    else {
+      files.push(file);
+      total += file.size;
+    }
+  }
+  return { files, errors };
+}
 function fileControls(prefix) {
   let pending = [];
   const inputs = [$(prefix + '-files'), $(prefix + '-images')];
   const drop = $(prefix + '-drop');
-  const inform = () => { $(prefix + '-file-list').textContent = pending.map(file => file.name).join('、'); };
-  function add(files) {
-    const incoming = Array.from(files);
-    if (incoming.some(file => file.size > 4 * 1024 * 1024) || pending.length + incoming.length > 8
-        || [...pending, ...incoming].reduce((sum, file) => sum + file.size, 0) > 16 * 1024 * 1024) {
-      status('每次最多 8 个附件，单个 4 MiB，合计 16 MiB。', prefix === 'create' ? 'create-status' : 'status');
-      return;
+  const tray = $(prefix + '-file-list');
+  function removeButton(label, click) {
+    const control = button('×', click);
+    control.title = label;
+    control.setAttribute('aria-label', label);
+    return control;
+  }
+  function render(errors = []) {
+    tray.replaceChildren();
+    if (pending.length) {
+      const total = pending.reduce((sum, file) => sum + file.size, 0);
+      const grid = node('div', '', 'file-grid');
+      tray.append(node('div', '已选附件 ' + pending.length + '/8 · ' + fileSize(total) + ' / 16 MiB · 单个最多 4 MiB', 'file-summary'), grid);
+      pending.forEach((file, index) => {
+        const item = node('div', '', 'file-item');
+        const name = node('span', file.name, 'file-name');
+        name.title = file.name;
+        item.append(name, node('span', fileSize(file.size), 'file-size'), removeButton('移除 ' + file.name, () => {
+          pending.splice(index, 1);
+          render(errors);
+        }));
+        grid.append(item);
+      });
     }
-    pending.push(...incoming);
-    inform();
+    if (errors.length) {
+      const warning = node('div', '', 'file-warning');
+      const list = node('div');
+      for (const error of errors) list.append(node('div', error));
+      warning.append(list, removeButton('关闭附件提示', () => render()));
+      tray.append(warning);
+    }
+  }
+  function add(files) {
+    if (!files.length) return;
+    const result = selectFiles(pending, files);
+    pending = result.files;
+    render(result.errors);
+    const grid = tray.querySelector('.file-grid');
+    if (grid) grid.scrollTop = grid.scrollHeight;
   }
   for (const input of inputs) {
     input.addEventListener('change', () => { add(input.files); input.value = ''; });
   }
-  drop.addEventListener('dragover', event => { event.preventDefault(); drop.dataset.over = ''; });
-  drop.addEventListener('dragleave', () => { delete drop.dataset.over; });
-  drop.addEventListener('drop', event => { event.preventDefault(); delete drop.dataset.over; add(event.dataTransfer.files); });
-  drop.addEventListener('paste', event => { if (event.clipboardData.files.length) { event.preventDefault(); add(event.clipboardData.files); } });
+  const extra = prefix === 'post' ? $('stream') : $('create').elements.topic;
+  for (const zone of [drop, extra]) {
+    zone.addEventListener('dragover', event => {
+      if (!event.dataTransfer.types.includes('Files')) return;
+      event.preventDefault();
+      if (!$(prefix).hidden) drop.dataset.over = '';
+    });
+    zone.addEventListener('dragleave', () => { delete drop.dataset.over; });
+    zone.addEventListener('drop', event => {
+      delete drop.dataset.over;
+      if (!event.dataTransfer.files.length) return;
+      event.preventDefault();
+      if (!$(prefix).hidden) add(event.dataTransfer.files);
+    });
+    zone.addEventListener('paste', event => {
+      if (!event.clipboardData.files.length || $(prefix).hidden) return;
+      event.preventDefault();
+      add(event.clipboardData.files);
+    });
+  }
   return {
     async value() {
       return Promise.all(pending.map(async file => {
         const base64 = await new Promise((resolve, reject) => {
           const reader = new FileReader();
           reader.onload = () => resolve(String(reader.result).split(',', 2)[1] ?? '');
-          reader.onerror = reject;
+          reader.onerror = () => {
+            const error = new Error('无法读取 ' + file.name + '，请移除后重新选择');
+            render([error.message]);
+            reject(error);
+          };
           reader.readAsDataURL(file);
         });
         return { name: file.name, type: file.type || 'application/octet-stream', base64 };
       }));
     },
-    clear() { pending = []; inform(); }
+    clear() { pending = []; render(); }
   };
 }
 const createFiles = fileControls('create');
@@ -1729,6 +1815,7 @@ $('create').addEventListener('submit', async event => {
       topic: form.get('topic'), conclusionDirectory: form.get('conclusionDirectory'), maxRounds: Number(form.get('maxRounds')),
       maxMessages: Number(form.get('maxMessages')), members, attachments: await createFiles.value() });
     activeRoom = created.id;
+    createFiles.clear();
     $('new-dialog').close();
     renderRoom(created);
     await refresh();
