@@ -445,7 +445,7 @@
     if (nativePanel) return nativePanel.navigate('discussion', query);
     location.assign(discussionUrl(query));
   }
-  if ((dashboardToken || nativePanel) && discussionButton) {
+  if (discussionButton) {
     discussionButton.hidden = false;
     discussionButton.addEventListener('click', () => openDiscussions(new URLSearchParams('dashboard=1')));
   }
@@ -859,7 +859,7 @@
   }
 
   function canHostDiscussion(row) {
-    return dashboardMode() && ['win-codex', 'win-antigravity', 'win-dsh', 'cage-claude'].includes(row.target)
+    return (dashboardMode() || state?.mode === 'antigravity') && ['win-codex', 'win-antigravity', 'win-dsh', 'cage-claude'].includes(row.target)
       && row.workspacePath && !state?.targets?.[row.target]?.readOnly;
   }
 

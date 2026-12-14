@@ -537,7 +537,7 @@ const memberStates = { thinking: '思考中', replied: '已回复', waiting: '�
   ready: '已就绪', unanswered: '未回应', offline: '会话离线', pending_start: '等待开始', not_joined: '未加入' };
 const labels = { 'win-codex': '约翰', '101-codex': '马克', 'win-dsh': '大肥鱼', '101-dsh': '小肥鱼',
   'cage-claude': '克小姐', 'win-antigravity': '吉米尼' };
-const headers = { 'Content-Type': 'application/json', 'X-Sidecar-Token': dashboardToken };
+const headers = { 'Content-Type': 'application/json', 'X-Sidecar-Token': dashboardToken || window.sidecar?.token || '' };
 const status = (message, id = 'status') => { $(id).textContent = readableError(message); };
 let room;
 let activeRoom;
@@ -571,7 +571,8 @@ function option(value, label = value) {
 }
 async function api(url, body) {
   if (nativePanel) return nativePanel.request(url, body);
-  const res = await fetch(url, body ? { method: 'POST', headers, body: JSON.stringify(body) } : { headers });
+  const send = window.sidecar?.fetch || fetch;
+  const res = await send(url, body ? { method: 'POST', headers, body: JSON.stringify(body) } : { headers });
   const result = await res.json();
   if (!res.ok || result.error) throw Object.assign(new Error(result.message ?? result.error?.message ?? result.error ?? '操作失败'), { status: res.status });
   return result;

@@ -1,6 +1,6 @@
 {
   "name": "agent-native-bridge",
-  "displayName": "Antigravity 会话连接",
+  "displayName": "Agent指挥中心",
   "logo": "logo.svg",
   "version": "0.1.1",
   "description": "连接独立指挥中心，提供跨端会话工具和消息回推。"

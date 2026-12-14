@@ -1060,7 +1060,7 @@ export async function startSidecar({
       }
       if (['/api/discussions', '/api/discussion-mcp'].includes(url.pathname)) {
         const viaMcp = url.pathname === '/api/discussion-mcp';
-        if (!viaMcp && !fromDashboard) return answer(401, { error: 'invalid_token' });
+        if (!viaMcp && !fromDashboard && !relayed) return answer(401, { error: 'invalid_token' });
         const origin = viaMcp && await verifyOrigin(body.proof);
         if (viaMcp && !origin) return answer(200, { error: '当前 Cage 会话的发起凭证不可用' });
         if (viaMcp && !['create', 'read', 'post', 'list', 'recall'].includes(body.action)) return answer(200, { error: '讨论室操作不可用' });
@@ -1121,7 +1121,7 @@ export async function startSidecar({
         }
         const adapter = adapters[target];
         const inRoom = body.roomId !== undefined;
-        if (inRoom && (!fromDashboard || url.pathname !== '/api/answer')) return answer(403, { error: 'human_answer_required' });
+        if (inRoom && (!(fromDashboard || relayed) || url.pathname !== '/api/answer')) return answer(403, { error: 'human_answer_required' });
         const pending = inRoom ? discussions.pendingApproval(body) : await adapter.pendingQuestion?.(sessionId);
         if (!pending || pending.id !== questionId || !pending.options.some(option => option.id === optionId)) {
           return answer(409, { error: 'question_already_changed' });
@@ -1386,7 +1386,7 @@ export async function runSidecar(env = process.env, options = {}) {
   if (!Number.isInteger(port) || port < 0 || port > 65_535) throw new Error('Antigravity Sidecar 端口无效。');
   const directory = stateDirectory(env);
   const app = await startHostProxy({
-    port, directory,
+    port, directory, uiToken: env.ANTIGRAVITY_SIDECAR_UI_TOKEN,
     callbacks: {
       running: options.lookupRunning ?? (() => listRunningConversations({ env })),
       conversation: options.lookupConversation ?? (id => readConversationInfo(id, { env })),

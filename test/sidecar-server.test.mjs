@@ -429,14 +429,16 @@ test('Sidecar 入口忽略 stdout 和 stderr 的 EPIPE，保留其他错误', as
   }
 });
 
-test('Antigravity 不注册旧侧栏，HTTP 服务保护运行时、状态和偏好', { timeout: 10_000 }, async t => {
+test('Antigravity 只注册一个指挥中心入口，HTTP 服务保护运行时、状态和偏好', { timeout: 10_000 }, async t => {
   const manifest = JSON.parse(readFileSync(new URL('../sidecars/native_bridge/sidecar.json', import.meta.url)));
   assert.equal(manifest.command, 'node');
   assert.deepEqual(manifest.args, ['entry.mjs']);
-  assert.equal(manifest.has_web_ui, false);
+  assert.equal(manifest.has_web_ui, true);
   assert.equal(manifest.restart_policy, 'always');
-  assert.equal(manifest.display_name, 'Antigravity 会话连接');
-  assert.equal(manifest.ui_config, undefined);
+  assert.equal(manifest.display_name, 'Agent指挥中心');
+  assert.deepEqual(manifest.ui_config.views, [
+    { entrypoint: 'SIDECAR_UI_ENTRYPOINT_AUX_PANE', path: '/', title: 'Agent指挥中心' }
+  ]);
 
   const f = await fixture(t);
   const runtime = f.files.get(runtimeName);
@@ -901,7 +903,7 @@ test('指挥中心图标在插件清单、安装文件、favicon 和顶栏中保
   const plugin = JSON.parse(read('plugin.json'));
   assert.equal(plugin.logo, 'logo.svg');
   assert.equal(plugin.name, 'agent-native-bridge');
-  assert.equal(plugin.displayName, 'Antigravity 会话连接');
+  assert.equal(plugin.displayName, 'Agent指挥中心');
   assert.match(read('src/sidecar/server.mjs'), /ShowBalloonTip\(4500, "Agent指挥中心",/);
   assert.match(read('scripts/install.ps1'), /bin\/install\.mjs/);
   assert.match(read('bin/install.mjs'), /const files = \[[^\r\n]+'logo\.svg'/);
