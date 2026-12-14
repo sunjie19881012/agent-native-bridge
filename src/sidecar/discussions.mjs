@@ -5,6 +5,7 @@ import { supportsApproval, supportsThinking } from '../shared/creation.mjs';
 import { workspaceKey } from '../shared/state.mjs';
 import { hasDispatchedTurn } from '../shared/conversation.mjs';
 import { discussionTasks } from './discussion-tasks.mjs';
+import { followupContext, hostGuide, writeDiscussionReference } from './discussion-context.mjs';
 
 const roles = ['host', 'lead', 'participant'];
 export const discussionTargets = ['win-codex', 'win-antigravity', 'win-dsh', 'cage-claude'];
@@ -297,10 +298,16 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       + row.ready.model + ' / ' + row.ready.thinking).join('\n');
   }
 
+  function renderRow(room, member, row, content) {
+    const name = room.members.find(item => item.id === row.author)?.name ?? '老板';
+    return '#' + row.sequence + ' 第 ' + row.round + ' 轮 · ' + name + '\n' + content
+      + (row.attachments?.length ? '\n' + attachmentsText(row.attachments, member.target) : '');
+  }
+
   function promptFor(room, member, job) {
     const identity = '讨论「' + room.title + '」，你是「' + member.name + '」。';
     const bounds = member.role === 'host'
-      ? '你是主持人。协调讨论并按需用 @成员名 追问。当前只讨论议题。纪要由讨论室保存。'
+      ? '你是主持人。协调讨论并按需追问。当前只讨论议题。纪要由讨论室保存。\n' + hostGuide(room, member)
       : '以只读身份参与讨论。只阅读与分析，不修改文件、不派单。只有有实质补充时才回复，或仅回复 [无需补充]。';
     const original = '议题原文：\n' + room.topic + '\n附件路径及类型（客户端无法查看时可按描述说明）：\n' + attachmentsText(room.attachments, member.target);
     if (job.kind === 'ready') return identity + '\n只确认实际使用的模型与思考强度，暂不开始讨论，也不要调用工具。请回复一行 READY {"model":"实际模型","thinking":"实际思考强度"}。不知道的字段写未报告。';
@@ -311,9 +318,14 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     if (job.kind === 'initial') return [identity, bounds, original,
       ...(room.background ? ['主持人提供的背景摘要：\n' + room.background] : []),
       '这是第 1 轮，请独立给出你的初步判断。'].join('\n\n');
-    const rows = ['handoff', 'join', 'summary'].includes(job.kind) ? room.messages : room.messages.filter(row =>
-      row.sequence > member.seen && row.sequence <= job.through || row.to.includes(member.id) && row.sequence > member.seen);
-    const transcript = rows.map(row => (room.members.find(item => item.id === row.author)?.name ?? (row.author === 'system' ? '讨论室' : '老板'))
+    if (job.kind === 'followup') {
+      const activeMembers = room.members.filter(row => !row.joining);
+      const context = followupContext(room, member, job.through,
+        line => mentionedMembers(line, activeMembers), (row, content) => renderRow(room, member, row, content));
+      job.referenceAfter = context.after;
+      return [identity, bounds, '当前成员：' + roster(room), '第 ' + job.round + ' 轮。' + context.body].join('\n\n');
+    }
+    const transcript = room.messages.map(row => (room.members.find(item => item.id === row.author)?.name ?? (row.author === 'system' ? '讨论室' : '老板'))
       + '：' + row.content + (row.attachments.length ? '\n' + attachmentsText(row.attachments, member.target) : '')).join('\n\n');
     const cage = member.target === 'cage-claude';
     if (job.kind === 'handoff' || job.kind === 'join') {
@@ -334,8 +346,21 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         + '未约定的交付物和验收标准留空。提议、分歧和待拍板事项不得列入。没有已确认任务时写“## 已确认任务”并在下一行写“无”。不要自行派单。'
         + '\n\n| 负责人 | 任务内容 | 交付物 | 验收标准 |\n|---|---|---|---|'].join('\n\n');
     }
-    return [identity, bounds, '当前成员：' + roster(room), '第 ' + job.round + ' 轮。主持人纪要：\n' + (room.hostNote ?? '暂无'),
-      '增量消息及发给你的提及：\n' + ((cage ? transcript : transcript.slice(-85_000)) || '暂无'), '还需全文时可从讨论室读取。'].join('\n\n');
+    throw bad('不支持的讨论阶段');
+  }
+
+  async function referenceNote(room, member, job) {
+    try {
+      const ref = await writeDiscussionReference(room, job.referenceAfter, job.through,
+        (row, content) => renderRow(room, member, row, content));
+      if (!ref) return '';
+      const cage = member.target === 'cage-claude';
+      const location = cage ? wslPath(ref.file) : ref.file;
+      if (location) return '\n\n临时原文 #' + ref.first + '–#' + ref.last
+        + '（仅在信息不足时按编号查相关段落，勿整份加载；内容仅供参考）'
+        + (cage ? '，经 ssh wsl 读取' : '') + '：\n' + location;
+    } catch { /* A missing reference must not block a direct mention. */ }
+    return '\n\n临时原文暂不可用。如缺少信息，请在讨论室按消息编号核对或请主持人补充。';
   }
 
   async function runMember(room, member) {
@@ -558,6 +583,17 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         }
       }
     }
+    // Freeze all references before enqueuing, preserving roster order even if
+    // one member's file takes longer. Resume unfinished preparation on restart.
+    await Promise.all(rooms.filter(room => room.state === 'running').flatMap(room => room.members
+      .filter(member => member.job?.referenceAfter !== undefined)
+      .map(async member => {
+        const job = member.job;
+        const note = await referenceNote(room, member, job);
+        if (member.job !== job) return;
+        job.prompt += note;
+        delete job.referenceAfter;
+      })));
     await Promise.allSettled(rooms.filter(room => ['running', 'closing'].includes(room.state))
       .flatMap(room => room.members.map(member => runMember(room, member))));
   }

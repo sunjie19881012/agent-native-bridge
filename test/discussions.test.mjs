@@ -533,6 +533,97 @@ test('确认首轮之前增员并移交，新主持人复核全部成员，首�
   for (const call of calls.slice(2)) assert.match(call.prompt, /独立给出/);
 });
 
+function referenceFile(prompt) {
+  assert.match(prompt, /临时原文 #\d+–#\d+/);
+  const file = prompt.split('\n').at(-1);
+  return process.platform === 'win32' ? file.replace(/^\/mnt\/([a-z])\//, '$1:/') : file;
+}
+
+test('主持人按各自进度分段点名，多端只收到自己的摘要、问题和共用段落，原文按需读取', async () => {
+  const { room, engine, calls } = discussionAtRound(12, [...members,
+    { target: 'win-antigravity', name: '吉米尼', role: 'participant', workspacePath: local }]);
+  const [host, lead, participant, agy] = room.members;
+  participant.seen = 5;
+  agy.seen = 7;
+  room.messages = [
+    { sequence: 5, round: 4, author: lead.id, content: '已经处理过', to: [] },
+    { sequence: 6, round: 4, author: 'owner', content: '早先决定', to: [] },
+    { sequence: 7, round: 6, author: 'system', kind: 'recall', content: '内部召回提示', to: [agy.id] },
+    { sequence: 8, round: 9, author: 'owner', content: '后续决定', to: [],
+      attachments: [{ name: '图稿.png', type: 'image/png', path: 'C:\\files\\图稿.png' }] },
+    { sequence: 9, round: 11, author: agy.id, content: '其他长文'.repeat(2000), to: [] }
+  ];
+  await engine.action({ action: 'post', roomId: room.id, message: [
+    '主持人长文'.repeat(1000),
+    '**@约翰**', '摘要：渲染有变', '问题：哪些资源能复用？',
+    '@小深', '摘要：音频已定', '问题：需要几段音乐？',
+    '### @吉米尼', '摘要：立绘已定', '问题：构图是否一致？',
+    '@All', '摘要：时间不变', '问题：有无阻碍？'
+  ].join('\n') }, host);
+  await engine.tick();
+  assert.equal(calls.length, 3);
+  const texts = ['渲染有变', '音频已定', '立绘已定'];
+  for (const [i, call] of calls.entries()) {
+    assert.deepEqual(texts.filter(text => call.prompt.includes(text)), [texts[i]]);
+    assert.match(call.prompt, /时间不变[\s\S]*有无阻碍/);
+    assert.doesNotMatch(call.prompt, /主持人长文|其他长文|早先决定|后续决定|内部召回提示/);
+    assert.ok(call.prompt.length < 1000);
+    const raw = await readFile(referenceFile(call.prompt), 'utf8');
+    assert.equal(raw.includes('早先决定'), i === 1);
+    assert.equal(raw.includes('后续决定'), i !== 0);
+    assert.equal(raw.includes('图稿.png'), i !== 0);
+    assert.doesNotMatch(raw, /已经处理过|内部召回提示/);
+    assert.match(raw, /## #10 第 12 轮 · 克小姐[\s\S]*主持人长文/);
+  }
+});
+
+test('主持人看到最近发言和实际处理位置，临时原文覆盖缺席区间，正文排除本人发言', async () => {
+  const { room, engine, calls } = discussionAtRound(7);
+  const [host, lead] = room.members;
+  lead.seen = 4;
+  host.trigger = true;
+  room.sequence = 11;
+  room.messages = [
+    { sequence: 4, round: 3, author: 'owner', content: '过去的消息', to: [] },
+    { sequence: 5, round: 3, author: 'owner', content: '等待转告的决定', to: [] },
+    { sequence: 6, round: 4, author: lead.id, content: '原来的答复', to: [] },
+    { sequence: 10, round: 7, author: host.id, content: '我的历史发言', to: [] },
+    { sequence: 11, round: 7, author: 'owner', content: '现在请继续', to: [] }
+  ];
+  await engine.tick();
+  const prompt = calls[0].prompt;
+  assert.match(prompt, /约翰（上次发言第 4 轮 #6，已处理至 #4）/);
+  assert.match(prompt, /@成员名\n摘要：.*\n问题：/);
+  assert.match(prompt, /现在请继续[\s\S]*经 ssh wsl 读取/);
+  assert.doesNotMatch(prompt, /我的历史发言|等待转告的决定/);
+  const raw = await readFile(referenceFile(prompt), 'utf8');
+  assert.match(raw, /等待转告的决定[\s\S]*现在请继续/);
+  assert.doesNotMatch(raw, /过去的消息/);
+});
+
+test('没写摘要也照常派发，超长问题和忙时连续点名可逐条查原文，快照互不覆盖', async () => {
+  const { room, engine, calls, finish } = discussionAtRound(5);
+  const [host, , participant] = room.members;
+  const post = message => engine.action({ action: 'post', roomId: room.id, message }, host);
+  await post('请@小深 确认第一项');
+  await engine.tick();
+  const first = referenceFile(calls[0].prompt);
+  const long = '很长的依据'.repeat(2000);
+  await post('@小深\n' + long + '\n问题：第二项可行吗？');
+  await post('@小深 再看第三项');
+  finish(participant.target, '[无需补充]');
+  await engine.tick();
+  await engine.tick();
+  const prompt = calls.filter(call => call.target === participant.target).at(-1).prompt;
+  assert.match(prompt, /节选[\s\S]*第二项可行吗[\s\S]*第三项/);
+  assert.doesNotMatch(prompt, /第一项/);
+  assert.ok(prompt.length < 4500);
+  const next = referenceFile(prompt);
+  assert.notEqual(first, next);
+  assert.ok((await readFile(next, 'utf8')).includes(long));
+  assert.doesNotMatch(await readFile(first, 'utf8'), /第二项|第三项/);
+});
+
 test('第 5 轮主持人点名主力立即触发下一轮，答复回到主持人，未点名的参与方不被唤醒', async () => {
   const { room, engine, calls, finish, adapters } = discussionAtRound(5);
   const [host, lead] = room.members;
