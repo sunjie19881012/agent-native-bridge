@@ -179,6 +179,45 @@ test('Codex desktop confirms the exact turn from native delegation without expos
   assert.deepEqual(page.messages.map(message => message.text), ['public reply']);
 });
 
+test('Windows 与 101 桌面分轮核对派单并追到轮内下一页，不认截断预览和错位回执', async () => {
+  for (const host of ['win-codex', '101-codex']) {
+    const cwd = host === 'win-codex' ? workspace : '/home/fixture';
+    const args = { sessionId: 'worker', expectedWorkspace: cwd, operationIds: ['expected-op'], turnLimit: 12 };
+    const text = '<codex_delegation><source_thread_id>aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa</source_thread_id>'
+      + '<input>[AGY_BRIDGE_OP:expected-op]\nPrivate input</input></codex_delegation>';
+    let calls = 0;
+    let receipt = { threadId: 'worker', turnId: 'previous', items: [
+      { type: 'functionCallOutput', name: 'send_message_to_thread', namespace: 'codex_app', output: { text } }
+    ] };
+    const adapter = new DesktopCodex({ target: host, workspaces: {}, connect: async () => ({
+      close() {},
+      async call(tool, request) {
+        calls++;
+        assert.equal(tool, 'read_thread');
+        assert.equal(request.includeOutputs, true);
+        if (request.itemCursor) {
+          assert.equal(request.itemCursor, 'more-items');
+          assert.equal(request.itemLimit, 32);
+          return receipt;
+        }
+        assert.equal(request.turnLimit, 1);
+        const turn = request.cursor ? { id: 'previous', items: [], nextItemCursor: 'more-items' }
+          : { id: 'latest', items: [{ type: 'functionCallOutput', truncated: true, preview: text }] };
+        return { thread: { id: 'worker', cwd }, page: { order: 'newest_first', nextCursor: 'older' }, turns: [turn] };
+      }
+    }) });
+    assert.deepEqual({ ...await adapter.findDispatches(args) }, { 'expected-op': 'previous' });
+    assert.equal(calls, 3);
+    assert.deepEqual(Object.keys(await adapter.findDispatches({ ...args, beforeTurnId: 'previous' })), []);
+    receipt = { ...receipt, turnId: 'other' };
+    await assert.rejects(adapter.findDispatches(args), { code: 'INVALID_NATIVE_RESPONSE' });
+    receipt = { ...receipt, turnId: 'previous', threadId: 'other' };
+    await assert.rejects(adapter.findDispatches(args), { code: 'INVALID_NATIVE_RESPONSE' });
+    receipt = { threadId: 'worker', turnId: 'previous', items: [], nextItemCursor: 'more-items' };
+    assert.deepEqual(Object.keys(await adapter.findDispatches(args)), []);
+  }
+});
+
 test('origin is private stdio metadata and never a model tool argument', async () => {
   const calls = [];
   const lines = [];

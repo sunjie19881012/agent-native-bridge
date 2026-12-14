@@ -275,9 +275,12 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     member.error = error;
   }
 
-  function recall(member, verifyOnly = false) {
+  function recall(member, action = 'automatic') {
     const job = member.lostJob;
     if (!canRecall(member) || member.job) return false;
+    // A missing desktop receipt is not evidence that Codex missed the task.
+    const verifyOnly = action === 'recheck' || action === 'automatic' && member.target === 'win-codex'
+      && member.sessionId && !job.confirmedNotSent;
     member.job = { ...job, verifyOnly, stage: member.sessionId ? 'recover' : 'ready', deadline: clock() + resultDeadlineMs, missingAnswer: 0, offline: 0, readFailures: 0,
       recallAttempt: (job.recallAttempt ?? 0) + 1 };
     member.status = 'thinking';
@@ -361,8 +364,10 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         } else {
           member.sessionId = result.sessionId;
           const receipt = result.promptDelivery;
-          if (receipt?.result === 'not_sent') fail(member, receipt.reason ?? '首轮发送失败');
-          else {
+          if (receipt?.result === 'not_sent') {
+            job.confirmedNotSent = true;
+            fail(member, receipt.reason ?? '首轮发送失败');
+          } else {
             job.turnId = receipt?.turnId;
             job.opMarker = receipt?.operationId ?? job.operationId;
             job.stage = 'observe';
@@ -372,7 +377,11 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         return;
       }
       if (job.stage === 'ready' || job.stage === 'queue') {
-        if (job.stage !== 'queue') { job.stage = 'queue'; await persist(); }
+        if (job.stage !== 'queue') {
+          delete job.confirmedNotSent;
+          job.stage = 'queue';
+          await persist();
+        }
         const result = await dispatch(member, job, room.id);
         if (member.job !== job) return;
         if (result.result === 'queued') {
@@ -380,10 +389,13 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
           return;
         }
         member.status = 'thinking';
-        if (result.result !== 'accepted') fail(member, result.reason ?? '发送回执未知');
-        else {
+        if (result.result !== 'accepted') {
+          job.confirmedNotSent = result.result === 'not_sent';
+          fail(member, result.reason ?? '发送回执未知');
+        } else {
           job.stage = 'observe';
           job.turnId = result.turnId;
+          job.beforeTurnId = result.beforeTurnId;
           job.opMarker = job.operationId;
         }
         await persist();
@@ -411,25 +423,19 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         return;
       }
       if (job.turnId === latest?.id && latest?.id && !doneStates.includes(latestStatus)) return;
-      const requestedTurn = job.turnId;
-      let page = await adapter.read(member.sessionId, { limit: 20, maxChars: 24_000, turnId: requestedTurn });
-      if (member.job !== job) return;
       const operationId = job.opMarker ?? job.operationId;
-      let turn = requestedTurn ?? page.messages.find(row =>
-        row.role === 'user' && hasDispatchedTurn([row], row.turnId, operationId))?.turnId;
+      let turn = job.turnId;
       if (!turn && adapter.findDispatches) {
         const found = await adapter.findDispatches({ sessionId: member.sessionId, expectedWorkspace: member.workspacePath,
-          operationIds: [operationId], turnLimit: 12 });
+          operationIds: [operationId], turnLimit: 12, beforeTurnId: job.beforeTurnId });
         if (member.job !== job) return;
         turn = found[operationId];
-        if (turn) {
-          job.turnId = turn;
-          if (!page.messages.some(row => row.turnId === turn)) {
-            page = await adapter.read(member.sessionId, { limit: 20, maxChars: 24_000, turnId: turn });
-            if (member.job !== job) return;
-          }
-        }
       }
+      const page = await adapter.read(member.sessionId, { limit: 20, maxChars: 24_000, turnId: turn });
+      if (member.job !== job) return;
+      turn ??= page.messages.find(row => row.role === 'user' && row.turnId !== job.beforeTurnId
+        && hasDispatchedTurn([row], row.turnId, operationId))?.turnId;
+      if (turn) job.turnId = turn;
       job.readFailures = 0;
       if (!turn && job.stage !== 'recover') {
         if (!liveStates.includes(session.state) && (job.missingAnswer = (job.missingAnswer ?? 0) + 1) >= 4) {
@@ -438,7 +444,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         }
         return;
       }
-      const answers = page.messages.filter(msg => msg.turnId === turn && msg.role === 'assistant' && msg.phase !== 'commentary');
+      const answers = turn ? page.messages.filter(msg => msg.turnId === turn && msg.role === 'assistant' && msg.phase !== 'commentary') : [];
       const answer = answers.map(msg => msg.text).join('\n\n').trim();
       if (turn && turn === latest?.id && !doneStates.includes(latestStatus)) return;
       if (answer && (turn !== latest?.id || latestStatus === 'completed')) {
@@ -481,12 +487,13 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
           const lost = member.lostJob;
           if (!lost || member.job || member.role === 'host' || !member.sessionId) continue;
           if (!lost.recallAttempt && recall(member)) {
-            append(room, 'system', '@' + member.name + ' 暂未回应，已自动召回一次。', [],
+            if (!member.job.verifyOnly) append(room, 'system', '@' + member.name + ' 暂未回应，已自动召回一次。', [],
               { event: false, round: lost.round, kind: 'recall' });
             await persist();
           } else if (!lost.reported && lost.recallAttempt) {
             lost.reported = true;
-            append(room, 'system', '@' + member.name + ' 召回后仍未回应，可继续召回或结束讨论。', [],
+            const notice = lost.verifyOnly ? ' 暂未核实原回复，未自动重发。请先查看原会话。' : ' 召回后仍未回应，可继续召回或结束讨论。';
+            append(room, 'system', '@' + member.name + notice, [],
               { event: false, round: lost.round, kind: 'recall' });
             await persist();
           }
@@ -788,7 +795,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         const member = room.members.find(row => row.id === body.memberId || row.name === body.memberId);
         const verifyOnly = body.action === 'recheck';
         if ((!canManage(room, viewer) && sender?.role !== 'host') || !member
-            || verifyOnly && !member.sessionId || room.state === 'closing' && member.lostJob?.kind !== 'summary' || !recall(member, verifyOnly)) {
+            || verifyOnly && !member.sessionId || room.state === 'closing' && member.lostJob?.kind !== 'summary' || !recall(member, body.action)) {
           throw conflict('该成员当前没有可召回的派发');
         }
       } else if (body.action === 'reinvite' && canManage(room, viewer) && ['running', 'closing'].includes(room.state)) {

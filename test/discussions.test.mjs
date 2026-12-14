@@ -571,6 +571,66 @@ test('主持人主动点名全员时排除自己，主力忙时的追问在恢�
   assert.match(calls[2].prompt, /再补充一个例子/);
 });
 
+test('Codex 回执缺失时只核对，自动检查和再次点名均不重派，迟到的首次答复只收一次', async () => {
+  const { room, engine, calls, adapters, sessions } = discussionAtRound(11);
+  const lead = room.members[1];
+  const codex = adapters[lead.target];
+  let ready = false;
+  const original = codex.send;
+  codex.send = async args => {
+    await original(args);
+    return { result: 'accepted', beforeTurnId: 'older' };
+  };
+  lead.trigger = true;
+  await engine.tick();
+  const first = lead.job.operationId;
+  const session = sessions.get(lead.sessionId);
+  session.state = 'idle';
+  session.latestTurn.status = 'completed';
+  codex.findDispatches = async ({ operationIds, beforeTurnId }) => {
+    assert.equal(beforeTurnId, 'older');
+    assert.deepEqual(operationIds, [first]);
+    return ready ? { [first]: session.latestTurn.id } : {};
+  };
+  codex.read = async (_, { turnId }) => {
+    if (ready) assert.equal(turnId, session.latestTurn.id);
+    return { messages: [{ role: 'assistant', turnId: ready ? session.latestTurn.id : undefined,
+      phase: 'final_answer', text: ready ? '首次原答' : '其他回答' }] };
+  };
+  for (let i = 0; i < 8; i++) await engine.tick();
+  assert.equal(lead.status, 'unanswered');
+  assert.equal(room.messages.length, 1);
+  assert.match(room.messages[0].content, /未自动重发/);
+  await engine.action({ action: 'post', roomId: room.id, message: '@约翰 核实进度' });
+  await engine.tick();
+  await engine.tick();
+  ready = true;
+  await engine.action({ action: 'recheck', roomId: room.id, memberId: lead.id });
+  await engine.tick();
+  await engine.tick();
+  assert.equal(calls.filter(call => call.target === lead.target).length, 1);
+  assert.equal(room.messages.filter(msg => msg.content === '首次原答').length, 1);
+  assert.equal(lead.status, 'replied');
+});
+
+test('Codex 只有明确未发送时才允许自动重派，未知回执停在核对', async () => {
+  for (const result of ['not_sent', 'unknown']) {
+    const { room, engine, adapters } = discussionAtRound(4);
+    const member = room.members[1];
+    member.trigger = true;
+    const ops = [];
+    const adapter = adapters[member.target];
+    adapter.read = async () => ({ messages: [] });
+    adapter.send = async ({ operationId }) => {
+      ops.push(operationId);
+      return { result };
+    };
+    for (let i = 0; i < 6; i++) await engine.tick();
+    assert.equal(ops.length, result === 'not_sent' ? 2 : 1);
+    assert.equal(new Set(ops).size, 1);
+  }
+});
+
 test('老板点名未回应的主力仅召回原任务，不再叠加一次旁听派发', async () => {
   const { room, engine, calls, finish, adapters } = discussionAtRound(4);
   const [host, lead] = room.members;

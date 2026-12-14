@@ -1,5 +1,5 @@
 import { codexChoiceAllowed } from '../shared/codex-models.mjs';
-import { readPublicPage } from '../shared/conversation.mjs';
+import { nativeDispatchOperation, readPublicPage } from '../shared/conversation.mjs';
 import { createdSession, creationFailure, matchesWorkspace, workspaceLabel } from '../shared/creation.mjs';
 import { BridgeError, notSent, preflightFailure, unknownOutcome, writeFailure } from '../shared/errors.mjs';
 import { checkIdentity, sendBlocked, sessionView, withLatest, workspaceKey } from '../shared/state.mjs';
@@ -8,7 +8,6 @@ const localThread = thread => [undefined, null, 'local'].includes(thread?.hostId
   && (!thread?.kind || thread.kind === 'codex');
 const maxOutputCharsPerItem = 20_000;
 const itemPagePrefix = 'desktop-item-page:';
-const nativeDispatchEnvelope = /^<codex_delegation>\s*<source_thread_id>[0-9a-f-]{36}<\/source_thread_id>\s*<input>\s*\[AGY_BRIDGE_OP:([A-Za-z0-9][A-Za-z0-9_.:-]{0,127})\](?:\r?\n|$)/;
 
 function supportedOverrides(client, tool, { thinking, model }) {
   return {
@@ -158,6 +157,16 @@ export class DesktopCodex {
     });
   }
 
+  async itemPage(client, sessionId, turnId, itemCursor, includeOutputs) {
+    const page = await client.call('read_thread', {
+      threadId: sessionId, hostId: 'local', includeOutputs, maxOutputCharsPerItem, itemCursor, itemLimit: 32
+    });
+    if (page?.threadId !== sessionId || page.turnId !== turnId || !Array.isArray(page.items)) {
+      throw new BridgeError('INVALID_NATIVE_RESPONSE', this.label + ' 轮次消息回执格式有误。');
+    }
+    return page;
+  }
+
   async read(sessionId, options) {
     return this.withPipe(async client => {
       const identity = { target: this.target, sessionId };
@@ -166,13 +175,7 @@ export class DesktopCodex {
         const itemPage = parseItemPage(native);
         if (itemPage) {
           if (!identity.workspacePath) identity.workspacePath = (await this.snapshot(client, sessionId)).thread.cwd;
-          const page = await client.call('read_thread', {
-            threadId: sessionId, hostId: 'local', includeOutputs: false,
-            maxOutputCharsPerItem, itemCursor: itemPage.itemCursor, itemLimit: 32
-          });
-          if (page?.threadId !== sessionId || page.turnId !== itemPage.turnId || !Array.isArray(page.items)) {
-            throw new BridgeError('INVALID_NATIVE_RESPONSE', this.label + ' 轮次消息回执格式有误。');
-          }
+          const page = await this.itemPage(client, sessionId, itemPage.turnId, itemPage.itemCursor, false);
           return {
             kind: this.cursorKind, anchor: page.turnId,
             nextCursor: nextDesktopCursor(page.nextItemCursor, page.turnId, itemPage.nextTurnCursor),
@@ -191,7 +194,7 @@ export class DesktopCodex {
         }
         return {
           kind: this.cursorKind, anchor: turn?.id,
-          nextCursor: nextDesktopCursor(turn?.nextItemCursor, turn?.id, page.page.nextCursor),
+          nextCursor: nextDesktopCursor(turn?.nextItemCursor, turn?.id, options?.turnId === turn?.id ? null : page.page.nextCursor),
           entries: items.reverse().map(item => ({ turnId: turn.id, item })),
           truncated: page.page.pageTruncated === true || page.page.truncated === true || turn?.truncated === true
         };
@@ -205,21 +208,42 @@ export class DesktopCodex {
     return found[operationId] === turnId;
   }
 
-  async findDispatches({ sessionId, expectedWorkspace, operationIds, turnLimit }) {
+  async findDispatches({ sessionId, expectedWorkspace, operationIds, turnLimit = 12, beforeTurnId }) {
     const wanted = new Set(operationIds);
     return this.withPipe(async client => {
-      const { turns } = await this.snapshot(client, sessionId, {
-        expectedWorkspace, content: true, includeOutputs: true, turnLimit: Math.min(turnLimit, 12)
-      });
-      // Desktop dispatch enters Codex as a native delegation, outside the public transcript.
+      // Multi-turn reads can silently replace whole delegations with previews.
       const found = Object.create(null);
-      for (const turn of turns) {
-        for (const item of Array.isArray(turn.items) ? turn.items : []) {
-          if (item?.type !== 'functionCallOutput' || item.namespace !== 'codex_app'
-              || !['create_thread', 'send_message_to_thread'].includes(item.name) || typeof item.output?.text !== 'string') continue;
-          const operationId = nativeDispatchEnvelope.exec(item.output.text)?.[1];
-          if (wanted.delete(operationId)) found[operationId] = turn.id;
+      const visited = new Set();
+      let cursor;
+      for (let n = 0; wanted.size && n < Math.min(turnLimit, 12); n++) {
+        const { thread, turns, page } = await this.snapshot(client, sessionId, {
+          expectedWorkspace, content: true, includeOutputs: true, turnLimit: 1, cursor
+        });
+        const turn = turns[0];
+        if (!turn?.id || turn.id === beforeTurnId || visited.has(turn.id)) break;
+        visited.add(turn.id);
+        let part = turn;
+        const cursors = new Set();
+        let hasEnvelope = false;
+        while (wanted.size) {
+          for (const item of Array.isArray(part.items) ? part.items : []) {
+            if (item?.type !== 'functionCallOutput') continue;
+            const id = nativeDispatchOperation(item, item.output?.text);
+            if (!id) continue;
+            hasEnvelope = true;
+            if (wanted.delete(id)) found[id] = turn.id;
+          }
+          const next = part.nextItemCursor;
+          if (!wanted.size || !next || cursors.has(next) || cursors.size >= 19) break;
+          cursors.add(next);
+          part = await this.itemPage(client, sessionId, turn.id, next, true);
         }
+        if (!hasEnvelope && turn.status === 'completed' && this.rollout?.findDispatch) {
+          const id = await this.rollout.findDispatch(sessionId, thread.cwd, turn.id).catch(() => null);
+          if (id && wanted.delete(id)) found[id] = turn.id;
+        }
+        cursor = page.nextCursor;
+        if (!cursor) break;
       }
       return found;
     });

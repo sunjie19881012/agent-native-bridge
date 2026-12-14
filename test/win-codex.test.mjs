@@ -49,7 +49,7 @@ function connectMockPipe(server) {
     : net.createConnection({ host: '127.0.0.1', port: address.port });
 }
 
-async function fixture(t, { listInputs, historyFailure, quotaTimeout, discover, requestTimeoutMs = 1500, ...extra } = {}) {
+async function fixture(t, { listInputs, historyFailure, quotaTimeout, discover, requestTimeoutMs = 1500, expectOutputs = () => false, ...extra } = {}) {
   const endpoint = '\\\\.\\pipe\\codex-app-tools-' + randomUUID();
   const callerThreadId = randomUUID();
   const sockets = new Set();
@@ -93,7 +93,7 @@ async function fixture(t, { listInputs, historyFailure, quotaTimeout, discover, 
             if (args.mode === 'history' && historyFailure === 'failed') result = { success: false };
             data = { pinnedThreads: [thread], threads: [thread, { ...thread, id: 'remote', hostId: 'other-host' }] };
           } else if (tool === 'read_thread') {
-            assert.equal(args.includeOutputs, false);
+            assert.equal(args.includeOutputs, expectOutputs());
             assert.equal(args.turnLimit, 1);
             data = { thread, turns, page: { order: 'newest_first' } };
           } else if (tool === 'send_message_to_thread') data = sendReply;
@@ -290,6 +290,35 @@ function rolloutFixture() {
     })
   };
 }
+
+test('原生派单被截断时只用工作区、会话、轮次一致的已完成委派补证', async t => {
+  const r = rolloutFixture();
+  let verifying = true;
+  const f = await fixture(t, { rollout: r.read, expectOutputs: () => verifying });
+  f.setTurns([{ id: turnId, status: 'completed', items: [{ type: 'functionCallOutput', truncated: true }] }]);
+  const marker = { type: 'function_call_output', namespace: 'codex_app', name: 'send_message_to_thread',
+    output: '<codex_delegation><source_thread_id>' + sessionId + '</source_thread_id><input>[AGY_BRIDGE_OP:room-op]\nPrivate</input></codex_delegation>' };
+  for (const payload of [{ ...marker, namespace: 'elsewhere' },
+    { ...marker, internal_chat_message_metadata_passthrough: { turn_id: randomUUID() } }, marker]) {
+    r.append(r.bytes({ type: 'response_item', payload }));
+  }
+  const input = { sessionId, expectedWorkspace: workspace, turnId, operationId: 'room-op' };
+  assert.equal(await f.adapter.matchesDispatch(input), false);
+  r.append(r.bytes({ type: 'event_msg', payload: { type: 'task_complete', turn_id: turnId, last_agent_message: '原始回答' } }));
+  assert.equal(await f.adapter.matchesDispatch(input), true);
+  assert.equal(await r.read.findDispatch(sessionId, 'C:\\Other', turnId), null);
+  assert.equal(await r.read.findDispatch(sessionId, workspace, randomUUID()), null);
+  verifying = false;
+  const page = await f.adapter.read(sessionId, { turnId });
+  assert.deepEqual(page.messages.map(msg => msg.text), ['原始回答']);
+  const other = randomUUID();
+  r.append(r.bytes({ type: 'event_msg', payload: { type: 'task_started', turn_id: other } }));
+  for (const payload of [marker, { ...marker, output: marker.output.replace('room-op', 'conflict') }]) {
+    r.append(r.bytes({ type: 'response_item', payload }));
+  }
+  r.append(r.bytes({ type: 'event_msg', payload: { type: 'task_complete', turn_id: other } }));
+  assert.equal(await r.read.findDispatch(sessionId, workspace, other), null);
+});
 
 test('Windows 读取公开消息并增量补齐匹配会话和已完成轮次的 rollout 最终回答', async t => {
   const r = rolloutFixture();

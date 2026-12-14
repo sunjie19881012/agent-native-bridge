@@ -1,7 +1,7 @@
 import path from 'node:path';
 import * as fs from 'node:fs/promises';
 import { StringDecoder } from 'node:string_decoder';
-import { redact } from '../shared/conversation.mjs';
+import { nativeDispatchOperation, redact } from '../shared/conversation.mjs';
 import { uuidPattern, workspaceKey } from '../shared/state.mjs';
 
 const maxLine = 8 * 1024 * 1024;
@@ -18,7 +18,15 @@ function record(scan, line, sessionId) {
     scan.invalid = !scan.workspace;
     return true;
   }
-  if (event.type === 'event_msg' && value?.type === 'task_started') scan.activeTurn = value.turn_id;
+  if (event.type === 'event_msg' && value?.type === 'task_started') scan.activeTurn = value.turn_id ?? value.turn_attribution?.turn_id;
+  if (event.type === 'response_item' && value?.type === 'function_call_output' && scan.activeTurn) {
+    const id = value.internal_chat_message_metadata_passthrough?.turn_id ?? scan.activeTurn;
+    const op = nativeDispatchOperation(value, value.output);
+    if (op && id === scan.activeTurn) {
+      const previous = scan.operations.get(id);
+      scan.operations.set(id, previous === undefined || previous === op ? op : null);
+    }
+  }
   if (event.type === 'response_item' && value?.type === 'message' && value.role === 'assistant' && value.phase === 'final_answer') {
     const id = value.internal_chat_message_metadata_passthrough?.turn_id || scan.activeTurn;
     if (id && Array.isArray(value.content)) {
@@ -27,6 +35,7 @@ function record(scan, line, sessionId) {
   }
   if (event.type === 'event_msg' && value?.type === 'task_complete' && value.turn_id) {
     scan.completed.add(value.turn_id);
+    if (value.turn_id === scan.activeTurn) scan.activeTurn = null;
     if (typeof value.last_agent_message === 'string') rememberFinal(scan, value.turn_id, value.last_agent_message);
   }
   return true;
@@ -76,7 +85,7 @@ export function createRolloutReader(sessionsRoot, io = fs) {
           || !scan.tail.equals(await sample(handle, scan.size - scan.tail.length, scan.tail.length)))) scan = null;
       scan ??= {
         dev: info.dev, ino: info.ino, size: 0, fragment: '', decoder: new StringDecoder('utf8'),
-        finals: new Map(), completed: new Set(), head: await sample(handle, 0, Math.min(info.size, 512))
+        finals: new Map(), operations: new Map(), completed: new Set(), head: await sample(handle, 0, Math.min(info.size, 512))
       };
       // Keep unfinished JSON and partial UTF-8 characters across appends.
       if (!scan.invalid) {
@@ -104,7 +113,7 @@ export function createRolloutReader(sessionsRoot, io = fs) {
     }
   }
 
-  async function findFinal(sessionId, workspacePath, turnId) {
+  async function lookup(sessionId, workspacePath, turnId, field) {
     const workspace = workspaceKey('win-codex', workspacePath);
     if (!uuidPattern.test(sessionId) || !workspace || !uuidPattern.test(turnId)) return null;
     const root = await io.realpath(sessionsRoot).catch(() => null);
@@ -122,20 +131,25 @@ export function createRolloutReader(sessionsRoot, io = fs) {
         const relative = path.relative(root, file);
         if (!relative || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) continue;
         const scan = await scanFile(file, sessionId);
-        const final = scan?.workspace === workspace && scan.completed.has(turnId) && scan.finals.get(turnId);
-        if (!final) continue;
-        if (match && match.text !== final.text) conflicting = true;
-        match = final;
+        if (scan?.workspace !== workspace || !scan.completed.has(turnId)) continue;
+        const value = scan[field].get(turnId);
+        if (value === null) conflicting = true;
+        if (!value) continue;
+        if (match && (field === 'finals' ? match.text !== value.text : match !== value)) conflicting = true;
+        match = value;
       }
     }
     await visit(root, 0);
     return conflicting ? null : match;
   }
 
-  return (sessionId, workspacePath, turnId) => {
+  const reader = field => (sessionId, workspacePath, turnId) => {
     // Multiple reads in one MCP process share offsets and UTF-8 fragments.
-    const result = pending.then(() => findFinal(sessionId, workspacePath, turnId));
+    const result = pending.then(() => lookup(sessionId, workspacePath, turnId, field));
     pending = result.catch(() => {});
     return result;
   };
+  const read = reader('finals');
+  read.findDispatch = reader('operations');
+  return read;
 }

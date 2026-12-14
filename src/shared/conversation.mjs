@@ -1,5 +1,13 @@
 import { BridgeError } from './errors.mjs';
 
+const nativeDispatchEnvelope = /^<codex_delegation>\s*<source_thread_id>[0-9a-f-]{36}<\/source_thread_id>\s*<input>\s*\[AGY_BRIDGE_OP:([A-Za-z0-9][A-Za-z0-9_.:-]{0,127})\](?:\r?\n|$)/;
+
+export function nativeDispatchOperation(item, output) {
+  if (item.namespace !== 'codex_app' || !['create_thread', 'send_message_to_thread'].includes(item.name)
+      || typeof output !== 'string') return null;
+  return nativeDispatchEnvelope.exec(output)?.[1] ?? null;
+}
+
 const privateContext = /# AGENTS\.md instructions|<(?:environment_context|permissions instructions|system|developer)(?:\s|>)/i;
 
 export function hasDispatchedTurn(messages, turnId, operationId) {
