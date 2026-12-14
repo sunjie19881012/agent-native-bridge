@@ -1,14 +1,8 @@
 {
   "command": "node",
   "args": ["entry.mjs"],
-  "description": "查看本机、101 和 Super-Cage 的原生会话状态",
-  "display_name": "Agent指挥中心",
-  "has_web_ui": true,
-  "restart_policy": "always",
-  "ui_config": {
-    "display_name": "Agent指挥中心",
-    "views": [
-      { "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE", "path": "/", "title": "Agent指挥中心" }
-    ]
-  }
+  "description": "为独立指挥中心提供 Antigravity 会话查询和消息回推",
+  "display_name": "Antigravity 会话连接",
+  "has_web_ui": false,
+  "restart_policy": "always"
 }

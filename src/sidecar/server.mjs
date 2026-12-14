@@ -6,10 +6,9 @@ import http from 'node:http';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import manifest from '../../package.json' with { type: 'json' };
-import { createAdapters } from '../adapters/targets.mjs';
 import { bridgeTargets, quotaPeriodMs, readLocalJson } from '../shared/bridge-cache.mjs';
 import { combineCodexCatalog, normalizeCodexModel } from '../shared/codex-models.mjs';
-import { readConfig, stateDirectory, writeJsonAtomic } from '../shared/config.mjs';
+import { stateDirectory, writeJsonAtomic } from '../shared/config.mjs';
 import { hasDispatchedTurn } from '../shared/conversation.mjs';
 import { supportsApproval, supportsThinking, workspaceProjects } from '../shared/creation.mjs';
 import { getDeepSeekPricingTier, readDshUsageSummary } from '../shared/dsh-usage.mjs';
@@ -31,7 +30,7 @@ import { createHeartbeat, heartbeatMs } from './heartbeat.mjs';
 import { startRemotePanel } from './remote-panel.mjs';
 import { startHostProxy } from './host-proxy.mjs';
 import { bodyJson, isLoopbackHost, isLoopbackOrigin, listenLoopback, sendJson, tokenMatches } from './http.mjs';
-import { dashboardUrlFor, defaultDashboardPort, runtimeName, runtimeUrl, startOwnedSidecar, validPort } from './runtime.mjs';
+import { dashboardUrlFor, defaultDashboardPort, runtimeName, runtimeUrl, validPort } from './runtime.mjs';
 import { applySamples, initialSnapshot, latestQuota, originTrackingMs, quotaSummary, recordDispatch, returnRoutes, watchIds } from './snapshot.mjs';
 
 const activeConversationMs = 10 * 60_000;
@@ -1384,34 +1383,14 @@ export async function runSidecar(env = process.env, options = {}) {
   const port = Number(env.ANTIGRAVITY_SIDECAR_WEB_PORT ?? 0);
   if (!Number.isInteger(port) || port < 0 || port > 65_535) throw new Error('Antigravity Sidecar 端口无效。');
   const directory = stateDirectory(env);
-  const uiToken = env.ANTIGRAVITY_SIDECAR_UI_TOKEN ?? '';
-  const warn = options.warn ?? (message => process.stderr.write(message + '\n'));
-  let dashboardPort = Number(env.AGENT_NATIVE_BRIDGE_PORT?.trim() || defaultDashboardPort);
-  if (!validPort(dashboardPort)) {
-    warn('AGENT_NATIVE_BRIDGE_PORT 无效，使用默认端口 ' + defaultDashboardPort + '。');
-    dashboardPort = defaultDashboardPort;
-  }
-  const start = primary => startOwnedSidecar(directory, async () => {
-    const config = options.config ?? await readConfig(env);
-    return startSidecar({
-      ...options, config, env, adapters: options.adapters ?? createAdapters(config, env),
-      directory, port, uiToken, dashboardPort, primary
-    });
+  const app = await startHostProxy({
+    port, directory,
+    callbacks: {
+      running: options.lookupRunning ?? (() => listRunningConversations({ env })),
+      conversation: options.lookupConversation ?? (id => readConversationInfo(id, { env })),
+      send: options.sendMessage ?? ((id, message, settings) => sendHostMessage(id, message, { ...settings, env }))
+    }
   });
-  let app = await start();
-  if (app.reused) {
-    if (app.port === port) return app;
-    app = await startHostProxy({
-      port, directory, uiToken, start, warn,
-      callbacks: {
-        running: options.lookupRunning ?? (() => listRunningConversations({ env })),
-        conversation: options.lookupConversation ?? (options.lookupTitle
-          ? async id => ({ title: await options.lookupTitle(id), createTime: null })
-          : id => readConversationInfo(id, { env })),
-        send: options.sendMessage ?? ((id, message, settings) => sendHostMessage(id, message, { ...settings, env }))
-      }
-    });
-  }
   const shutdown = () => { void app.close(); };
   process.once('SIGINT', shutdown);
   process.once('SIGTERM', shutdown);

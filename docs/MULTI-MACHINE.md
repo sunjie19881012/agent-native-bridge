@@ -22,7 +22,7 @@ wsl --distribution Ubuntu-26.04 --exec mkdir -p -m 700 /home/jay/.claude-cage-ws
 
 ## 并排打开 Cage 和独立看板
 
-1. 在运行 Cage 和 Windows Codex 的机器上，用 PowerShell 打开插件目录，运行 `pwsh -File .\scripts\start-dashboard.ps1 -Open`。固定入口为 [127.0.0.1:17788](http://127.0.0.1:17788/?dashboard=1)，可用 `-Status` 查询 PID 和地址，用 `-Stop` 停止独立实例。两种启动顺序都使用这个固定入口和同一套状态。需要更换书签端口时，在启动独立看板和 Antigravity 的环境中设置同一个 `AGENT_NATIVE_BRIDGE_PORT`。
+1. 在运行 Cage 和 Windows Codex 的机器上，用 PowerShell 打开插件目录，运行 `pwsh -File .\scripts\start-dashboard.ps1 -Open`。固定入口为 [127.0.0.1:17788](http://127.0.0.1:17788/?dashboard=1)，可用 `-Status` 查询 PID 和地址，用 `-Stop` 停止独立实例。Antigravity 的后台连接等待独立看板启动，不占用看板端口。需要更换书签端口时，在启动独立看板的环境中设置 `AGENT_NATIVE_BRIDGE_PORT`。
 2. 保持 Cage 工作台打开。在 Edge 的「设置及其他 → 更多工具 → 应用」安装当前站点，或在 Chrome 的「更多 → 投放、保存和分享」安装当前网页。把两个窗口并排放置。浏览器应用窗口只负责显示，关掉窗口后看板后台仍会继续监控。 [Edge 安装说明](https://support.microsoft.com/en-us/edge/install-manage-or-uninstall-apps-in-microsoft-edge) · [Chrome 安装说明](https://support.google.com/chrome/answer/9658361)
 3. 从克小姐或吉米尼所在的会话派单。执行会话卡片会显示最后一次成功派单的发起方。遇到待审批，到执行会话的原生窗口处理。
 4. Cage MCP 用会话标记验证发起方，回推进入克小姐的同一条已授权会话。项目已启用回推且 Cage 版本支持项目默认设置时，从工作台新建或重开的普通 Claude 终端默认用 Auto 并登记回推，已有 Manual 会话沿用 Manual。正在运行的会话在下次接续时加载新配置。传 `autoReadOnFinish: false` 可关闭本次回推。
@@ -59,7 +59,7 @@ wsl --distribution Ubuntu-26.04 --exec mkdir -p -m 700 /home/jay/.claude-cage-ws
 
 ## 主会话与本地接力
 
-每条执行会话的主会话记录保存在本机。Antigravity 侧栏按宿主当前对话筛选，独立看板按最近一次已识别的发起对话筛选。结果只回发起方一次。
+每条执行会话的主会话记录保存在本机。客户端侧栏按所在对话筛选，独立看板按最近一次已识别的发起对话筛选。结果只回发起方一次。
 
 如果实现和评审会话都运行在同一 Linux 主机，可以直接在那台主机上运行有界接力。见 [本地双会话接力](LOCAL-RELAY.md) 和 [平台分工](PLATFORM-BOUNDARY.md)。
 

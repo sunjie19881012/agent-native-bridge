@@ -19,10 +19,10 @@ const start = (directory, mode, options = {}) =>
   startSidecar({ directory, mode, dashboardPort: null, config: {}, adapters: mockAdapters(), ...options });
 const baseUrl = port => 'http://127.0.0.1:' + port;
 const tokenFrom = html => html.match(/const dashboardToken = "([a-f0-9]{64})"/)?.[1];
-const hosted = (directory, port, options = {}) => runSidecar({
-  AGENT_NATIVE_BRIDGE_HOME: directory, AGENT_NATIVE_BRIDGE_PORT: String(port),
-  ANTIGRAVITY_SIDECAR_UI_TOKEN: 'fixture-ui-token'
-}, { config: {}, adapters: mockAdapters(), readAgyQuota: async () => null, warn: () => {}, ...options });
+// Exercise compatibility with an existing installation that still owns the port.
+const hosted = (directory, port, options = {}) => startOwnedSidecar(directory, () =>
+  start(directory, 'antigravity', { dashboardPort: port, uiToken: 'fixture-ui-token',
+    readAgyQuota: async () => null, warn: () => {}, ...options }));
 
 test('Codex 对话入口仅使用本轮线程 ID，不猜最近会话，不启动服务', async () => {
   const id = '12345678-1234-1234-1234-123456789abc';
@@ -242,7 +242,7 @@ test('固定端口被其他程序占用时，Antigravity 侧栏记录警告并�
   assert.equal(await fetch(baseUrl(fixed)).then(response => response.text()), 'unrelated');
 });
 
-test('独立看板优先时 Antigravity 代理保留宿主头，共享状态并在独立实例退出后接管', { timeout: 12_000 }, async t => {
+test('Antigravity 仅提供宿主回调，独立看板重启后自动重连且不接管端口', { timeout: 12_000 }, async t => {
   const directory = await mkdtemp(path.join(tmpdir(), 'bridge-proxy-'));
   const fixed = await unusedPort();
   const adapters = mockAdapters();
@@ -260,7 +260,7 @@ test('独立看板优先时 Antigravity 代理保留宿主头，共享状态并�
   t.after(() => standalone.close());
   const wakes = [];
   const lookups = [];
-  let proxy = await hosted(directory, fixed, {
+  const proxy = await runSidecar({ AGENT_NATIVE_BRIDGE_HOME: directory }, {
     lookupConversation: async id => { lookups.push(id); return null; },
     sendMessage: async (...args) => { wakes.push(args); }
   });
@@ -268,33 +268,20 @@ test('独立看板优先时 Antigravity 代理保留宿主头，共享状态并�
   assert.equal(proxy.mode, 'proxy');
   const endpoint = baseUrl(proxy.port);
   const browser = baseUrl(fixed);
-  const hostHeaders = {
-    'X-Sidecar-Token': 'fixture-ui-token', 'X-Agy-Conversation-Id': 'proxy_conversation', 'X-Agy-Project-Id': 'proxy_project'
-  };
-  const proxyPage = await fetch(endpoint + '/');
-  assert.equal(proxyPage.status, 200);
-  assert.equal(tokenFrom(await proxyPage.text()), undefined);
-  assert.equal((await fetch(endpoint + '/api/state')).status, 401);
-  assert.equal((await fetch(endpoint + '/api/shutdown', { method: 'POST', headers: hostHeaders })).status, 404);
-  assert.equal((await fetch(endpoint + '/api/host-callback', { method: 'POST', headers: hostHeaders })).status, 401);
-  assert.equal((await fetch(endpoint + '/api/state', { headers: hostHeaders }).then(response => response.json())).mode, 'antigravity');
-  const starred = await fetch(endpoint + '/api/prefs', {
-    method: 'POST', headers: { ...hostHeaders, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ target: 'win-codex', sessionId: 'demo', starred: true })
-  });
-  assert.equal(starred.status, 200);
-  const pref = (await starred.json()).prefs.sessions['win-codex:demo'];
-  assert.equal(pref.starred, true);
+  for (const route of ['/', '/ui.html', '/api/state', '/api/health']) {
+    assert.equal((await fetch(endpoint + route)).status, 404);
+  }
+  assert.equal((await fetch(endpoint + '/api/host-callback', { method: 'POST' })).status, 401);
   const dashboard = await fetch(dashboardUrlFor(fixed));
   const browserToken = tokenFrom(await dashboard.text());
   assert.ok(browserToken);
   const shared = await fetch(browser + '/api/state', { headers: { 'X-Sidecar-Token': browserToken } }).then(response => response.json());
   assert.equal(shared.mode, 'standalone');
-  assert.deepEqual(shared.prefs.sessions['win-codex:demo'], pref);
+  assert.equal(shared.antigravityConnected, true);
   async function refresh() {
     for (let attempt = 0; attempt < 20; attempt++) {
-      const response = await fetch(endpoint + '/api/refresh', {
-        method: 'POST', headers: { ...hostHeaders, 'Content-Type': 'application/json' }, body: '{}'
+      const response = await fetch(browser + '/api/refresh', {
+        method: 'POST', headers: { 'X-Sidecar-Token': browserToken, 'Content-Type': 'application/json' }, body: '{}'
       });
       assert.equal(response.status, 200);
       const current = (await response.json()).targets['win-codex'].sessions[0];
@@ -334,23 +321,28 @@ test('独立看板优先时 Antigravity 代理保留宿主头，共享状态并�
   assert.match(wakes[0][1], /fixture result/);
   assert.deepEqual(wakes[0][2], { projectId: 'proxy_project' });
 
+  await standalone.close();
+  await delay(1300);
+  assert.equal(await findSidecar(directory), null);
+  const next = await startOwnedSidecar(directory, () => start(directory, 'standalone', { port: fixed }));
+  t.after(() => next.close());
+  const token = tokenFrom(await fetch(dashboardUrlFor(fixed)).then(r => r.text()));
+  const connected = () => fetch(browser + '/api/state', { headers: { 'X-Sidecar-Token': token } })
+    .then(r => r.json()).then(state => state.antigravityConnected);
+  for (let attempt = 0; attempt < 30 && !await connected(); attempt++) await delay(100);
+  assert.equal(await connected(), true);
   await proxy.close();
+  assert.equal(await connected(), false);
   assert.equal((await findSidecar(directory)).mode, 'standalone');
-  proxy = await hosted(directory, fixed);
-  const hostPort = proxy.port;
-  assert.equal((await fetch(baseUrl(hostPort) + '/api/state', { headers: hostHeaders })).status, 200);
-  const output = [];
-  await runDashboard(['--stop'], { AGENT_NATIVE_BRIDGE_HOME: directory }, { output: line => output.push(JSON.parse(line)) });
-  assert.equal(output.at(-1).stopped, true);
-  let promoted;
-  for (let attempt = 0; attempt < 60; attempt++) {
-    promoted = await findSidecar(directory);
-    if (promoted?.mode === 'antigravity') break;
-    await delay(60);
-  }
-  assert.equal(promoted?.mode, 'antigravity');
-  assert.equal(promoted.port, hostPort);
-  assert.equal(promoted.url, dashboardUrlFor(fixed));
-  assert.equal((await fetch(dashboardUrlFor(fixed))).status, 200);
-  assert.equal((await fetch(baseUrl(hostPort) + '/api/state', { headers: hostHeaders })).status, 200);
+});
+
+test('先启动 Antigravity 连接不会启动看板或占用独立端口', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'bridge-callback-only-'));
+  const fixed = await unusedPort();
+  const relay = await runSidecar({ AGENT_NATIVE_BRIDGE_HOME: directory, AGENT_NATIVE_BRIDGE_PORT: String(fixed) });
+  t.after(() => relay.close());
+  assert.equal(await findSidecar(directory), null);
+  const other = http.createServer();
+  await listenLoopback(other, fixed);
+  t.after(() => other.close());
 });

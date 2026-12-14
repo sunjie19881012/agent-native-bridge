@@ -1,7 +1,7 @@
 {
   "name": "agent-native-bridge",
-  "displayName": "Agent指挥中心",
+  "displayName": "Antigravity 会话连接",
   "logo": "logo.svg",
   "version": "0.1.1",
-  "description": "在 Antigravity 中查看 Windows 和 101 的 Codex、DSH 及 Super-Cage Claude 原生会话并派发任务。"
+  "description": "连接独立指挥中心，提供跨端会话工具和消息回推。"
 }

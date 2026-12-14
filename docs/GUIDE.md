@@ -59,9 +59,9 @@ node bin/dashboard.mjs --stop
 - **移交主持人**时，把接任者的角色改为「主持人」，再点「保存并移交」。原主持人默认转为主力，也可以改成参与方。已有会话保留，历史消息保留发言时的角色。新主持人负责后续追问和纪要。
 - **添加成员**时选择本机端、工作区和角色，每间最多 12 人。首轮开始前增员，由主持人重新核对就绪名单。讨论中增员，只需核对新成员的模型并点「确认加入」。新人在首轮独立作答，从第二轮起加入时会收到原议题、纪要和讨论记录。新人确认加入后才可以接任主持人。
 
-浏览器固定入口为 [127.0.0.1:17788](http://127.0.0.1:17788/?dashboard=1)。如需更换固定端口，在两个启动环境中设同一个 `AGENT_NATIVE_BRIDGE_PORT`。独立启动时也可传 `--port` 或 PowerShell 的 `-Port`。Antigravity 先启动时会同时提供固定入口。独立看板先启动时，随后打开的 Antigravity 辅栏通过本机代理共享现有状态。若此时停止独立实例，仍在运行的辅栏会接管固定端口。Antigravity 重启时，浏览器原地址可在服务就绪后刷新恢复。若固定端口被其他程序占用，辅栏会记录警告并使用宿主端口。
+浏览器固定入口为 [127.0.0.1:17788](http://127.0.0.1:17788/?dashboard=1)。如需更换端口，设置 `AGENT_NATIVE_BRIDGE_PORT`，也可在启动时传 `--port` 或 PowerShell 的 `-Port`。看板由独立进程提供。Antigravity 仅保留会话工具和回推连接，看板停机时等待重连，不接管端口。
 
-两个入口共用每条执行会话的主会话记录。卡片显示发起时间最近、且已获受理的派单来源。默认浏览全部会话，开启「仅看当前对话」后，Antigravity 侧栏按宿主当前对话筛选，独立看板按最近一次已识别的发起对话筛选。
+各端共用主会话记录。卡片显示发起时间最近且已获受理的派单来源。开启「仅看当前对话」后，Codex、DSH 和 Cage 按所在对话筛选，独立看板按最近一次已识别的发起对话筛选。
 
 「吉米尼 · Antigravity」从本机只读索引显示主会话的标题、工作区与更新时间，关闭 Antigravity 后也可查看。向吉米尼自动回推需要 Antigravity 在线。Cage 分组显示该桥接凭据可访问的托管或显式绑定会话。个人会话请在 Cage 工作台查看，工具审批也在原窗口完成。
 
@@ -88,10 +88,10 @@ npm test
 
 ## 安装 Antigravity 插件
 
-1. 在 Windows、macOS 或 Linux 执行 `npx -y github:sunjie19881012/agent-native-bridge`。本地检出也可用 `node bin/install.mjs` 或 PowerShell 7 的 `pwsh -File .\scripts\install.ps1`。默认写入 `~/.gemini/config/plugins/agent-native-bridge`，Antigravity 从 `mcp_config.json` 启动 stdio Server，Sidecar 提供「Agent指挥中心」侧栏。
+1. 在 Windows、macOS 或 Linux 执行 `npx -y github:sunjie19881012/agent-native-bridge`。本地检出也可用 `node bin/install.mjs` 或 PowerShell 7 的 `pwsh -File .\scripts\install.ps1`。默认写入 `~/.gemini/config/plugins/agent-native-bridge`，Antigravity 从 `mcp_config.json` 启动 stdio Server，后台连接负责会话查询和消息回推。
 2. Windows 本机与 101 均支持免 Hook 自动发现：Windows 直接扫描活动 `\\.\pipe\codex-app-tools-*` 管道与最新 rollout 会话，重载 Antigravity 后即可开箱即用。
 3. **可选（多窗口固定提示）**：若同时开启多个 Codex 桌面窗口并希望按窗口写提示文件，可执行 `pwsh -File .\scripts\install-codex-hook.ps1`（合并用户级 `hooks.json` 并自动备份，用 `-Action Uninstall` 卸载），然后在 Codex 桌面端启用并信任该 Hook 即可写入 `win-codex-pipe.json`（若指向旧管道会自动回退到活动管道）。
-4. 重载 Antigravity 后，可在右侧边栏「Agent指挥中心」或通过 `bridge_list`、`bridge_status`、`bridge_read` 查看会话。真机派发与中断只使用用户指定的专用测试会话。
+4. 重载 Antigravity 后，可在独立看板或通过 `bridge_list`、`bridge_status`、`bridge_read` 查看会话。真机派发与中断只使用用户指定的专用测试会话。
 
 Codex 用户级 Hook 的文件路径和信任流程见 [Codex Hooks 文档](https://developers.openai.com/codex/hooks)。
 
@@ -204,7 +204,7 @@ reconcile 只在原生用户消息中查找完全相同的 clientId。历史未�
 
 升级到 0.1.1 时，旧版手动绑定、预绑定和手动自动读取偏好会在加载时清理一次。星标、隐藏、主题及已登记的派单归属继续保留。后续由实际派单登记主会话。
 
-常驻 Antigravity MCP 优先使用宿主提供的对话 ID。缺少该字段时，借助运行中的对话或最近报到的侧栏识别。存在多个候选而无法确定发起方时，继续跟踪执行状态。多会话接力由独立模块负责。
+常驻 Antigravity MCP 优先使用宿主提供的对话 ID。缺少该字段时，借助运行中的对话识别。存在多个候选而无法确定发起方时，继续跟踪执行状态。多会话接力由独立模块负责。
 
 ### 执行会话主动联系主会话
 
@@ -222,7 +222,7 @@ reconcile 只在原生用户消息中查找完全相同的 clientId。历史未�
 
 顶栏铃铛右侧的主题按钮支持跟随系统、深色和浅色，默认跟随系统。主题保存在本机侧栏偏好中，重新打开时先使用本地缓存，随后与 Sidecar 同步。
 
-重载 Antigravity 后，在辅助侧栏打开「Agent指挥中心」。侧栏监控刚派发的任务、`workspaces` 中固定的会话、当前活动会话和星标会话。已配置多个目标端时，可通过 Tab 筛选。仅看当前对话时直接展示跨端配对会话。
+打开独立看板或客户端侧栏。指挥中心监控刚派发的任务、`workspaces` 中固定的会话、当前活动会话和星标会话。已配置多个目标端时，可通过 Tab 筛选。仅看当前对话时直接展示跨端配对会话。
 
 常规列表显示其他主会话下的执行会话。可以按标题、工作区路径或 `sessionId` 模糊搜索。每端直接展示 8 条近期会话，可复制引用或展开。其余会话可打开「更多近期会话」查看。
 
