@@ -1048,8 +1048,39 @@ test('新版会话列表按主会话、审批、星标和回推筛选，队列�
 });
 
 const descendants = node => [node, ...node.children.flatMap(descendants)];
+const panelRow = (target, sessionId, state = 'idle') => ({
+  target, sessionId, state, title: sessionId, workspacePath: '/mock/workspace'
+});
+const panelTarget = (sessions, catalog = []) => ({ reachable: true, sessions, catalog: { sessions: catalog } });
 const readerButton = (panel, name) => descendants(panel.get('session-info'))
   .find(node => node.tag === 'button' && (node.textContent === name || node.attributes['aria-label'] === name));
+
+test('会话待审批操作固定在消息滚动区外，翻阅历史和切换基本信息都能提交当前审批', async () => {
+  const row = { ...panelRow('win-antigravity', 'agy-fixture', 'waiting_approval'),
+    question: { id: 'pending-77', summary: '读取资料', options: [{ id: 'deny', label: '拒绝本次' }] } };
+  const snapshot = { prefs: { sessions: {} }, targets: { [row.target]: panelTarget([row]) } };
+  const f = await panelFixture(snapshot, '', { grouped: false, summary: { messages: [{ role: 'user', text: '一段正文' }] } });
+  f.get('targets').children[0].events.click();
+  await flush();
+  const find = name => descendants(f.get('session-info')).find(n => n.className === name);
+  const body = find('reader-body');
+  assert.ok(body.textContent.includes('一段正文'));
+  assert.ok(!body.textContent.includes('拒绝本次'));
+  assert.equal(readerButton(f, '拒绝本次').parentElement.parentElement, find('reader-view'));
+  Object.assign(body, { isConnected: true, scrollTop: 80, scrollHeight: 1500, clientHeight: 400 });
+  body.onscroll();
+  assert.equal(readerButton(f, '↓ 回到最新').hidden, false);
+  readerButton(f, '↓ 回到最新').events.click();
+  assert.equal(body.scrollTop, 1500);
+  assert.equal(readerButton(f, '↓ 回到最新').hidden, true);
+  readerButton(f, '基本信息').events.click();
+  await readerButton(f, '拒绝本次').events.click();
+  const answers = f.requests.filter(([url]) => url === '/api/answer');
+  assert.equal(answers.length, 1);
+  assert.deepEqual(JSON.parse(answers[0][1].body), {
+    target: row.target, sessionId: row.sessionId, questionId: row.question.id, optionId: 'deny'
+  });
+});
 
 test('点击会话自动读取并渲染 Markdown，切换信息和心跳不重复读取，关闭后释放正文', async () => {
   const row = { ...panelRow('win-codex', 'demo'), runtime: { model: 'model-a', thinking: 'high' } };
@@ -1170,10 +1201,6 @@ test('已打开的桌面看板在服务换代后恢复操作且只重试一次',
   assert.equal(renewals, 2);
 });
 
-const panelRow = (target, sessionId, state = 'idle') => ({
-  target, sessionId, state, title: sessionId, workspacePath: '/mock/workspace'
-});
-const panelTarget = (sessions, catalog = []) => ({ reachable: true, sessions, catalog: { sessions: catalog } });
 
 test('六端同步失败只标记连接异常，保留当前会话禁用与真实会话离线的区别', async () => {
   const threadId = randomUUID();

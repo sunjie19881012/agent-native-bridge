@@ -80,7 +80,7 @@ function sessionButton(item, selected) {
   const own = isOwnSession(row);
   const control = own ? el('button') : button('', () => {
     if (reader?.key !== key) {
-      reader = { key, tab: 'messages', scroll: 0 };
+      reader = { key, tab: 'messages', scroll: 0, follow: true };
       void loadRecord(item);
     }
     if (narrowBoard.matches) detail.showPopover();
@@ -99,7 +99,8 @@ function sessionButton(item, selected) {
   const subtitle = el('span', 'session-source', source + (directory ? ' / ' + directory : ''));
   subtitle.title = row.workspacePath || source;
   const status = queued && code !== 'waiting_approval' ? 'queued' : code;
-  const badge = own ? ownSessionBadge() : el('span', 'badge ' + status, (status === 'queued' ? '回推排队' : labels[code] || '待确认') + (fresh ? ' · 新回复' : ''));
+  const label = status === 'queued' ? '回推排队' : code === 'waiting_approval' && row.question ? '待审批' : labels[code] || '待确认';
+  const badge = own ? ownSessionBadge() : el('span', 'badge ' + status, label + (fresh ? ' · 新回复' : ''));
   control.append(portrait(row.target), title, subtitle, badge, el('time', '', shortTime(row.updatedAt)));
   if (own) return control;
   const reply = summaries.get(key)?.messages?.findLast(m => m.role === 'assistant')?.text;
@@ -115,12 +116,17 @@ function closeReader() {
   render();
 }
 
-// Only an explicit selection may read messages and acknowledge an unread turn.
+function recordVersion(row) {
+  return JSON.stringify([row.latestTurn?.id, row.latestTurn?.status, row.state, row.updatedAt]);
+}
+
+// Only the explicitly opened reader can follow new turns and mark them read.
 async function loadRecord({ row, info, key }) {
   const current = reader;
   if (current?.key !== key || current.loading || isOwnSession(row)) return;
   current.tab = 'messages';
   current.loading = true;
+  current.version = recordVersion(row);
   current.error = '';
   render();
   if (!info.readOnly && info.reachable) {
@@ -130,7 +136,6 @@ async function loadRecord({ row, info, key }) {
       if (reader !== current) return;
       current.result = { ...result, checkedAt: Date.now() };
       current.history = null;
-      current.scroll = 0;
       if (row.unread) void readState();
     } catch {
       if (reader !== current) return;
@@ -156,7 +161,9 @@ function readerInfo({ row, pref }) {
   return meta;
 }
 
+let readerSize;
 function sessionDetail(item) {
+  readerSize?.disconnect();
   if (!item) {
     reader = undefined;
     detail.replaceChildren();
@@ -214,7 +221,10 @@ function sessionDetail(item) {
   }
   head.append(tabs);
 
+  const view = el('div', 'reader-view');
+  if (!info.readOnly && code === 'waiting_approval') view.append(approvalBox(row));
   const body = el('div', 'reader-body');
+  view.append(body);
   const reading = reader.tab === 'messages';
   if (reading) {
     if (!info.readOnly) {
@@ -229,12 +239,39 @@ function sessionDetail(item) {
       body.append(reader.history);
     }
   } else body.append(readerInfo(item));
-  detail.replaceChildren(head, body, footer);
+  detail.replaceChildren(head, view, footer);
   if (reading) {
-    body.scrollTop = reader.scroll;
-    body.onscroll = () => {
-      if (reader?.key === key && body.isConnected) reader.scroll = body.scrollTop;
+    const current = reader;
+    const changed = () => !row.cli && current.result && !current.loading && info.reachable && !info.readOnly
+      && current.version !== recordVersion(row);
+    const latest = button('↓ 回到最新', () => {
+      body.scrollTop = body.scrollHeight;
+      current.follow = true;
+      latest.hidden = true;
+      if (changed()) void loadRecord(item);
+    });
+    latest.className = 'reader-latest';
+    latest.hidden = current.follow;
+    view.append(latest);
+    const restore = () => {
+      if (reader !== current || !body.isConnected) return;
+      body.scrollTop = current.follow ? body.scrollHeight : current.scroll;
     };
+    restore();
+    body.onscroll = () => {
+      if (reader !== current || !body.isConnected) return;
+      current.scroll = body.scrollTop;
+      current.follow = body.scrollHeight - body.clientHeight - current.scroll < 44;
+      latest.hidden = current.follow;
+      if (current.follow && changed()) void loadRecord(item);
+    };
+    if (typeof ResizeObserver !== 'undefined') {
+      readerSize = new ResizeObserver(restore);
+      readerSize.observe(body);
+    }
+    if (current.follow && changed()) queueMicrotask(() => {
+      if (reader === current && current.tab === 'messages' && body.isConnected && changed()) void loadRecord(item);
+    });
   }
 }
 

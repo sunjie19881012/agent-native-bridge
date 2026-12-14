@@ -262,7 +262,10 @@
   .reader-tabs button[aria-pressed=true] { box-shadow: inset 0 -2px var(--blue); color: var(--blue); font-weight: 650; }
   .reader-tabs button:not([aria-pressed]) { margin-left: auto; font-size: 12px; }
   .reader-tabs button:hover { color: var(--blue); }
-  .reader-body { overflow: auto; overscroll-behavior: contain; padding: 16px var(--gutter); overflow-wrap: anywhere; }
+  .reader-view { display: grid; grid-template: auto minmax(0,1fr) / minmax(0,1fr); min-height: 0; }
+  .reader-body { grid-area: 2 / 1; overflow: auto; overflow-anchor: none; overscroll-behavior: contain; padding: 16px var(--gutter); overflow-wrap: anywhere; }
+  .reader-latest { grid-area: 2 / 1; position: relative; place-self: end center; margin: 8px; color: var(--blue);
+    background: var(--paper); border: 1px solid var(--line); border-radius: 20px; box-shadow: 0 2px 10px #14284a20; }
   .reader-body .workspace { white-space: normal; max-width: 100%; font: inherit; font-size: 13px; }
   .reader-body .actions { flex-wrap: wrap; margin: 0 0 12px; }
   .reader-body textarea { flex-basis: 100%; min-height: 82px; }
@@ -334,8 +337,10 @@
     #usage .quota-reset { font-size: 10px; }
     #usage .quota-label { font-size: 11px; }
   }
-  #session-info .approval-box { background: var(--cream); padding: 12px; border-radius: 10px; }
-  #session-info .approval-box .workspace { flex: 1 0 100%; color: var(--gold); }
+  #session-info .approval-box { margin: 8px var(--gutter) 0; background: var(--cream); padding: 10px; border-radius: 10px;
+    flex-wrap: wrap; align-items: center; justify-content: flex-start; gap: 6px; max-height: 30dvh; overflow: auto; }
+  #session-info .approval-box .workspace { flex: 1 0 100%; max-height: 9dvh; white-space: normal; overflow: auto;
+    overflow-wrap: anywhere; color: var(--gold); font: inherit; font-size: 13px; }
   #session-info .approval-box button { white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
   #session-info .approval-box button:first-of-type { color: white; background: #2858e6; border-color: transparent; }
   .search-bar input::placeholder { color: var(--dim); }
@@ -938,7 +943,7 @@
   }
 
   function sessionBadge(row, code, reachable) {
-    let statusLabel = labels[code] || labels.unknown;
+    let statusLabel = code === 'waiting_approval' && row.question ? '待审批' : labels[code] || labels.unknown;
     if (row.target === 'cage-claude' && reachable) {
       if (row.approvalTimedOut) statusLabel = 'Cage 审批超时';
       else if (code === 'waiting_approval') statusLabel = '待 Cage 网页审批';
@@ -953,6 +958,28 @@
     if (!Number.isFinite(startedAt)) return '';
     const seconds = Math.max(0, Math.floor(((endedAt ?? Date.now()) - startedAt) / 1000));
     return seconds < 60 ? seconds + ' 秒' : Math.floor(seconds / 60) + ' 分 ' + seconds % 60 + ' 秒';
+  }
+
+  function approvalBox(row) {
+    const pending = row.question;
+    const waiting = el('div', 'actions approval-box');
+    const summary = pending?.summary || row.approval?.tool;
+    waiting.append(el('span', 'workspace', '等老板确认' + (summary ? ' · ' + summary : '')));
+    if (pending) for (const option of pending.options) {
+      const choice = button(option.label, async () => {
+        for (const control of waiting.children) control.disabled = true;
+        try {
+          await request('/api/answer', { target: row.target, sessionId: row.sessionId,
+            questionId: pending.id, optionId: option.id });
+        } catch (error) { feedback(error.message); }
+        finally {
+          await refresh();
+          for (const control of waiting.children) control.disabled = false;
+        }
+      });
+      waiting.append(choice);
+    }
+    return waiting;
   }
 
   function appendActivity(node, row, key, pref, code, reader) {
@@ -1030,24 +1057,7 @@
       const values = [model, thinking, Number.isFinite(tokens) && tokens.toLocaleString() + ' Token', stage, elapsedTime(row.runtime)].filter(Boolean);
       if (values.length) node.append(el('p', 'workspace', values.join(' · ')));
     }
-    if (code === 'waiting_approval') {
-      const pending = row.question;
-      const waiting = el('div', 'actions approval-box');
-      waiting.append(el('span', 'workspace', '等老板确认' + (pending?.summary || row.approval?.tool
-        ? ' · ' + (pending?.summary || row.approval.tool) : '')));
-      if (pending) for (const option of pending.options) {
-        const button = el('button', '', option.label);
-        button.type = 'button';
-        button.onclick = async () => {
-          button.disabled = true;
-          try { await request('/api/answer', { target: row.target, sessionId: row.sessionId,
-            questionId: pending.id, optionId: option.id }); await refresh(); }
-          finally { button.disabled = false; }
-        };
-        waiting.append(button);
-      }
-      node.append(waiting);
-    }
+    if (!reader && code === 'waiting_approval') node.append(approvalBox(row));
     for (const job of state.dispatchQueue ?? []) {
       if (job.returnFor || job.target !== row.target || job.sessionId !== row.sessionId) continue;
       const queueRow = el('div', 'actions');
