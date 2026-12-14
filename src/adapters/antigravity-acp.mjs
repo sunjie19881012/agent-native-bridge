@@ -7,6 +7,7 @@ import { workspaceKey } from '../shared/state.mjs';
 import { BridgeError, notSent } from '../shared/errors.mjs';
 import { formatConversation, publicMessage, redact } from '../shared/conversation.mjs';
 import { supportsApproval, workspaceProjects } from '../shared/creation.mjs';
+import { coversRead, readRequest, regularFile } from './antigravity-reads.mjs';
 
 const target = 'win-antigravity';
 const sessionTimeout = { timeoutMs: 60_000 };
@@ -67,7 +68,8 @@ export class AntigravityAcp {
     };
   }
 
-  constructor({ program, catalog, cli, open = openAntigravityAcp, clock = Date.now, timers = globalThis, startTimeoutMs = 60_000 }) {
+  constructor({ program, catalog, cli, open = openAntigravityAcp, clock = Date.now, timers = globalThis, startTimeoutMs = 60_000, checkFile = regularFile }) {
+    this.checkFile = checkFile;
     Object.assign(this, { program, catalog, cli, open, clock, timers, startTimeoutMs });
     this.rows = new Map();
     this.operations = new Set();
@@ -92,6 +94,7 @@ export class AntigravityAcp {
         }
         row.prompt = null;
         row.question = null;
+        row.readGrants = [];
       }
     }).catch(error => { this.client = undefined; throw error; });
     return this.client;
@@ -131,9 +134,11 @@ export class AntigravityAcp {
         .map(option => ({ id: option.optionId, label: redact(String(option.name)).slice(0, 120) }));
       if (options.length) {
         this.started(row);
-        row.question = { id: String(id), nativeId: id, kind: 'approval', options,
-          summary: redact(String(params.toolCall?.title ?? 'Antigravity 工具审批')).slice(0, 200) };
-        row.state = 'waiting_approval';
+        const read = readRequest(params);
+        const queue = row.prompt.approvals ??= [];
+        queue.push({ id: read ? randomUUID() : String(id), nativeId: id, kind: 'approval', options, read,
+          summary: read ? '读取文件 ' + read.file : redact(String(params.toolCall?.title ?? 'Antigravity 工具审批')).slice(0, 200) });
+        if (queue.length === 1) void this.showNext(row, row.prompt);
         return;
       }
     }
@@ -151,7 +156,8 @@ export class AntigravityAcp {
     const pending = publicQuestion(question);
     const disk = row.cli ?? this.cli?.summary(sessionId)?.cli;
     const owned = Boolean(this.client && row.loading);
-    const cli = (disk || row.createdInCli) && { ...disk, connected: owned,
+    const cli = (disk || row.createdInCli || row.readGrants?.length) && { ...disk, connected: owned,
+      ...(row.readGrants?.length && { readGrants: row.readGrants }),
       canContinue: owned && state === 'idle' && !row.prompt && Boolean(workspacePath),
       canStop: owned && Boolean(row.prompt && !row.prompt.finished && !row.prompt.cancelRequested),
       stopping: Boolean(row.prompt?.cancelRequested && !row.prompt.finished) };
@@ -193,15 +199,69 @@ export class AntigravityAcp {
     }
     return publicQuestion(row.question);
   }
+  readGrants(id, workspace) {
+    const row = this.rows.get(id);
+    const key = workspaceKey(target, workspace);
+    return key && key === workspaceKey(target, row?.workspacePath) ? row?.readGrants : undefined;
+  }
+
+  revokeReadGrant({ sessionId, expectedWorkspace, grantId }) {
+    const grants = this.readGrants(sessionId, expectedWorkspace);
+    if (!grants?.some(grant => grant.id === grantId)) return false;
+    this.rows.get(sessionId).readGrants = grants.filter(grant => grant.id !== grantId);
+    return true;
+  }
+
+  async showNext(row, prompt) {
+    const live = () => row.prompt === prompt && !prompt.finished && !prompt.cancelRequested;
+    while (live() && prompt.approvals.length) {
+      const question = prompt.approvals[0];
+      const { read } = question;
+      if (read && await this.checkFile(read.file)) {
+        if (!live()) return;
+        // Check after the filesystem lookup so revocation wins over a slow read.
+        if (row.readGrants?.some(grant => coversRead(grant, read.file))) {
+          try {
+            prompt.client.respond(question.nativeId, { outcome: { outcome: 'selected', optionId: 'allow' } });
+            prompt.approvals.shift();
+            continue;
+          } catch { /* Keep the question visible if the transport fails. */ }
+        }
+        question.options = [
+          { id: 'allow', label: '允许一次' },
+          { id: randomUUID(), scope: 'file', label: '本会话读此文件' },
+          ...(read.directory ? [{ id: randomUUID(), scope: 'directory', label: '本会话读此目录及子目录' }] : []),
+          { id: 'deny', label: '拒绝' }
+        ];
+      }
+      if (!live()) return;
+      row.question = question;
+      row.state = 'waiting_approval';
+      return;
+    }
+  }
+
   async answerQuestion(id, questionId, optionId) {
     const row = this.rows.get(id);
     const pending = row?.question;
-    if (pending?.id !== questionId || !pending.options.some(option => option.id === optionId)) return false;
-    const client = await this.connection();
-    if (row.question !== pending) return false;
-    client.respond(pending.nativeId, { outcome: { outcome: 'selected', optionId } });
+    const prompt = row?.prompt;
+    const option = pending?.options.find(entry => entry.id === optionId);
+    if (!option || pending.id !== questionId || !prompt) return false;
+    if (option.scope && !await this.checkFile(pending.read.file)) {
+      pending.options = pending.options.filter(entry => !entry.scope);
+      return false;
+    }
+    if (row.question !== pending || row.prompt !== prompt || prompt.finished || prompt.cancelRequested
+        || !pending.options.includes(option)) return false;
+    prompt.client.respond(pending.nativeId, { outcome: { outcome: 'selected', optionId: option.scope ? 'allow' : optionId } });
+    if (option.scope) {
+      const grant = { id: randomUUID(), scope: option.scope, path: pending.read[option.scope] };
+      row.readGrants = [...(row.readGrants ?? []).filter(old => !coversRead(grant, old.path)), grant];
+    }
     row.question = null;
     row.state = 'active';
+    prompt.approvals.shift();
+    void this.showNext(row, prompt);
     return true;
   }
 

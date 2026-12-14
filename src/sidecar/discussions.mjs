@@ -48,7 +48,7 @@ function canRecheck(room, member) {
   return ['check', 'review', 'approve'].includes(room.phase) && !room.members.some(row => row.job && !row.joining);
 }
 
-function publicRoom(room, viewer, full = false, approvalFor) {
+function publicRoom(room, viewer, full = false, approvalFor, agy) {
   const owner = !viewer || sameSource(room.owner ?? {}, viewer);
   const member = viewer && room.members.find(row => sameSource(row, viewer));
   if (!owner && (!member || member.joining)) return null;
@@ -62,8 +62,10 @@ function publicRoom(room, viewer, full = false, approvalFor) {
     members: members.map(member => {
       const { id, name, role, target, model, thinking, approvalMode, workspacePath, sessionId, status, error, existing, ready } = member;
       const question = !viewer && approvalFor?.(room, member);
+      const readGrants = !viewer && target === 'win-antigravity' && sessionId && agy?.readGrants?.(sessionId, workspacePath);
       return { id, name, nickname: members.some(other => other !== member && other.target === target) ? name : nicknames[target], role, target, model, thinking, approvalMode, workspacePath, ...(owner && { sessionId }), status, error, existing, ready,
         ...(question && { status: 'waiting_approval', question }),
+        ...(readGrants?.length && { readGrants }),
         joining: member.joining, canRecheck: owner && canRecheck(room, member), recallAvailable: canRecall(member), needsSession: !sessionId };
     }),
     messages: visible };
@@ -787,7 +789,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         return { room: publicRoom(room, viewer) };
       }
       const room = locate(body.roomId);
-      const projection = room && publicRoom(room, viewer, body.full === true, roomApproval);
+      const projection = room && publicRoom(room, viewer, body.full === true, roomApproval, adapters['win-antigravity']);
       if (!projection) throw Object.assign(new Error('讨论不存在或当前会话没有权限'), { status: 404 });
       if (body.action === 'read') {
         if (!viewer && (room.summary || room.hostNote)) {
@@ -880,7 +882,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       } else throw conflict('当前状态不支持这项操作');
       touch(room);
       await persist();
-      return { room: publicRoom(room, viewer, false, roomApproval) };
+      return { room: publicRoom(room, viewer, false, roomApproval, adapters['win-antigravity']) };
     },
     async tick() {
       if (stopped) return;

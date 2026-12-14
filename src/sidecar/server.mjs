@@ -1047,6 +1047,14 @@ export async function startSidecar({
           return answer(400, { error: 'invalid_cli_action', message: '缺少有效的后台会话工作区。' });
         }
         const args = { sessionId: body.sessionId, expectedWorkspace: body.expectedWorkspace };
+        if (body.action === 'revoke-read') {
+          if (!(fromDashboard || relayed)) return answer(403, { error: 'human_answer_required' });
+          if (!isSession(body.grantId) || !adapter.revokeReadGrant?.({ ...args, grantId: body.grantId })) {
+            return answer(409, { error: 'grant_changed', message: '读取授权已变化，请刷新后确认。' });
+          }
+          heartbeat.nudge(target);
+          return answer(200, { ok: true });
+        }
         const current = await adapter.status(args.sessionId);
         if (!current?.cli?.connected) return answer(409, { error: 'antigravity_cli_owner_required', message: '控制权已断开。' });
         const result = body.action === 'stop' && isSession(body.expectedTurnId)
@@ -1125,6 +1133,10 @@ export async function startSidecar({
         const pending = inRoom ? discussions.pendingApproval(body) : await adapter.pendingQuestion?.(sessionId);
         if (!pending || pending.id !== questionId || !pending.options.some(option => option.id === optionId)) {
           return answer(409, { error: 'question_already_changed' });
+        }
+        if (pending.options.some(option => option.id === optionId && option.scope)
+            && (!(fromDashboard || relayed) || url.pathname !== '/api/answer')) {
+          return answer(403, { error: 'human_answer_required' });
         }
         if (url.pathname === '/api/origin-answer') {
           const origin = await verifyOrigin(body.proof);

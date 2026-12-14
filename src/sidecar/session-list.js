@@ -207,7 +207,11 @@ function sessionDetail(item) {
   identity.append(close);
 
   const tabs = el('div', 'reader-tabs');
-  for (const [tab, label] of [['messages', '会话记录'], ['info', '基本信息']]) {
+  const grants = info.readOnly ? [] : row.cli?.readGrants ?? [];
+  const pages = [['messages', '会话记录'], ['info', '基本信息']];
+  if (grants.length) pages.push(['grants', '读取授权 ' + grants.length]);
+  else if (reader.tab === 'grants') reader.tab = 'messages';
+  for (const [tab, label] of pages) {
     tabs.append(button(label, () => {
       if (reader.tab === tab) return;
       reader.tab = tab;
@@ -237,6 +241,22 @@ function sessionDetail(item) {
     if (reader.result) {
       reader.history ??= summaryContent(reader.result, person);
       body.append(reader.history);
+    }
+  } else if (reader.tab === 'grants') {
+    for (const grant of grants) {
+      const line = el('div', 'actions');
+      const scope = grant.scope === 'directory' ? '本会话可读目录及子目录' : '本会话可读文件';
+      const revoke = button('撤销授权', async () => {
+        revoke.disabled = true;
+        try {
+          await request('/api/agy-cli', { action: 'revoke-read', sessionId: row.sessionId,
+            expectedWorkspace: row.workspacePath, grantId: grant.id });
+          feedback('已撤销读取授权');
+        } catch (error) { feedback(error.message); }
+        finally { await refresh(); revoke.disabled = false; }
+      });
+      line.append(el('span', 'workspace', scope + ' · ' + grant.path), revoke);
+      body.append(line);
     }
   } else body.append(readerInfo(item));
   detail.replaceChildren(head, view, footer);

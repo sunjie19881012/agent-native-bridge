@@ -776,6 +776,21 @@ function memberActions(member, value) {
   const heading = node('div', undefined, 'row');
   heading.append(node('strong', displayName(member), 'grow'), chip(roleNames[member.role]), memberBadge(member));
   menu.append(heading);
+  for (const grant of member.readGrants ?? []) {
+    const line = node('div', undefined, 'room-approval');
+    const scope = grant.scope === 'directory' ? '本会话可读目录及子目录' : '本会话可读文件';
+    line.append(node('p', scope + ' · ' + grant.path), button('撤销授权', async () => {
+      menu.hidePopover();
+      try {
+        await api('/api/agy-cli', { action: 'revoke-read', sessionId: member.sessionId,
+          expectedWorkspace: member.workspacePath, grantId: grant.id });
+        status('已撤销读取授权');
+      } catch (error) { status(error.message); }
+      if (refreshing) refreshAfterApproval = true;
+      else await refresh();
+    }));
+    menu.append(line);
+  }
   if (member.question) {
     menu.append(approvalCard(value, member, false));
     return menu;
@@ -1202,8 +1217,11 @@ function renderRoom(value, action) {
   if (!sameRoom) reading = readingDefaults();
   const menu = $('member-menu');
   if (menu.matches(':popover-open')) {
-    const question = data => data?.members.find(member => member.id === menu.dataset.member)?.question;
-    if (!sameRoom || JSON.stringify(question(room)) !== JSON.stringify(question(value))) menu.hidePopover();
+    const permissions = data => {
+      const member = data?.members.find(item => item.id === menu.dataset.member);
+      return JSON.stringify([member?.question, member?.readGrants]);
+    };
+    if (!sameRoom || permissions(room) !== permissions(value)) menu.hidePopover();
   }
   room = value;
   if (!sameRoom) joinDrafts.clear();
