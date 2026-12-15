@@ -25,15 +25,15 @@ export async function openAntigravityAcp(program, onEvent, onClose, start = spaw
   const lines = createInterface({ input: child.stdout });
   lines.on('line', line => { try { rpc.receive(JSON.parse(line)); } catch { /* ignore non-protocol banners */ } });
   let disconnected = false;
-  function dispose() {
+  function dispose(exited = false) {
     if (disconnected) return;
     disconnected = true;
     rpc.disconnect();
-    onClose();
+    onClose(exited);
   }
-  child.on('error', dispose);
-  child.on('exit', dispose);
-  child.stdin.on('error', dispose);
+  child.on('error', () => dispose());
+  child.on('exit', () => dispose(true));
+  child.stdin.on('error', () => dispose());
   const close = () => { child.stdin.end(); child.kill(); dispose(); };
   try {
     const setup = await rpc.request('initialize', { protocolVersion: 1, clientCapabilities: {} });
@@ -79,7 +79,7 @@ export class AntigravityAcp {
   }
 
   async connection() {
-    this.client ??= this.open(this.program, message => this.event(message), () => {
+    this.client ??= this.open(this.program, message => this.event(message), exited => {
       this.client = undefined;
       this.#notificationKeys.clear();
       for (const row of this.rows.values()) {
@@ -87,8 +87,14 @@ export class AntigravityAcp {
         if (row.prompt) {
           const disk = this.cli?.inspect(row.sessionId, { operationId: row.latestTurn.id });
           this.observeDisk(row, row.prompt, disk);
-          if (!row.prompt.finished && disk?.latestTurn?.status !== 'inProgress') {
-            this.finish(row, row.prompt, 'failed', 'antigravity_disconnected');
+          if (!row.prompt.finished) {
+            if (exited === true) {
+              this.finish(row, row.prompt, 'interrupted', 'antigravity_process_exited');
+            } else {
+              row.state = 'unknown';
+              row.latestTurn = { id: row.latestTurn.id, status: 'unknown' };
+              row.runtime = { ...row.runtime, stage: '状态待核实' };
+            }
           }
           this.timers.clearTimeout(row.prompt.timer);
         }
@@ -161,7 +167,10 @@ export class AntigravityAcp {
       canContinue: owned && state === 'idle' && !row.prompt && Boolean(workspacePath),
       canStop: owned && Boolean(row.prompt && !row.prompt.finished && !row.prompt.cancelRequested),
       stopping: Boolean(row.prompt?.cancelRequested && !row.prompt.finished) };
-    return { target, sessionId, workspacePath, title, state, updatedAt, ...(latestTurn && { latestTurn }), ...(cli && { cli }),
+    if (cli && (row.prompt || state !== 'unknown') && cli.runEvidence === 'unverified') delete cli.runEvidence;
+    const exited = latestTurn?.reason === 'antigravity_process_exited';
+    return { target, sessionId, workspacePath, title, state: exited ? 'interrupted' : state, updatedAt,
+      ...(latestTurn && { latestTurn }), ...(cli && { cli }),
       ...(runtime && { runtime }), ...(pending && { question: pending }),
       ...(['pending_start', 'active', 'waiting_approval'].includes(state) && latestTurn && { activeTurnId: latestTurn.id }) };
   }
@@ -175,14 +184,18 @@ export class AntigravityAcp {
   inspectStatus(id, row) {
     if (!row) return undefined;
     if (row.prompt && !row.prompt.finished) {
-      const disk = this.cli?.inspect(id, { operationId: row.latestTurn.id });
+      const disk = this.cli?.inspect(id, { operationId: row.latestTurn.id, owned: true });
       this.observeDisk(row, row.prompt, disk);
     } else if (!row.prompt && this.cli) {
       const persisted = this.cli.summary(id);
       if (persisted) {
-        const disk = this.cli.inspect(id, { operationId: row.latestTurn?.id });
-        const confirmed = ['completed', 'interrupted'].includes(row.latestTurn?.status);
-        if (disk.latestTurn && !confirmed) row = { ...row, cli: persisted.cli, state: persisted.state, latestTurn: disk.latestTurn };
+        const confirmed = ['completed', 'interrupted', 'failed'].includes(row.latestTurn?.status);
+        if (!confirmed) {
+          const disk = this.cli.inspect(id, { operationId: row.latestTurn?.id });
+          const latest = disk.latestTurn;
+          if (latest) row = { ...row, cli: disk.row?.cli ?? persisted.cli,
+            state: latest.status === 'interrupted' ? 'interrupted' : persisted.state, latestTurn: latest };
+        }
       }
     }
     return this.projection(row);
@@ -458,17 +471,17 @@ export class AntigravityAcp {
     row.reply = '';
     row.toolCalls.clear();
     const pending = row.prompt = { client, started: false, finished: false,
-      beforeCount: this.cli?.inspect(row.sessionId).count ?? 0 };
+      beforeCount: this.cli?.inspect(row.sessionId, { owned: true }).count ?? 0 };
     this.watchStart(row, pending, this.startTimeoutMs);
     void client.request('session/prompt', { sessionId: row.sessionId, prompt: [{ type: 'text', text }] }, { timeoutMs: 60 * 60_000 })
       .then(answer => {
-        this.observeDisk(row, pending, this.cli?.inspect(row.sessionId, { operationId: id }));
+        this.observeDisk(row, pending, this.cli?.inspect(row.sessionId, { operationId: id, owned: true }));
         if (answer?.stopReason === 'cancelled') this.finish(row, pending, 'interrupted');
         else if (!pending.started) this.finish(row, pending, 'failed', pending.diskUnverified ? 'antigravity_start_not_verified' : notStarted);
         else this.finish(row, pending, 'completed');
       })
       .catch(error => {
-        this.observeDisk(row, pending, this.cli?.inspect(row.sessionId, { operationId: id }));
+        this.observeDisk(row, pending, this.cli?.inspect(row.sessionId, { operationId: id, owned: true }));
         this.finish(row, pending, 'failed', pending.started ? 'antigravity_prompt_failed'
           : error.code === 'NATIVE_REJECTED' ? 'antigravity_prompt_rejected'
             : pending.diskUnverified ? 'antigravity_start_not_verified' : notStarted);
@@ -492,7 +505,7 @@ export class AntigravityAcp {
   watchStart(row, pending, delay) {
     pending.timer = this.timers.setTimeout(() => {
       if (row.prompt !== pending || pending.finished || pending.started) return;
-      this.observeDisk(row, pending, this.cli?.inspect(row.sessionId, { operationId: row.latestTurn.id }));
+      this.observeDisk(row, pending, this.cli?.inspect(row.sessionId, { operationId: row.latestTurn.id, owned: true }));
       if (pending.started) return;
       if (pending.diskUnverified) {
         row.runtime.stage = '等待核对后台步骤';
@@ -532,7 +545,7 @@ export class AntigravityAcp {
         message: '当前指挥中心没有这条后台会话的 ACP 连接，请由启动该会话的终端中断。' };
     }
     if (!row?.prompt || row.latestTurn?.id !== expectedTurnId) return notSent('target_execution_changed');
-    this.observeDisk(row, row.prompt, this.cli?.inspect(sessionId, { operationId: expectedTurnId }));
+    this.observeDisk(row, row.prompt, this.cli?.inspect(sessionId, { operationId: expectedTurnId, owned: true }));
     if (row.prompt.finished) return notSent('target_execution_changed');
     if (row.prompt.cancelRequested) return { result: 'accepted', sessionId, turnId: expectedTurnId, nativeCancellation: 'requested' };
     const nativeCancellation = this.cancelPrompt(row, row.prompt);
@@ -563,7 +576,7 @@ export class AntigravityAcp {
   async read(sessionId, { limit = 3, maxChars = 12_000, turnId } = {}) {
     const row = this.rows.get(sessionId);
     const descriptor = row ?? this.descriptor(sessionId);
-    const disk = this.cli?.inspect(sessionId, { turnId: turnId ?? row?.latestTurn?.id, read: true });
+    const disk = this.cli?.inspect(sessionId, { turnId: turnId ?? row?.latestTurn?.id, read: true, owned: Boolean(row?.prompt) });
     const native = (row?.messages ?? []).filter(message => !turnId || message.turnId === turnId);
     const matched = disk?.messages ?? [];
     const messages = [...native];

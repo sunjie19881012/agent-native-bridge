@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { publicMessage } from '../shared/conversation.mjs';
 import { cleanPairText } from '../shared/pairing.mjs';
 import { uuidPattern } from '../shared/state.mjs';
+import { cliLiveness } from './antigravity-cli-liveness.mjs';
 
 const target = 'win-antigravity';
 const userStep = 14;
@@ -60,33 +61,40 @@ function readDb(file, read) {
   try { return read(db); } finally { db.close(); }
 }
 
-export function createAntigravityCliStore({ env = process.env, clock = Date.now } = {}) {
+export function createAntigravityCliStore({ env = process.env, clock = Date.now, processInfo } = {}) {
   const root = path.join(env.USERPROFILE || env.HOME || homedir(), '.gemini', 'antigravity-cli');
   const index = path.join(root, 'conversation_summaries.db');
   let next = -Infinity, catalog = new Map();
+  let liveness;
 
   function list() {
     if (clock() < next) return [...catalog.values()];
     next = clock() + 1000;
     if (!existsSync(index)) return [];
     try {
-      const rows = readDb(index, db => db.prepare(`
-        SELECT conversation_id, title, workspace_uris, last_modified_time, step_count,
-          last_user_input_step_index, status, killed
-        FROM conversation_summaries
-        WHERE COALESCE(nesting_depth, 0) = 0 AND COALESCE(parent_conversation_id, '') = ''
-        ORDER BY last_modified_time DESC LIMIT 100
-      `).all());
+      const rows = readDb(index, db => {
+        const hasInputTime = db.prepare('PRAGMA table_info(conversation_summaries)').all().some(c => c.name === 'last_user_input_time');
+        return db.prepare(`
+          SELECT conversation_id, title, workspace_uris, last_modified_time, step_count,
+            last_user_input_step_index, status, killed${hasInputTime ? ', last_user_input_time' : ''}
+          FROM conversation_summaries
+          WHERE COALESCE(nesting_depth, 0) = 0 AND COALESCE(parent_conversation_id, '') = ''
+          ORDER BY last_modified_time DESC LIMIT 100
+        `).all();
+      });
+      liveness = cliLiveness(root, processInfo);
       catalog = new Map(rows.filter(row => uuidPattern.test(row.conversation_id)).map(row => {
         const id = row.conversation_id;
         const updated = Date.parse(row.last_modified_time);
-        const state = row.killed ? 'idle' : row.status === 'CASCADE_RUN_STATUS_RUNNING' ? 'active'
-          : row.status === 'CASCADE_RUN_STATUS_IDLE' ? 'idle' : 'unknown';
+        const running = !row.killed && row.status === 'CASCADE_RUN_STATUS_RUNNING';
+        const state = row.killed || row.status === 'CASCADE_RUN_STATUS_IDLE' ? 'idle' : 'unknown';
         return [id, { target, sessionId: id, workspacePath: workspace(row.workspace_uris),
           title: cleanPairText(row.title, 160) || 'Antigravity 会话',
           state, updatedAt: Number.isFinite(updated) ? new Date(updated).toISOString() : null,
           inputIndex: row.last_user_input_step_index, killed: row.killed === 1,
-          cli: { stepCount: row.step_count, directory: path.join(root, 'brain', id, '.system_generated', 'steps') } }];
+          inputTime: row.last_user_input_time,
+          cli: { stepCount: row.step_count, ...(running && { runEvidence: 'unverified' }),
+            directory: path.join(root, 'brain', id, '.system_generated', 'steps') } }];
       }));
     } catch { /* A busy or older index cannot overwrite a previously observed state. */ }
     return [...catalog.values()];
@@ -94,11 +102,11 @@ export function createAntigravityCliStore({ env = process.env, clock = Date.now 
 
   function summary(id) {
     list();
-    const { inputIndex, killed, ...row } = catalog.get(id) ?? {};
+    const { inputIndex, inputTime, killed, ...row } = catalog.get(id) ?? {};
     return row.sessionId ? row : undefined;
   }
 
-  function inspect(id, { operationId, turnId, read = false } = {}) {
+  function inspect(id, { operationId, turnId, read = false, owned = false } = {}) {
     if (!uuidPattern.test(id)) return { evidence: 'missing' };
     list();
     const indexed = catalog.get(id);
@@ -124,12 +132,25 @@ export function createAntigravityCliStore({ env = process.env, clock = Date.now 
         const generated = Boolean(db.prepare('SELECT 1 FROM steps WHERE idx > ? AND idx < ? LIMIT 1').get(prompt.idx, end));
         const progressed = Boolean(db.prepare('SELECT 1 FROM steps WHERE idx > ? AND idx < ? AND step_type NOT IN (?,101) LIMIT 1')
           .get(prompt.idx, end, userStep));
-        const active = prompt === prompts[0] && indexed?.state === 'active';
+        const current = prompt === prompts[0];
+        const sameInput = indexed?.inputIndex === -1 || indexed?.inputIndex === prompt.idx;
         const settled = indexed?.state === 'idle' && indexed.cli.stepCount === count
-          && (indexed.inputIndex === prompt.idx || indexed.inputIndex === -1);
-        const status = active ? 'inProgress'
-          : prompt !== prompts[0] ? 'completed' : indexed?.killed ? 'interrupted'
-            : settled && progressed ? 'completed' : undefined;
+          && sameInput;
+        let status;
+        if (!current) status = 'completed';
+        else if (indexed?.killed) status = 'interrupted';
+        else if (settled && progressed) status = 'completed';
+        else if (indexed?.cli.runEvidence) {
+          evidence.row.cli = { ...indexed.cli };
+          if (owned) {
+            delete evidence.row.cli.runEvidence;
+            status = 'inProgress';
+          } else {
+            const reason = sameInput ? liveness(id, indexed.inputTime, Date.parse(indexed.updatedAt)) : 'unverified';
+            evidence.row.cli.runEvidence = reason;
+            status = reason === 'unverified' ? 'unknown' : 'interrupted';
+          }
+        }
         const result = { ...evidence, matched: true, generated, progressed, latestTurn: status && { id: prompt.id, status } };
         if (!read) return result;
         const tail = db.prepare('SELECT idx, step_type, status FROM steps WHERE idx >= ? AND idx < ? ORDER BY idx DESC LIMIT 20')

@@ -423,6 +423,7 @@
   const labels = {
     waiting_approval: '等待原窗口审批', pending_start: '等待开始', active: '运行中', completed: '已完成', failed: '失败',
     idle: '空闲', unloaded: '未加载', offline: '离线', paused: '暂停', unknown: '待确认', interrupted: '已中断',
+    unverified: '状态待核实',
     connecting: '连接中', sync_failed: '同步失败', locked: '待解锁', unsynced: '待同步'
   };
   const byId = id => document.getElementById(id);
@@ -987,6 +988,9 @@
       const cli = el('div', 'actions');
       const stepCount = Math.max((reader?.result ?? summaries.get(key))?.cli?.stepCount ?? 0, row.cli.stepCount ?? 0);
       cli.append(el('span', 'workspace', '后台 CLI 会话' + (stepCount ? ' · ' + stepCount + ' 步' : '')));
+      const reason = { reboot: '电脑重启前的任务已中断', exited: '执行进程已退出',
+        unverified: '尚未确认本轮是否仍在执行，请先核实再派单' }[row.cli.runEvidence];
+      if (reason) cli.append(el('span', 'muted', reason));
       if (!row.cli.connected) cli.append(el('span', 'muted', '控制权已断开'));
       if (row.cli.stopping) cli.append(el('span', 'muted', '等待中断确认'));
       if (!reader) cli.append(button('打开记录', () => toggleSummary(row, key)));
@@ -1377,6 +1381,8 @@
   function cardState(row, reachable, isMonitored) {
     if (!reachable) return connectionState(state?.targets?.[row.target]);
     if (['active', 'waiting_approval'].includes(row.state)) return row.state;
+    if (row.cli && row.state === 'unknown') return 'unverified';
+    if (row.state === 'interrupted') return 'interrupted';
     if (!isMonitored && !row.outcome && row.state === 'unknown') return 'unloaded';
     return row.outcome || row.state;
   }
@@ -1386,6 +1392,7 @@
   }
 
   function hasNewReply(row, code, now = Date.now()) {
+    if (row.cli?.runEvidence) return false;
     return ['completed', 'failed', 'interrupted'].includes(code) && freshReply(row.unread, now);
   }
 

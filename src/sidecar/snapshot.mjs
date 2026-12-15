@@ -76,7 +76,7 @@ function mergeSession(prior, { dispatchMatches, recentTurns, ...current }, now, 
   const priorTurn = prior?.latestTurn?.id ?? prior?.activeTurnId;
   const tracked = track && latest && (track.turnId ? latest.id === track.turnId : latest.id !== track.beforeTurnId);
   const finished = !isBusy && !prior?.approvalTimedOut && terminal.has(latest?.status)
-    && (tracked || (busy(prior?.state) && (!priorTurn || priorTurn === latest.id)));
+    && (tracked || (!current.cli?.runEvidence && busy(prior?.state) && (!priorTurn || priorTurn === latest.id)));
   const outcome = finished ? latest.status : isBusy ? null : prior?.outcome ?? null;
   const next = { ...current, outcome, outcomeAt: finished ? now : isBusy ? null : prior?.outcomeAt ?? null,
     unread: prior?.unread ?? null,

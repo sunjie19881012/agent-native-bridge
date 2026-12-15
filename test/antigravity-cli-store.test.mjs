@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, utimesSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -7,6 +7,8 @@ import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { AntigravityAcp } from '../src/adapters/antigravity-acp.mjs';
 import { createAntigravityCliStore } from '../src/adapters/antigravity-cli-store.mjs';
+import { cliLiveness } from '../src/adapters/antigravity-cli-liveness.mjs';
+import { applySamples, initialSnapshot } from '../src/sidecar/snapshot.mjs';
 
 function field(number, value) {
   const data = Buffer.from(value);
@@ -14,7 +16,7 @@ function field(number, value) {
   return Buffer.concat([Buffer.from(tag < 128 ? [tag, data.length] : [tag % 128 + 128, tag >> 7, data.length]), data]);
 }
 
-test('CLI records expose steps and public answers without exposing internal payloads', async () => {
+function fixture() {
   const id = '8623d791-a8b7-421d-86a8-c39a10fd6919';
   const home = mkdtempSync(path.join(os.tmpdir(), 'bridge-cli-fixture-'));
   const root = path.join(home, '.gemini', 'antigravity-cli');
@@ -32,12 +34,19 @@ test('CLI records expose steps and public answers without exposing internal payl
   step.run(1, 132, Buffer.from('private tool output'));
   step.run(2, 15, field(20, Buffer.concat([field(1, 'private context'), field(8, 'Public answer')])));
   db.close();
+  return { home, id, index, root, workspace };
+}
+
+test('CLI records expose steps and public answers without exposing internal payloads', async () => {
+  const { home, id, index, workspace } = fixture();
   let time = 1000;
   const cli = createAntigravityCliStore({ env: { USERPROFILE: home }, clock: () => time });
   const adapter = new AntigravityAcp({ catalog: () => null, cli,
     open() { assert.fail('Reading or rejecting an unowned cancellation must not launch ACP'); } });
   const status = await adapter.status(id);
-  assert.equal(status.latestTurn.status, 'inProgress');
+  assert.equal(status.latestTurn.status, 'unknown');
+  assert.equal(status.cli.runEvidence, 'unverified');
+  assert.equal(cli.inspect(id, { owned: true }).latestTurn.status, 'inProgress');
   assert.equal((await adapter.interrupt({ sessionId: id, expectedWorkspace: workspace,
     expectedTurnId: 'fixture-operation' })).reason, 'antigravity_cli_owner_required');
   const read = await adapter.read(id);
@@ -56,6 +65,87 @@ test('CLI records expose steps and public answers without exposing internal payl
   index.close();
   time += 2000;
   assert.deepEqual((await adapter.status(id)).latestTurn, { id: 'fixture-operation', status: 'completed' });
+});
+
+test('stale RUNNING before reboot corrects the dashboard without faking a new reply', async () => {
+  const { home, id, index, root } = fixture();
+  index.close();
+  const boot = Date.parse('2026-12-15T02:17:19Z');
+  const file = path.join(root, 'conversations', id + '.db');
+  const before = new Date(boot - 120_000);
+  utimesSync(file, before, before);
+  const after = new Date(boot + 10_000);
+  writeFileSync(file + '-wal', '');
+  utimesSync(file + '-wal', after, after);
+  const cli = createAntigravityCliStore({ env: { USERPROFILE: home }, processInfo: { boot } });
+  const adapter = new AntigravityAcp({ catalog: () => null, cli });
+  const sample = await adapter.heartbeat();
+  const [row] = sample.sessions;
+  assert.equal(row.state, 'interrupted');
+  assert.equal(row.cli.runEvidence, 'reboot');
+  assert.equal(row.activeTurnId, undefined);
+  assert.equal((await adapter.status(id)).latestTurn.status, 'interrupted');
+  const prev = initialSnapshot(undefined, [row.target]);
+  const prior = { ...row, state: 'active', latestTurn: { id: row.latestTurn.id, status: 'inProgress' } };
+  prev.targets[row.target].sessions = [prior];
+  const sampleAgain = () => applySamples(prev, [[row.target, sample]], Date.now());
+  assert.deepEqual(sampleAgain().transitions, []);
+  prior.tracking = { turnId: row.latestTurn.id, acceptedAt: Date.now() };
+  assert.equal(sampleAgain().transitions[0].kind, 'interrupted');
+  utimesSync(file, after, after);
+  assert.equal((await adapter.status(id)).state, 'unknown');
+  utimesSync(file, before, before);
+  writeFileSync(file + '-wal', 'new WAL data');
+  utimesSync(file + '-wal', after, after);
+  assert.equal(cliLiveness(root, { boot })(id, null, before.getTime()), 'unverified');
+});
+
+test('only a missing process matched to the same session and input proves an exit', async () => {
+  const { home, id, index, root } = fixture();
+  index.exec("ALTER TABLE conversation_summaries ADD COLUMN last_user_input_time");
+  index.exec("UPDATE conversation_summaries SET last_modified_time='2026-12-15T02:09:00', last_user_input_time='2026-12-15T02:08:34.887'");
+  index.close();
+  mkdirSync(path.join(root, 'log'));
+  const log = path.join(root, 'log', 'acp-server-20261215_020821-59432.log');
+  const entry = 'I1215 02:08:34.880843     433 server.go:2094] Sending user message to conversation ' + id + ' (items=1)\n';
+  writeFileSync(log, entry.replace('08:34', '08:10') + entry.replace(id, 'a'.repeat(36)));
+  let time = 0, alive;
+  const cli = createAntigravityCliStore({ env: { USERPROFILE: home }, clock: () => time,
+    processInfo: { boot: 0, exists(pid) { assert.equal(pid, 59432); return alive; } } });
+  const adapter = new AntigravityAcp({ catalog: () => null, cli });
+  alive = false;
+  assert.equal((await adapter.status(id)).state, 'unknown');
+  writeFileSync(log, entry);
+  time += 2000;
+  const row = await adapter.status(id);
+  assert.equal(row.cli.runEvidence, 'exited');
+  assert.equal(row.latestTurn.status, 'interrupted');
+  for (alive of [true, undefined]) assert.equal((await adapter.status(id)).state, 'unknown');
+});
+
+test('a broken control connection differs from a confirmed child exit during approval', async () => {
+  for (const exited of [false, true]) {
+    let events, disconnect;
+    const adapter = new AntigravityAcp({ catalog: () => null, open: async (_, onEvent, onClose) => {
+      events = onEvent;
+      disconnect = onClose;
+      return { request(method) {
+        if (method === 'session/new') return Promise.resolve({ sessionId: 'fixture' });
+        return new Promise(() => {});
+      } };
+    } });
+    const { sessionId } = await adapter.create({ workspacePath: 'E:/fixture', title: 'test', prompt: 'Question' });
+    events({ id: 1, method: 'session/request_permission', params: { sessionId, toolCall: { title: 'test' },
+      options: [{ name: 'Allow', optionId: 'allow', kind: 'allow_once' }] } });
+    assert.equal((await adapter.status(sessionId)).state, 'waiting_approval');
+    disconnect(exited);
+    const after = await adapter.status(sessionId);
+    assert.equal(after.state, exited ? 'interrupted' : 'unknown');
+    assert.equal(after.latestTurn.status, exited ? 'interrupted' : 'unknown');
+    assert.equal(after.activeTurnId, undefined);
+    assert.equal(after.question, undefined);
+    assert.equal(after.cli.connected, false);
+  }
 });
 
 test('disk progress prevents a false timeout and native cancellation confirms the stop', async () => {
