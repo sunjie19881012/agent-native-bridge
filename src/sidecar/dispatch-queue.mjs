@@ -96,7 +96,8 @@ export function createDispatchQueue({ previous, save, deliver, accepted, deliver
       if (jobs.filter(row => ['queued', 'sending', 'accepted'].includes(row.status)).length >= 250) {
         return { result: 'not_sent', reason: 'dispatch_queue_full' };
       }
-      const job = { target, sessionId: input.sessionId, operationId: input.operationId, signature, input, source, notice, status: 'queued' };
+      const job = { target, sessionId: input.sessionId, operationId: input.operationId, signature, input, source, notice,
+        ...(notice?.roomId && Number.isSafeInteger(recallAttempt) && { recallAttempt }), status: 'queued' };
       const wait = jobs.some(row => belongs(row, job) && ['queued', 'sending', 'accepted'].includes(row.status));
       jobs.push(job);
       await persist();

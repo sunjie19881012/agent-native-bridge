@@ -211,7 +211,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     member.ready = null;
     if (!member.joining && room.phase !== 'discussion') room.phase = 'check';
     prepare(room, member, 'ready');
-    // 仅这次用户要求的重报可以切换已有会话，后续轮次沿用原生设置。
+    // AGY 重载会话时可能恢复默认审批模式，后续轮次需核对已确认的设置。
     if (approvalMode) member.job.approvalMode = approvalMode;
   }
 
@@ -287,7 +287,22 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     member.job = { ...job, verifyOnly, stage: member.sessionId ? 'recover' : 'ready', deadline: clock() + resultDeadlineMs, missingAnswer: 0, offline: 0, readFailures: 0,
       recallAttempt: (job.recallAttempt ?? 0) + 1 };
     member.status = 'thinking';
+    if (!verifyOnly && member.target === 'win-antigravity') member.error = null;
     return true;
+  }
+
+  // Only a new AGY attempt may change the original prompt. Include directed
+  // corrections without leaking other reviewers' independent first-round answers.
+  function restoreAgyTask(room, member, job) {
+    if (member.target !== 'win-antigravity') return;
+    job.approvalMode ??= member.approvalMode ?? member.ready?.approvalMode;
+    if (!['initial', 'followup', 'join'].includes(job.kind)) return;
+    const notes = room.messages.filter(row => row.sequence > job.through && row.to?.includes(member.id)
+      && (row.author === 'owner' || row.author === host(room).id));
+    if (!notes.length) return;
+    const extra = notes.map(row => renderRow(room, member, row, row.content)).join('\n').slice(-8000);
+    job.prompt = job.prompt.slice(0, 121000 - extra.length) + '\n\n召回时补充的要求：\n' + extra;
+    job.through = notes.at(-1).sequence;
   }
 
   function roster(room) {
@@ -368,6 +383,17 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
   async function runMember(room, member) {
     const job = member.job;
     if (!job || active.has(member) || stopped) return;
+    if (roomApproval(room, member)) {
+      if (job.approvalSince == null) {
+        job.approvalSince = clock();
+        await persist();
+      }
+      return;
+    }
+    if (job.approvalSince != null) {
+      job.deadline = (job.deadline ?? clock() + resultDeadlineMs) + Math.max(0, clock() - job.approvalSince);
+      delete job.approvalSince;
+    }
     if (clock() >= (job.deadline ?? Infinity)) {
       if (job.stage === 'queue') await cancelDispatch?.(job.operationId);
       fail(member, '未取得本轮回执，请在原会话核对');
@@ -441,6 +467,11 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       job.offline = 0;
       const latest = session.latestTurn;
       const latestStatus = latest?.status ?? latest?.state;
+      if (member.target === 'win-antigravity' && session.state === 'unknown' && session.cli) {
+        fail(member, '原会话执行状态待核实，请先核对再召回', { ...job, reported: true });
+        await persist();
+        return;
+      }
       if (liveStates.includes(session.state) && (!job.turnId || job.turnId === latest?.id)) return;
       if (job.stage !== 'recover' && !latest?.id) {
         if ((job.missingAnswer = (job.missingAnswer ?? 0) + 1) >= 3) {
@@ -479,6 +510,19 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       } else if (job.stage === 'recover' && job.verifyOnly) {
         fail(member, member.error, job);
       } else if (job.stage === 'recover') {
+        if (member.target === 'win-antigravity') {
+          if (!job.confirmedNotSent && (!turn || turn !== latest?.id || !doneStates.includes(latestStatus))) {
+            fail(member, '原会话执行状态待核实，请先核对再召回', job);
+            await persist();
+            return;
+          }
+          // A repeated marker would match the failed turn's old tool steps.
+          job.resumeAfter = turn;
+          job.operationId = op();
+          delete job.opMarker;
+          delete job.turnId;
+          restoreAgyTask(room, member, job);
+        }
         job.stage = 'ready';
         job.retryDelivery = true;
       } else if ((job.missingAnswer = (job.missingAnswer ?? 0) + 1) >= 3 || doneStates.includes(latestStatus) && latestStatus !== 'completed') {
@@ -497,6 +541,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
 
   function prepare(room, member, kind) {
     const job = { kind, role: member.role, stage: 'ready', round: kind.startsWith('ready') ? 0 : room.round, through: room.sequence, operationId: op(), deadline: clock() + resultDeadlineMs };
+    if (member.target === 'win-antigravity') job.approvalMode = member.approvalMode ?? member.ready?.approvalMode;
     const prompt = promptFor(room, member, job);
     job.prompt = member.target === 'cage-claude' ? prompt : prompt.slice(0, 121_000);
     if (kind === 'ready' && !member.joining && room.phase === 'discussion') {
@@ -513,8 +558,9 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         for (const member of room.members) {
           const lost = member.lostJob;
           if (!lost || member.job || member.role === 'host' || !member.sessionId) continue;
-          if (!lost.recallAttempt && recall(member)) {
-            if (!member.job.verifyOnly) append(room, 'system', '@' + member.name + ' 暂未回应，已自动召回一次。', [],
+          if (!lost.recallAttempt && !lost.reported && recall(member)) {
+            const notice = member.target === 'win-antigravity' ? ' 暂未回应，正在核对原会话。' : ' 暂未回应，已自动召回一次。';
+            if (!member.job.verifyOnly) append(room, 'system', '@' + member.name + notice, [],
               { event: false, round: lost.round, kind: 'recall' });
             await persist();
           } else if (!lost.reported && lost.recallAttempt) {
@@ -853,6 +899,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         member.status = 'thinking';
         member.job = { kind: job.kind, role: job.role, prompt: job.prompt, stage: 'ready', round: job.round, through: job.through, replacing: true,
           deadline: clock() + resultDeadlineMs, operationId: op() };
+        restoreAgyTask(room, member, member.job);
       } else if (body.action === 'post') {
         const sender = room.members.find(member => sameSource(member, viewer));
         const author = sender?.role === 'host' ? sender.id : canManage(room, viewer) ? 'owner' : sender.id;

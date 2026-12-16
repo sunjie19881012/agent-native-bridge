@@ -39,11 +39,28 @@ export function nativeRpc(send, timeoutMs, onEvent = () => {}) {
       if (closed) return Promise.reject(new BridgeError('NATIVE_DISCONNECTED', '原生连接已断开。'));
       const id = ++sequence;
       return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-          pending.delete(id);
-          reject(new BridgeError('NATIVE_TIMEOUT', '等待原生接口回执超时。'));
-        }, options?.timeoutMs ?? timeoutMs);
-        pending.set(id, { timer, resolve, reject });
+        const request = { resolve, reject };
+        pending.set(id, request);
+        let remaining = options?.timeoutMs ?? timeoutMs;
+        let started;
+        const resume = () => {
+          if (!pending.has(id) || request.timer != null) return;
+          started = Date.now();
+          request.timer = setTimeout(() => {
+            pending.delete(id);
+            reject(new BridgeError('NATIVE_TIMEOUT', '等待原生接口回执超时。'));
+          }, remaining);
+        };
+        resume();
+        options?.onTimeoutControl?.({
+          pause() {
+            if (!pending.has(id) || request.timer == null) return;
+            clearTimeout(request.timer);
+            request.timer = null;
+            remaining = Math.max(0, remaining - Math.max(0, Date.now() - started));
+          },
+          resume
+        });
         try {
           send({ jsonrpc: '2.0', id, method, params }, error => { if (error) disconnect(); });
         } catch {

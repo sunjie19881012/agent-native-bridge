@@ -9,6 +9,27 @@ import { AntigravityAcp } from '../src/adapters/antigravity-acp.mjs';
 import { createAntigravityCliStore } from '../src/adapters/antigravity-cli-store.mjs';
 import { cliLiveness } from '../src/adapters/antigravity-cli-liveness.mjs';
 import { applySamples, initialSnapshot } from '../src/sidecar/snapshot.mjs';
+import { nativeRpc } from '../src/shared/rpc.mjs';
+
+test('approval pauses only its own request and resumes the remaining execution budget', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const rpc = nativeRpc(() => {}, 1000);
+  let control;
+  const prompt = rpc.request('session/prompt', {}, { onTimeoutControl(c) { control = c; } });
+  t.mock.timers.tick(400);
+  control.pause();
+  const unrelated = rpc.request('session/load', {});
+  t.mock.timers.tick(7200000);
+  await assert.rejects(unrelated, { code: 'NATIVE_TIMEOUT' });
+  control.resume();
+  t.mock.timers.tick(599);
+  let settled = false;
+  const result = assert.rejects(prompt, { code: 'NATIVE_TIMEOUT' }).then(() => { settled = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(settled, false);
+  t.mock.timers.tick(1);
+  await result;
+});
 
 function field(number, value) {
   const data = Buffer.from(value);

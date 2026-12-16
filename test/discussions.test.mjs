@@ -9,6 +9,7 @@ import { preflightFailure, BridgeError } from '../src/shared/errors.mjs';
 import { createDiscussions, mentionedMembers } from '../src/sidecar/discussions.mjs';
 import { startSidecar } from '../src/sidecar/server.mjs';
 import { AntigravityAcp } from '../src/adapters/antigravity-acp.mjs';
+import { nativeRpc } from '../src/shared/rpc.mjs';
 
 const local = 'C:\\discussion-fixture';
 const shared = '/home/fixture/work';
@@ -63,6 +64,89 @@ function fixture(roster = members) {
   adapters['101-codex'] = adapters['win-dsh'];
   return { adapters, finish, calls, sessions };
 }
+
+test('吉米尼连续审批跨过一小时和讨论室期限，仍能在原轮次审批并收录一次回复', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const target = 'win-antigravity';
+  const { room, options } = discussionAtRound(1, [members[0], { target, name: '吉米尼', role: 'participant', workspacePath: local }]);
+  const member = room.members[1];
+  const { sessionId } = member;
+  const turnId = 'e8-wait';
+  const hour = 3600_000;
+  member.job = { kind: 'initial', round: 1, stage: 'observe', operationId: turnId, turnId, through: 9, deadline: 24 * hour };
+  let rpc, promptId;
+  const approved = [];
+  const adapter = options.adapters[target] = new AntigravityAcp({ catalog: () => null, open: async (_, event) => {
+    rpc = nativeRpc(message => {
+      if (message.method === 'session/new') rpc.receive({ id: message.id, result: { sessionId } });
+      if (message.method === 'session/prompt') promptId = message.id;
+    }, 12000, event);
+    return { ...rpc, respond: id => approved.push(id) };
+  } });
+  const engine = createDiscussions({ ...options, previous: { rooms: [room] }, clock: () => Date.now() });
+  await adapter.create({ workspacePath: local, operationId: turnId, prompt: '检查' });
+  const question = id => rpc.receive({ method: 'session/request_permission', id, params: {
+    sessionId, toolCall: { title: 'File fixture.md' }, options: [{ optionId: 'yes', name: 'Allow' }]
+  } });
+  question(17);
+  question(18);
+  const tick = async hours => {
+    t.mock.timers.tick(hours * hour);
+    await new Promise(resolve => setImmediate(resolve));
+    await engine.tick();
+    return (await engine.action({ action: 'read', roomId: room.id })).room.members[1];
+  };
+  assert.equal((await tick(0)).status, 'waiting_approval');
+  assert.equal((await tick(3)).question.id, '17');
+  assert.deepEqual(approved, []);
+  assert.equal(await adapter.answerQuestion(sessionId, '17', 'yes'), true);
+  assert.equal((await tick(25)).question.id, '18');
+  assert.equal(await adapter.answerQuestion(sessionId, '18', 'yes'), true);
+  assert.deepEqual(approved, [17, 18]);
+  rpc.receive({ method: 'session/update', params: { sessionId, update: {
+    sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '继续完成审稿' }
+  } } });
+  rpc.receive({ id: promptId, result: { stopReason: 'end_turn' } });
+  assert.equal((await tick(0)).status, 'replied');
+  assert.deepEqual(room.messages.map(row => row.content), ['继续完成审稿']);
+  assert.equal(member.lostJob, null);
+});
+
+test('吉米尼原轮已中断，点名补充后以新编号在原会话恢复 Auto，旧步骤不算新进展', async () => {
+  const target = 'win-antigravity';
+  const { room, options } = discussionAtRound(1, [members[0], { target, name: '吉米尼', role: 'participant', workspacePath: local }]);
+  const member = room.members[1];
+  const { sessionId } = member;
+  member.ready = { approvalMode: 'auto' };
+  member.lostJob = { kind: 'initial', through: 9, round: 1, operationId: 'old', turnId: 'old', prompt: '原任务', recallAttempt: 2, reported: true };
+  member.status = 'unanswered';
+  const calls = [];
+  const summary = () => ({ target, sessionId, state: 'unknown', workspacePath: local, cli: { runEvidence: 'unverified' } });
+  const cli = { summary, inspect: (_, { operationId } = {}) => ({
+    matched: !operationId || operationId === 'old', progressed: true, count: 14, row: summary(),
+    latestTurn: { id: 'old', status: 'interrupted' }
+  }) };
+  const mode = currentValue => ({ configOptions: [{ id: 'mode', type: 'select', currentValue, options: [{ value: 'auto' }] }] });
+  const adapter = options.adapters[target] = new AntigravityAcp({ catalog: () => null, cli, open: async () => ({
+    load: true, async request(method, input) {
+      calls.push([method, input]);
+      if (method === 'session/load') return mode('default');
+      if (method === 'session/set_config_option') return mode(input.value);
+      return new Promise(() => {});
+    }
+  }) });
+  const engine = createDiscussions({ ...options, previous: { rooms: [room] },
+    dispatch: (m, job) => adapter.send({ sessionId: m.sessionId, expectedWorkspace: local, ...job, recall: true }) });
+  await engine.action({ action: 'post', roomId: room.id, message: '@吉米尼 继续审稿，重点核对第四章' });
+  await engine.tick();
+  await engine.tick();
+  assert.deepEqual(calls.map(([method]) => method), ['session/load', 'session/set_config_option', 'session/prompt']);
+  assert.equal(calls[1][1].value, 'auto');
+  assert.equal(calls[2][1].sessionId, sessionId);
+  assert.match(calls[2][1].prompt[0].text, /原任务[\s\S]*重点核对第四章/);
+  assert.notEqual(member.job.turnId, 'old');
+  assert.equal((await adapter.status(sessionId)).state, 'pending_start');
+});
 
 test('讨论室只给看板显示本轮 ACP 审批，拒绝过期选项，处理后原轮次收录回复', async t => {
   const target = 'win-antigravity';

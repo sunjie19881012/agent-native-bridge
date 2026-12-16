@@ -258,7 +258,8 @@ export async function startSidecar({
         }
       }
       const send = job.notice.roomId && typeof adapter.sendDiscussion === 'function' ? adapter.sendDiscussion : adapter.send;
-      const result = await send.call(adapter, { ...job.input, ...(job.recallAttempt && { recall: true }), ...(git.summary && {
+      const result = await send.call(adapter, { ...job.input, ...(job.recallAttempt && { recall: true }),
+        ...(job.notice.resumeAfter && { resumeAfter: job.notice.resumeAfter }), ...(git.summary && {
         prompt: job.input.prompt.slice(0, 124_000) + '\n\n[接续时的本地 Git 摘要]\n' + git.summary
       }) });
       if (result?.result === 'accepted' && git.head) job.notice.dispatchGitHead = git.head;
@@ -276,7 +277,7 @@ export async function startSidecar({
     cancelDispatch: operationId => dispatchQueue.edit(operationId, 'cancel'),
     dispatch: (member, job, roomId) => enqueueDiscussion(member.target === 'cage-claude' ? { ...member, model: undefined, thinking: undefined }
       : { ...member, approvalMode: job.approvalMode },
-      job.prompt, job.operationId, { roomId, existingModerator: member.existing === true, deadline: job.deadline },
+      job.prompt, job.operationId, { roomId, existingModerator: member.existing === true, deadline: job.deadline, resumeAfter: job.resumeAfter },
       null, job.retryDelivery ? job.recallAttempt : undefined)
   });
 

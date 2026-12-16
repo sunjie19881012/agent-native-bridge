@@ -135,7 +135,7 @@ export class AntigravityAcp {
       return;
     }
     if (id == null) return;
-    if (method === 'session/request_permission' && row?.prompt && !row.prompt.finished) {
+    if (method === 'session/request_permission' && row?.prompt && !row.prompt.finished && !row.prompt.cancelRequested) {
       const options = (params.options ?? []).filter(option => typeof option.optionId === 'string')
         .map(option => ({ id: option.optionId, label: redact(String(option.name)).slice(0, 120) }));
       if (options.length) {
@@ -144,7 +144,10 @@ export class AntigravityAcp {
         const queue = row.prompt.approvals ??= [];
         queue.push({ id: read ? randomUUID() : String(id), nativeId: id, kind: 'approval', options, read,
           summary: read ? '读取文件 ' + read.file : redact(String(params.toolCall?.title ?? 'Antigravity 工具审批')).slice(0, 200) });
-        if (queue.length === 1) void this.showNext(row, row.prompt);
+        if (queue.length === 1) {
+          row.prompt.timeoutControl?.pause();
+          void this.showNext(row, row.prompt);
+        }
         return;
       }
     }
@@ -252,6 +255,7 @@ export class AntigravityAcp {
       row.state = 'waiting_approval';
       return;
     }
+    if (live()) prompt.timeoutControl?.resume();
   }
 
   async answerQuestion(id, questionId, optionId) {
@@ -414,14 +418,21 @@ export class AntigravityAcp {
     return this.send({ sessionId, expectedWorkspace, prompt, operationId: randomUUID(), mode: 'queue' });
   }
 
-  async send({ sessionId, expectedWorkspace, prompt, operationId, mode, model, thinking, approvalMode, recall }) {
+  async send({ sessionId, expectedWorkspace, prompt, operationId, mode, model, thinking, approvalMode, recall, resumeAfter }) {
     const existing = this.rows.get(sessionId);
     const descriptor = existing ?? this.descriptor(sessionId);
     const workspace = workspaceKey(target, expectedWorkspace);
     if (!workspace || workspace !== workspaceKey(target, descriptor?.workspacePath)) return notSent('session_identity_mismatch');
     if (existing?.prompt?.finished) return notSent('antigravity_previous_turn_unconfirmed');
-    if (['pending_start', 'active', 'waiting_approval'].includes(descriptor.state)) return notSent('queue_waiting_for_idle');
-    if (descriptor.state !== 'idle' || mode === 'steer') return notSent('state_changed_before_send');
+    if (mode === 'steer') return notSent('state_changed_before_send');
+    if (recall && resumeAfter) {
+      const previous = this.inspectStatus(sessionId, descriptor);
+      if (previous.latestTurn?.id !== resumeAfter || !['failed', 'interrupted', 'completed'].includes(previous.latestTurn.status)
+          || !['idle', 'interrupted'].includes(previous.state)) return notSent('target_execution_changed');
+    } else {
+      if (['pending_start', 'active', 'waiting_approval'].includes(descriptor.state)) return notSent('queue_waiting_for_idle');
+      if (descriptor.state !== 'idle') return notSent('state_changed_before_send');
+    }
     if (this.operations.has(operationId)) {
       if (!recall || existing?.latestTurn?.id !== operationId
           || existing.messages.some(message => message.turnId === operationId && message.phase === 'final_answer')
@@ -473,7 +484,10 @@ export class AntigravityAcp {
     const pending = row.prompt = { client, started: false, finished: false,
       beforeCount: this.cli?.inspect(row.sessionId, { owned: true }).count ?? 0 };
     this.watchStart(row, pending, this.startTimeoutMs);
-    void client.request('session/prompt', { sessionId: row.sessionId, prompt: [{ type: 'text', text }] }, { timeoutMs: 60 * 60_000 })
+    void client.request('session/prompt', { sessionId: row.sessionId, prompt: [{ type: 'text', text }] }, {
+      timeoutMs: 60 * 60_000,
+      onTimeoutControl(control) { pending.timeoutControl = control; }
+    })
       .then(answer => {
         this.observeDisk(row, pending, this.cli?.inspect(row.sessionId, { operationId: id, owned: true }));
         if (answer?.stopReason === 'cancelled') this.finish(row, pending, 'interrupted');
@@ -482,6 +496,13 @@ export class AntigravityAcp {
       })
       .catch(error => {
         this.observeDisk(row, pending, this.cli?.inspect(row.sessionId, { operationId: id, owned: true }));
+        if (error.code === 'NATIVE_TIMEOUT' && row.prompt === pending && !pending.finished) {
+          this.timers.clearTimeout(pending.timer);
+          row.state = 'unknown';
+          row.latestTurn = { id, status: 'unknown' };
+          row.runtime.stage = '状态待核实';
+          return;
+        }
         this.finish(row, pending, 'failed', pending.started ? 'antigravity_prompt_failed'
           : error.code === 'NATIVE_REJECTED' ? 'antigravity_prompt_rejected'
             : pending.diskUnverified ? 'antigravity_start_not_verified' : notStarted);
@@ -491,7 +512,7 @@ export class AntigravityAcp {
   }
 
   observeDisk(row, pending, disk) {
-    if (row.prompt !== pending || pending.finished || !disk) return;
+    if (row.prompt !== pending || pending.finished || !disk || pending.approvals?.length) return;
     if (disk.matched && (disk.progressed || disk.latestTurn?.status === 'inProgress')) {
       this.started(row);
       if (disk.row?.updatedAt > row.updatedAt) row.updatedAt = disk.row.updatedAt;
@@ -551,6 +572,10 @@ export class AntigravityAcp {
     const nativeCancellation = this.cancelPrompt(row, row.prompt);
     if (nativeCancellation === 'unconfirmed') return notSent('antigravity_cancel_not_sent');
     row.prompt.cancelRequested = true;
+    row.prompt.timeoutControl?.resume();
+    row.prompt.approvals = [];
+    row.question = null;
+    if (row.state === 'waiting_approval') row.state = 'active';
     this.timers.clearTimeout(row.prompt.timer);
     row.runtime.stage = '等待中断确认';
     return { result: 'accepted', sessionId, turnId: expectedTurnId, nativeCancellation };
