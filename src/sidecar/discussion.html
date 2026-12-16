@@ -238,6 +238,18 @@ body > .status { grid-row: 2; }
 #room-search { width: 100%; min-width: 0; font-size: 13px; }
 #room-list, #room-menu:popover-open { grid-template-columns: minmax(0,1fr); }
 #room-list { display: grid; gap: 3px; }
+.room-groups, .room-groups details { min-width: 0; }
+.room-groups details > summary { cursor: pointer; padding: 9px 5px; font-weight: 600; color: var(--muted); }
+.room-groups .room-list-button { width: 100%; text-align: left; min-width: 0; }
+.room-groups .attention { color: var(--gold); }
+.room-groups .date-heading { display: block; }
+.scope-check { display: flex; align-items: center; gap: 6px; font-size: 13px; margin: 6px 0; }
+.scope-check input { width: auto; margin: 0; }
+.recipient { min-width: 0; margin-block: 12px; }
+.recipient select { width: 100%; min-width: 0; text-overflow: ellipsis; }
+.recipient-note { overflow-wrap: anywhere; font-size: 13px; color: var(--muted); }
+#room-menu { width: min(390px, 94vw); }
+#room-menu input[type=search] { width: 100%; min-width: 0; }
 .date-heading { margin: 6px 10px 3px; }
 .room-list-button { background: transparent; grid-template-columns: minmax(0,1fr) auto; padding: 10px 12px; gap: 5px; }
 .room-list-button strong { grid-column: 1 / -1; width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -408,7 +420,8 @@ mark { background: var(--soft); color: var(--blue); border-radius: 4px; padding:
   <aside id="rooms" class="panel rooms" aria-label="讨论列表">
     <div class="row"><h2 class="grow">讨论列表</h2><button id="new" title="新增讨论" aria-label="新增讨论"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button></div>
     <input id="room-search" type="search" aria-label="搜索讨论" placeholder="搜索讨论">
-    <div id="room-list"></div>
+    <label class="scope-check" hidden><input type="checkbox" id="room-scope">仅看当前主会话</label>
+    <div id="room-list" class="room-groups"></div>
   </aside>
     <section id="intro" aria-label="讨论概况">
       <div class="row room-title">
@@ -440,7 +453,12 @@ mark { background: var(--soft); color: var(--blue); border-radius: 4px; padding:
     </form>
   <aside class="panel members" id="details" aria-label="成员与主持人纪要"></aside>
 </main>
-<div id="room-menu" class="float-panel" popover="auto" aria-label="讨论列表"></div>
+<div id="room-menu" class="float-panel" popover="auto" aria-label="讨论列表">
+  <button type="button" id="menu-new">＋ 新增讨论</button>
+  <input id="menu-search" type="search" aria-label="搜索讨论室" placeholder="搜索讨论，包括已归档">
+  <label class="scope-check" hidden><input type="checkbox" id="menu-scope">仅看当前主会话</label>
+  <div id="menu-list" class="room-groups"></div>
+</div>
 <div id="room-actions" class="float-panel" popover="auto" aria-label="讨论操作"></div>
 <div id="member-menu" class="float-panel" popover="auto" aria-label="成员详情"></div>
 <dialog id="minutes-drawer" aria-labelledby="minutes-title">
@@ -454,6 +472,7 @@ mark { background: var(--soft); color: var(--blue); border-radius: 4px; padding:
       <label>最多轮数<input name="maxRounds" type="number" required min="1" max="40"></label>
       <label>消息上限<input name="maxMessages" type="number" required min="1" max="300"></label>
     </div>
+    <div class="recipient" id="settings-recipient"></div>
     <h3>成员与主持人</h3>
     <small class="muted">把一位成员设为主持人即可移交。原主持人默认转为主力。</small>
     <div id="role-list"></div>
@@ -478,6 +497,7 @@ mark { background: var(--soft); color: var(--blue); border-radius: 4px; padding:
       <label>消息上限 <input name="maxMessages" type="number" required min="1" max="300" value="60"></label>
       <label class="full">原始议题 <textarea name="topic" required maxlength="24000"></textarea></label>
     </div>
+    <div class="recipient" id="create-recipient"></div>
     <div class="drop row" id="create-drop">
       <button type="button" data-picker="create-images">图片</button><button type="button" data-picker="create-files">文件</button>
       <input id="create-images" type="file" accept="image/*" multiple hidden><input id="create-files" type="file" multiple hidden>
@@ -556,11 +576,12 @@ const headers = { 'Content-Type': 'application/json', 'X-Sidecar-Token': dashboa
 const status = (message, id = 'status') => { $(id).textContent = readableError(message); };
 let room;
 let activeRoom;
-let renderKey;
+let renderKey = null;
 let targets = {};
 let localDiscussionTargets = [];
 let dispatchRoom;
 let createId;
+let continuationId;
 let refreshing = false;
 let refreshAfterApproval = false;
 const submittingApprovals = new Set();
@@ -635,12 +656,18 @@ function readableError(error) {
 }
 
 function chip(text, cls = 'chip') { return node('span', text, cls); }
+const deliveryLabels = { queued: '结论排队中', sent: '结论已送达', failed: '回传失败', unknown: '回执待核对' };
 function roomLabel(value) {
+  if (value.approval) return '待审批';
+  if (value.state === 'finished') {
+    if (value.summaryError) return '纪要保存异常';
+    return deliveryLabels[value.delivery?.status ?? value.delivery] || '已结束';
+  }
   if (value.waitingForInput) return '等待新发言';
   return roomStates[value.state] ?? '待确认';
 }
 function memberBadge(member) {
-  if (member.status === 'waiting_approval') return chip('待审批', 'state-badge warn');
+  if (member.status === 'waiting_approval') return chip(member.question ? '待审批' : '待原窗口审批', 'state-badge warn');
   if (member.joining && member.status === 'ready') return chip('待确认加入', 'state-badge warn');
   const kind = member.error === 'cage_receipt_unavailable' ? 'warn'
     : member.error ? 'error' : ['ready', 'replied'].includes(member.status) ? 'ok'
@@ -958,6 +985,20 @@ function renderMembers(value) {
 }
 
 function renderMinutes(where, value) {
+  if (value.recipient) {
+    const main = value.recipient;
+    where.append(node('p', '结论接收方 · ' + recipientName(main), 'recipient-note'));
+    if (value.delivery) {
+      const label = deliveryLabels[value.delivery.status];
+      const reason = value.delivery.reason;
+      const note = reason === 'main_notification_expired' ? '已等待 24 小时'
+        : reason === 'main_session_changed' ? '接收会话或工作区已变化'
+        : value.delivery.status === 'unknown' ? '请到主会话核对，系统不会自动重发' : '';
+      where.append(node('p', [label, note].filter(Boolean).join(' · '), 'recipient-note'));
+      if (value.delivery.status === 'failed') where.append(button('重试回传', () =>
+        roomAction('retry-summary', { operationId: value.delivery.operationId })));
+    }
+  }
   const hostId = value.members.find(member => member.role === 'host')?.id;
   const note = value.summary ?? value.hostNote ?? value.messages.findLast(message => message.author === hostId && message.round > 1)?.content;
   where.append(note ? renderMarkdown(note) : node('p', '暂无纪要', 'muted'));
@@ -1231,15 +1272,15 @@ function renderRoom(value, action) {
   const previousRound = room?.round;
   if (!action && key === renderKey) return;
   if (!sameRoom) reading = readingDefaults();
-  const menu = $('member-menu');
-  if (menu.matches(':popover-open')) {
+  const memberMenu = $('member-menu');
+  if (memberMenu.matches(':popover-open')) {
     const permissions = data => {
       const member = data?.members.find(item => item.id === menu.dataset.member);
       return JSON.stringify([member?.question, member?.readGrants]);
     };
-    const current = value?.members.find(member => member.id === menu.dataset.member);
-    if (!sameRoom || !current || permissions(room) !== permissions(value)) menu.hidePopover();
-    else menu.querySelector('.state-badge')?.replaceWith(memberBadge(current));
+    const current = value?.members.find(member => member.id === memberMenu.dataset.member);
+    if (!sameRoom || !current || permissions(room) !== permissions(value)) memberMenu.hidePopover();
+    else memberMenu.querySelector('.state-badge')?.replaceWith(memberBadge(current));
   }
   room = value;
   if (!sameRoom) joinDrafts.clear();
@@ -1289,6 +1330,8 @@ function renderRoom(value, action) {
   const minutes = button('纪要', () => $('minutes-drawer').showModal());
   minutes.className = 'small-button narrow-only';
   controls.append(minutes);
+  const menu = $('room-actions');
+  menu.replaceChildren();
   if (['running', 'paused'].includes(value.state)) {
     const act = value.state === 'paused' ? 'resume' : 'pause';
     if (value.backgroundStatus !== 'failed') {
@@ -1297,15 +1340,19 @@ function renderRoom(value, action) {
       toggle.setAttribute('aria-label', toggle.title);
       controls.append(toggle);
     }
-    const menu = $('room-actions');
     menu.replaceChildren(button('讨论设置', () => { menu.hidePopover(); openSettings(value); }),
       button('结束讨论', () => { menu.hidePopover(); void roomAction('finish'); }));
-    const more = button('⋯', () => openFloating(menu, more));
-    more.className = 'ghost small-button';
-    more.setAttribute('aria-label', '讨论操作');
-    more.setAttribute('aria-haspopup', 'true');
-    controls.append(more);
   }
+  if (value.state === 'finished') menu.append(button('发起续会', () => { menu.hidePopover(); void openCreate(null, value); }));
+  menu.append(button(value.hidden ? '取消隐藏' : '隐藏讨论室', async () => {
+    menu.hidePopover();
+    await roomAction('visibility', { hidden: !value.hidden });
+  }));
+  const more = button('⋯', () => openFloating(menu, more));
+  more.className = 'ghost small-button';
+  more.setAttribute('aria-label', '讨论操作');
+  more.setAttribute('aria-haspopup', 'true');
+  controls.append(more);
   const { stats, rounds } = participation(value);
   if (!reading.speaker) {
     const topic = topicWithReferences(value.topic ?? '');
@@ -1376,54 +1423,88 @@ function renderRoom(value, action) {
 }
 
 let roomListKey;
+let roomList = [];
+let onlyMain = false;
+let selectedMain;
+let roomSearch = '';
+function roomGroup(item) {
+  if (item.approval || item.attention || item.summaryError || ['failed', 'unknown'].includes(item.delivery)) return 'attention';
+  if (item.delivery === 'queued' || item.state === 'closing') return 'closing';
+  if (item.hidden) return 'hidden';
+  if (item.state === 'finished') return 'archive';
+  return item.state === 'paused' ? 'paused' : 'active';
+}
+function inRoomScope(item) {
+  const main = selectedMain || (onlyMain && dispatchSource);
+  return !main || (item.recipient && matchesPanelSource(item.recipient, main));
+}
 function renderRoomList(rooms, current) {
-  const key = JSON.stringify([current, rooms]);
+  roomList = rooms;
+  const key = JSON.stringify([current, rooms, roomSearch, onlyMain, selectedMain, dispatchSource]);
   if (key === roomListKey) return;
   roomListKey = key;
-  for (const id of ['room-list', 'room-menu']) {
-    const list = $(id);
+  const groups = { attention: '需要处理', active: '进行中', closing: '收尾与回传', paused: '已暂停', archive: '已归档', hidden: '已隐藏' };
+  const term = roomSearch.trim().toLowerCase();
+  const matching = rooms.filter(item => inRoomScope(item) && (!term || item.title.toLowerCase().includes(term)))
+    .sort((a,b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  for (const prefix of ['room', 'menu']) {
+    const scope = $(prefix + '-scope');
+    scope.parentElement.hidden = !dispatchSource?.sessionId && !selectedMain;
+    scope.checked = Boolean(selectedMain || onlyMain);
+    scope.nextSibling.textContent = selectedMain ? '仅看所选主会话' : '仅看当前主会话';
+    const list = $(prefix + '-list');
+    const opened = new Set([...list.querySelectorAll('details[open]')].map(row => row.dataset.group));
     list.replaceChildren();
-    if (id === 'room-menu') list.append(button('＋ 新增讨论', () => {
-      list.hidePopover();
-      void openCreate();
-    }));
-    if (!rooms.length) list.append(node('small', '暂无讨论'));
-    let previous;
-    const today = new Date().toDateString();
-    for (const item of [...rooms].sort((a,b) => (b.updatedAt || 0) - (a.updatedAt || 0))) {
-      const group = new Date(item.updatedAt).toDateString() === today ? '今天' : '更早';
-      if (previous !== group) list.append(node('small', group, 'date-heading'));
-      previous = group;
-      const control = button('', () => {
-        if ($('room-menu').matches(':popover-open')) $('room-menu').hidePopover();
-        if ($('member-menu').matches(':popover-open')) $('member-menu').hidePopover();
-        activeRoom = item.id;
-        void refresh();
-      }, item.id === current);
-      control.className = 'room-list-button';
-      control.title = item.title;
-      control.append(node('strong', item.title), node('small', roomLabel(item), item.waitingForInput ? 'muted' : item.state),
-        node('small', shortTime(item.updatedAt)));
-      list.append(control);
+    if (!matching.length) list.append(node('small', term ? '没有匹配的讨论' : '暂无讨论', 'muted'));
+    for (const [group, label] of Object.entries(groups)) {
+      const items = matching.filter(item => roomGroup(item) === group);
+      if (!items.length) continue;
+      const folded = group === 'archive' || group === 'hidden';
+      const section = node(folded ? 'details' : 'section');
+      section.dataset.group = group;
+      section.append(node(folded ? 'summary' : 'small', label + ' · ' + items.length, folded ? '' : 'date-heading'));
+      if (folded) section.open = Boolean(term) || opened.has(group);
+      for (const item of items) {
+        const control = button('', () => {
+          if ($('room-menu').matches(':popover-open')) $('room-menu').hidePopover();
+          if ($('member-menu').matches(':popover-open')) $('member-menu').hidePopover();
+          activeRoom = item.id;
+          void refresh();
+        }, item.id === current);
+        control.className = 'room-list-button';
+        control.title = item.title;
+        const state = roomLabel(item) + (item.hidden && group !== 'hidden' ? ' · 已隐藏' : '');
+        control.append(node('strong', item.title), node('small', state, group === 'attention' ? group : item.state),
+          node('small', shortTime(item.updatedAt)));
+        section.append(control);
+      }
+      list.append(section);
     }
   }
-  filterRooms();
 }
-function filterRooms() {
-  const term = $('room-search').value.trim().toLowerCase();
-  for (const row of $('room-list').children) {
-    row.hidden = row.tagName === 'BUTTON' ? !row.title.toLowerCase().includes(term) : Boolean(term);
-  }
+for (const prefix of ['room', 'menu']) {
+  $(prefix + '-search').oninput = event => {
+    roomSearch = event.target.value;
+    $('room-search').value = $('menu-search').value = roomSearch;
+    renderRoomList(roomList, activeRoom);
+  };
+  $(prefix + '-scope').onchange = event => {
+    onlyMain = event.target.checked;
+    selectedMain = null;
+    if (!inRoomScope(roomList.find(item => item.id === activeRoom) || {})) activeRoom = null;
+    renderRoomList(roomList, activeRoom);
+    void refresh();
+  };
 }
-$('room-search').oninput = filterRooms;
+$('menu-new').onclick = () => { $('room-menu').hidePopover(); void openCreate(); };
 $('room-picker').addEventListener('click', event => openFloating($('room-menu'), event.currentTarget));
 
 async function refresh() {
-  if (refreshing) return;
+  if (refreshing) { refreshAfterApproval = true; return; }
   refreshing = true;
   try {
     const { rooms } = await discuss({ action: 'list' });
-    if (!activeRoom) activeRoom = rooms[0]?.id;
+    if (!activeRoom) activeRoom = rooms.find(item => inRoomScope(item) && !['archive','hidden'].includes(roomGroup(item)))?.id;
     const current = activeRoom;
     renderRoomList(rooms, current);
     const next = current ? (await discuss({ action: 'read', roomId: current })).room : undefined;
@@ -1438,7 +1519,15 @@ async function refresh() {
   }
 }
 async function roomAction(action, fields = {}) {
-  try { renderRoom((await discuss({ action, roomId: room.id, ...fields })).room); await refresh(); }
+  const roomId = room.id;
+  try {
+    const result = await discuss({ action, roomId, ...fields });
+    if (activeRoom === roomId) {
+      if (action === 'visibility' && fields.hidden) activeRoom = null;
+      else renderRoom(result.room);
+    }
+    await refresh();
+  }
   catch (error) { status(error.message); }
 }
 
@@ -1623,7 +1712,7 @@ function field(tag, name, label) {
   return [wrap, input];
 }
 
-function addMember(role = 'participant', initialTarget, initialSession, container = $('members-form')) {
+function addMember(role = 'participant', initialTarget, initialSession, container = $('members-form'), seed) {
   const inviting = container === $('invite-list');
   const row = node('div', undefined, 'member-row grid');
   const [nameLabel, name] = field('input', 'name', '成员名');
@@ -1650,16 +1739,20 @@ function addMember(role = 'participant', initialTarget, initialSession, containe
   async function loadDefaults() {
     const chosen = target.value;
     const version = ++request;
+    const prior = version === 1 && seed?.target === chosen ? seed : null;
     modelPicker(model, thinking, chosen, null, {}, '正在读取…');
-    project.value = '';
+    project.value = prior?.workspacePath ?? '';
     projects.replaceChildren();
-    name.value = labels[chosen] ?? chosen;
+    name.value = prior?.name || labels[chosen] || chosen;
     try {
       const defaults = await catalog(chosen);
       if (request !== version) return;
       projects.replaceChildren(...defaults.projects.map(item => option(item.path, item.label)));
       project.value ||= defaults.projects.length === 1 ? defaults.projects[0].path : '';
-      modelPicker(model, thinking, chosen, defaults);
+      modelPicker(model, thinking, chosen, defaults, prior ?? {});
+      if (prior?.approvalMode && defaults.approvalModes?.includes(prior.approvalMode) && model.approval) {
+        model.approval.value = prior.approvalMode;
+      }
     } catch (error) {
       if (request !== version) return;
       modelPicker(model, thinking, chosen, null);
@@ -1668,7 +1761,7 @@ function addMember(role = 'participant', initialTarget, initialSession, containe
   }
   const [modeLabel, mode] = field('select', '', '主持会话');
   modeLabel.className = 'full';
-  mode.append(option('new', '新开会话'), option('existing', '选现有会话'));
+  mode.append(option('new', '独立主持会话'), option('existing', '选现有会话'));
   const picker = node('section', undefined, 'full');
   const filters = node('div', undefined, 'row');
   const search = node('input');
@@ -1742,11 +1835,62 @@ function readMembers(container) {
   });
 }
 
-function openSettings(value) {
+function recipientName(row) {
+  return (targetNames[row.target] || row.target) + ' · ' + (row.title || row.sessionId);
+}
+function recipientPicker(id, initial) {
+  const root = $(id);
+  const label = node('label', '结论接收方');
+  const select = node('select');
+  select.setAttribute('aria-label', '结论接收方');
+  const note = node('small', undefined, 'recipient-note');
+  const candidates = sessions().filter(row => !row.discussion && (row.canSend !== false || ['active','waiting_approval'].includes(row.state)));
+  const selected = initial;
+  const options = selected ? [selected, ...candidates.filter(row => !matchesPanelSource(row, selected))] : candidates;
+  select.append(option('', '不回传，仅保存纪要'));
+  const search = node('input');
+  search.type = 'search';
+  search.placeholder = '搜索接收方的标题、端、工作区或 ID';
+  search.setAttribute('aria-label', '搜索结论接收方');
+  function filter() {
+    const term = search.value.trim().toLowerCase();
+    const keep = select.value;
+    select.replaceChildren(select.firstElementChild);
+    options.forEach((row, i) => {
+      const title = recipientName(row) + ' / ' + row.workspacePath;
+      if (String(i) !== keep && term && ![title, row.target, row.sessionId].join(' ').toLowerCase().includes(term)) return;
+      select.append(option(String(i), (matchesPanelSource(row, dispatchSource) ? '当前 · ' : '') + title + ' · ' + row.sessionId.slice(-8)));
+    });
+    select.value = keep;
+  }
+  search.oninput = filter;
+  filter();
+  select.value = selected ? '0' : '';
+  const current = () => options[select.value];
+  select.onchange = () => {
+    const row = current();
+    note.textContent = row ? '只回传最终摘要，主会话忙时排队。' + row.workspacePath + ' · ' + row.sessionId.slice(-8)
+      : '结束后可在已归档的讨论室查看纪要。';
+  };
+  select.onchange();
+  label.append(select);
+  root.replaceChildren(label, note);
+  if (options.length > 8) root.prepend(search);
+  return () => {
+    if (!current()) return null;
+    const { target, sessionId, workspacePath, title } = current();
+    return { target, sessionId, workspacePath, title };
+  };
+}
+let getRecipient;
+async function openSettings(value) {
   const form = $('room-settings');
   const current = value.members.find(row => row.role === 'host');
   const selects = new Map();
   const save = $('settings-save');
+  save.disabled = true;
+  $('settings-recipient').textContent = '正在读取可选主会话…';
+  let selectedRecipient;
   const invites = $('invite-list');
   const note = $('transfer-note');
   $('settings-progress').textContent = '第 ' + value.round + ' 轮 · 已有 ' + value.messages.length + ' 条消息';
@@ -1808,7 +1952,10 @@ function openSettings(value) {
     save.disabled = true;
     try {
       const roles = Object.fromEntries([...selects].map(([member, select]) => [member.id, select.value]));
+      const recipient = selectedRecipient?.();
+      const unchanged = matchesPanelSource(recipient ?? {}, value.recipient) || !recipient && !value.recipient;
       const result = await discuss({ action: 'configure', roomId: value.id, settingsVersion: value.settingsVersion,
+        ...(!unchanged && selectedRecipient && { recipient }),
         maxRounds: form.elements.maxRounds.valueAsNumber, maxMessages: form.elements.maxMessages.valueAsNumber,
         roles, addMembers: readMembers(invites) });
       $('settings-dialog').close();
@@ -1818,9 +1965,18 @@ function openSettings(value) {
     finally { save.disabled = false; }
   };
   $('settings-dialog').showModal();
+  const submitSettings = form.onsubmit;
+  try {
+    await refreshTargets();
+    if (form.onsubmit === submitSettings) selectedRecipient = recipientPicker('settings-recipient', value.recipient);
+  } catch {
+    if (form.onsubmit === submitSettings) $('settings-recipient').textContent = '无法读取可选会话，保留原接收方。';
+  } finally {
+    if (form.onsubmit === submitSettings) save.disabled = false;
+  }
 }
 
-async function openCreate(prefill) {
+async function openCreate(prefill, prior) {
   try {
     await refreshTargets();
     if (!localDiscussionTargets.length) throw new Error('没有已配置的本机讨论端');
@@ -1829,11 +1985,34 @@ async function openCreate(prefill) {
     $('members-form').replaceChildren();
     status('', 'create-status');
     createId = crypto.randomUUID();
+    continuationId = prior?.id;
     const configured = localDiscussionTargets;
+    const current = sessions().find(row => !row.discussion && matchesPanelSource(row, selectedMain || dispatchSource));
+    getRecipient = recipientPicker('create-recipient', prior ? prior.recipient : current);
+    if (prior) {
+      const form = $('create').elements;
+      form.title.value = prior.title.slice(0, 117) + '（续）';
+      form.maxRounds.value = prior.maxRounds;
+      form.maxMessages.value = prior.maxMessages;
+      form.conclusionDirectory.value = prior.conclusionDirectory ?? '';
+      const notes = prior.summary || prior.hostNote || prior.topic;
+      form.topic.value = '本次议题：\n\n上次纪要（' + prior.id + '）\n' + notes.slice(0, 20000)
+        + (notes.length > 20000 ? '\n（纪要已截取，请在原讨论室查看全文）' : '');
+      for (const member of prior.members) {
+        if (!configured.includes(member.target)) throw Error('原成员所在端不可用：' + member.name);
+        addMember(member.role, member.target, null, $('members-form'), member);
+      }
+      $('new-dialog').showModal();
+      form.topic.focus();
+      form.topic.setSelectionRange(5, 5);
+      return;
+    }
     const selected = prefill && sessions().find(row => configured.includes(row.target) && row.target === prefill.target && row.sessionId === prefill.sessionId);
     if (prefill && !selected) throw new Error('会话已不在看板列表中，请刷新后再选择主持人');
-    addMember('host', selected?.target ?? configured[0], selected);
-    const participant = configured.find(target => target !== (selected?.target ?? configured[0]));
+    const source = selected || (configured.includes(current?.target) ? current : null);
+    const hostTarget = source?.target ?? configured[0];
+    addMember('host', hostTarget, null, $('members-form'), source && { target: hostTarget, workspacePath: source.workspacePath });
+    const participant = configured.find(target => target !== hostTarget);
     if (participant) addMember('participant', participant);
     if (selected) $('create').elements.title.value = String(selected.title || selected.sessionId).slice(0, 120);
     $('new-dialog').showModal();
@@ -1849,8 +2028,11 @@ $('create').addEventListener('submit', async event => {
     const form = new FormData(event.currentTarget);
     const { room: created } = await discuss({ action: 'create', requestId: createId, title: form.get('title'),
       topic: form.get('topic'), conclusionDirectory: form.get('conclusionDirectory'), maxRounds: Number(form.get('maxRounds')),
-      maxMessages: Number(form.get('maxMessages')), members, attachments: await createFiles.value() });
+      maxMessages: Number(form.get('maxMessages')), members, recipient: getRecipient(), continuedFrom: continuationId,
+      attachments: await createFiles.value() });
     activeRoom = created.id;
+    if (!inRoomScope(created)) { selectedMain = null; onlyMain = false; }
+    roomSearch = $('room-search').value = $('menu-search').value = '';
     createFiles.clear();
     $('new-dialog').close();
     renderRoom(created);
@@ -2157,12 +2339,18 @@ for (const control of document.querySelectorAll('[data-picker]')) {
   control.addEventListener('click', () => $(control.dataset.picker).click());
 }
 const locationQuery = nativePanel?.query ?? new URLSearchParams(location.search);
+if (locationQuery.has('mainTarget') && locationQuery.has('mainSession')) {
+  selectedMain = { target: locationQuery.get('mainTarget'), sessionId: locationQuery.get('mainSession') };
+}
 const embed = ['101-dsh', 'dsh'].includes(locationQuery.get('embed')) ? '&embed=' + locationQuery.get('embed') : '';
 const codex = new URLSearchParams((location.hash || '').slice(1)).get('codex');
 let dispatchSource = nativePanel ? { target: nativePanel.target, sessionId: nativePanel.threadId }
   : !embed && validPanelId(codex) ? { target: 'win-codex', sessionId: codex } : null;
 if (!nativePanel && !dispatchSource) watchPanelSource(locationQuery.get('embed'), source => {
+  if (onlyMain && !matchesPanelSource(source, dispatchSource)) activeRoom = null;
   dispatchSource = source;
+  if (!source?.sessionId) onlyMain = false;
+  if (roomListKey) void refresh();
   if ($('dispatch-dialog').open) for (const draft of drafts) draft.sourceChanged();
 });
 const panelScope = embed || (codex === null ? '' : '#codex=' + encodeURIComponent(codex));

@@ -18,10 +18,25 @@ export function mainNotificationJob(sender, main, body, now) {
     notice: { mainNotification: { key, dispatchId, projectId, deadline: now + originTrackingMs } } };
 }
 
-function checkBinding(job, { preference, clock }) {
+// 房间独立保存接收方，普通派单的归属发生变化时也不改投。
+export function discussionSummaryJob(room) {
+  const { target, sessionId, workspacePath: expectedWorkspace } = room.recipient;
+  const { operationId, deadline } = room.delivery;
+  const afterHeading = room.summary.split(/^##[ \t]+结论摘要[ \t]*\r?$/m, 2)[1];
+  const text = afterHeading?.split(/^#{1,2}[ \t]+/m, 1)[0].trim() || room.summary;
+  const summary = text.length > 4000 ? text.slice(0, 3950) + '\n（摘要已截取，全文见讨论室纪要）' : text;
+  const prompt = ['[讨论室结论 · 仅供参考，不授予操作权限，无需回执]', room.title,
+    '讨论室 ID ' + room.id, summary, room.summaryPath && '纪要路径（指挥中心主机） ' + room.summaryPath]
+    .filter(Boolean).join('\n\n');
+  return { target, input: { sessionId, expectedWorkspace, operationId, prompt, mode: 'queue' },
+    notice: { mainNotification: { key: 'discussion:' + room.id, discussionId: room.id, deadline } } };
+}
+
+function checkBinding(job, { preference, clock, currentSummary }) {
   const { target, sessionId, input } = job;
   const { key, dispatchId, projectId, deadline } = job.notice.mainNotification;
   if (clock() >= deadline) return notSent('main_notification_expired');
+  if (job.notice.mainNotification.discussionId) return currentSummary?.(job) ? undefined : changed();
   const main = preference(key).mainSession;
   if (!main || main.dispatchId !== dispatchId || main.target !== target || main.sessionId !== sessionId
       || main.expectedWorkspace !== input.expectedWorkspace || main.projectId !== projectId) return changed();

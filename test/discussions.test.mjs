@@ -401,6 +401,86 @@ test('讨论室专用会话创建时分组，重启后先保存纪要，仅归�
   }
 });
 
+test('独立主持人回传给发起方，接收方可以单独修改或解除，移交和隐藏不改回传目标', async () => {
+  const { adapters, sessions } = fixture();
+  const engine = createDiscussions({ adapters, directory: tmpdir(), save: async () => {} });
+  const viewer = { ...owner, expectedWorkspace: shared };
+  const main = { target: 'win-codex', sessionId: 'recipient', workspacePath: local, title: '主对话' };
+  sessions.set(main.sessionId, { ...main, state: 'active' });
+  const create = async (requestId, fields, source) => (await engine.action({ ...initial, requestId, ...fields }, source)).room;
+  const first = await create('one', {}, viewer);
+  const second = await create('two', {}, viewer);
+  assert.notEqual(first.id, second.id);
+  assert.equal(first.members[0].existing, undefined);
+  await assert.rejects(create('forbidden', { recipient: main }, viewer), { status: 400 });
+  await assert.rejects(create('wrong', { recipient: { ...main, workspacePath: 'C:/wrong' } }), { status: 400 });
+  const read = async roomId => (await engine.action({ action: 'read', roomId })).room;
+  assert.equal((await read(first.id)).recipient.sessionId, owner.sessionId);
+  const roomId = second.id;
+  await engine.action({ action: 'configure', roomId, settingsVersion: 0, recipient: main });
+  const [host, next] = second.members;
+  await engine.action({ action: 'configure', roomId, settingsVersion: 1, roles: { [host.id]: 'lead', [next.id]: 'host' } });
+  await engine.action({ action: 'visibility', roomId, hidden: true });
+  assert.equal((await read(roomId)).hidden, true);
+  assert.deepEqual((await read(roomId)).recipient, main);
+  assert.equal((await read(first.id)).recipient.sessionId, owner.sessionId);
+  assert.equal((await engine.action({ action: 'read', roomId }, viewer)).room.recipient, undefined);
+  await engine.action({ action: 'visibility', roomId, hidden: false });
+  await engine.action({ action: 'configure', roomId, settingsVersion: 2, recipient: null });
+  assert.equal((await read(roomId)).recipient, null);
+  assert.equal((await read(roomId)).hidden, false);
+  await engine.close();
+});
+
+test('结论回传失败可手动重试一次，回执不明不再重发，续会不改原房间', async () => {
+  const { room, options } = discussionAtRound(3);
+  room.conclusionDirectory = await mkdtemp(path.join(tmpdir(), 'e8-delivery-'));
+  room.recipient = { target: 'win-codex', sessionId: 'main', workspacePath: local };
+  room.state = 'closing';
+  room.summary = '最终结论';
+  const sent = [];
+  const engine = createDiscussions({ ...options, previous: { rooms: [room] }, sendSummary: async value => {
+    sent.push(value.delivery.operationId);
+    return { result: sent.length === 1 ? 'not_sent' : 'unknown' };
+  } });
+  await engine.tick();
+  assert.equal(room.delivery.status, 'failed');
+  const retry = { action: 'retry-summary', roomId: room.id, operationId: sent[0] };
+  await engine.action(retry);
+  await assert.rejects(engine.action(retry), { status: 409 });
+  await engine.tick();
+  assert.equal(room.delivery.status, 'unknown');
+  await assert.rejects(engine.action({ ...retry, operationId: sent[1] }), { status: 409 });
+  await engine.tick();
+  assert.equal(sent.length, 2);
+  assert.notEqual(sent[0], sent[1]);
+  const next = await engine.action({ ...initial, continuedFrom: room.id });
+  assert.notEqual(next.room.id, room.id);
+  assert.equal(next.room.continuedFrom, room.id);
+  assert.equal(room.summary, '最终结论');
+  assert.equal(room.state, 'finished');
+  await engine.close();
+});
+
+test('已隐藏讨论中的本轮原生审批仍会提醒，恢复运行后提示消失', async () => {
+  const { room, engine, sessions } = discussionAtRound(2);
+  const member = room.members[1];
+  member.job = { kind: 'initial', stage: 'observe', turnId: 'turn2', operationId: 'test', round: 2, through: 9 };
+  member.status = 'thinking';
+  room.hidden = true;
+  const row = sessions.get(member.sessionId);
+  row.state = 'waiting_approval';
+  row.latestTurn = { id: 'turn2', status: 'inProgress' };
+  await engine.tick();
+  const list = async () => (await engine.action({ action: 'list' })).rooms[0];
+  assert.equal((await list()).hidden, true);
+  assert.equal((await list()).approval, true);
+  row.state = 'active';
+  await engine.tick();
+  assert.equal((await list()).approval, false);
+  await engine.close();
+});
+
 function discussionAtRound(round, roster = members) {
   const native = fixture(roster);
   const room = { id: 'mentions', title: '点名追问', state: 'running', phase: 'discussion',

@@ -3,6 +3,21 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 
 const page = await readFile(new URL('../src/sidecar/discussion.html', import.meta.url), 'utf8');
+test('房间按状态归类，旧讨论自动归档，待审批和回传异常优先于隐藏', () => {
+  const group = new Function(page.slice(page.indexOf('function roomGroup('), page.indexOf('function inRoomScope('))
+    + 'return roomGroup')();
+  assert.equal(group({ state: 'running' }), 'active');
+  assert.equal(group({ state: 'paused' }), 'paused');
+  assert.equal(group({ state: 'running', hidden: true }), 'hidden');
+  assert.equal(group({ state: 'running', hidden: true, approval: true }), 'attention');
+  assert.equal(group({ state: 'finished' }), 'archive');
+  assert.equal(group({ state: 'finished', delivery: 'sent' }), 'archive');
+  assert.equal(group({ state: 'finished', delivery: 'queued' }), 'closing');
+  for (const delivery of ['failed', 'unknown']) {
+    assert.equal(group({ state: 'finished', hidden: true, delivery }), 'attention');
+  }
+});
+
 const source = page.slice(page.indexOf('function participation('), page.indexOf('function filterSpeaker('));
 const { participation, readingDefaults, roundOpen } = new Function(source + 'return { participation, readingDefaults, roundOpen }')();
 

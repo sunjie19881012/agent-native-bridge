@@ -29,6 +29,7 @@ export function discussionSessionIndex(rooms) {
   const protectedKeys = new Set();
   for (const room of rooms) {
     if (room.owner?.sessionId) protectedKeys.add(sessionKey(room.owner));
+    if (room.recipient?.sessionId) protectedKeys.add(sessionKey(room.recipient));
     for (const member of [...room.members, ...(room.replacedSessions ?? [])]) {
       if (!member.sessionId) continue;
       const key = sessionKey(member);
@@ -40,7 +41,7 @@ export function discussionSessionIndex(rooms) {
       if (!workspace) continue;
       index.set(key, { workspace, id: room.id, title: room.title, archived: room.state === 'finished',
         attention: room.state === 'failed' || (room.state !== 'finished'
-          && Boolean(member.error || member.lostJob || member.status === 'waiting_approval')) });
+          && Boolean(member.error || member.lostJob || member.job?.nativeApproval || member.status === 'waiting_approval')) });
     }
   }
   for (const key of protectedKeys) index.delete(key);
@@ -94,11 +95,13 @@ function publicRoom(room, viewer, full = false, approvalFor, agy) {
     ? new Set(messages.filter(row => row.round === room.round && !row.kind).map(row => row.author)) : null;
   return { id: rest.id, title: rest.title, updatedAt: rest.updatedAt, topic: rest.topic, state: rest.state, round: rest.round,
     waitingForInput: waitingForInput(room),
+    ...(!viewer && { recipient: room.recipient, delivery: room.delivery, hidden: room.hidden === true,
+      continuedFrom: room.continuedFrom }),
     settingsVersion: room.settingsVersion ?? 0, maxRounds: rest.maxRounds, maxMessages: rest.maxMessages, phase: room.phase, summary: room.summary, summaryPath: room.summaryPath,
     summaryError: room.summaryError, backgroundStatus: room.backgroundStatus, hostNote: room.hostNote, attachments: room.attachments, conclusionDirectory: room.conclusionDirectory,
     members: members.map(member => {
       const { id, name, role, target, model, thinking, approvalMode, workspacePath, sessionId, error, existing, ready } = member;
-      let status = member.status;
+      let status = !viewer && member.job?.nativeApproval ? 'waiting_approval' : member.status;
       if (speakers && !member.joining && !member.job && !member.lostJob && !error) {
         if (room.state === 'running' && (member.trigger || member.handoff)) status = 'pending_start';
         else if (['replied', 'ready', 'waiting'].includes(status)) status = speakers.has(id) ? 'replied' : 'not_spoken';
@@ -115,7 +118,7 @@ function publicRoom(room, viewer, full = false, approvalFor, agy) {
     messages: visible };
 }
 
-export function createDiscussions({ previous, save, directory, config = {}, adapters, dispatch, cancelDispatch, keepNative = () => false, clock = Date.now }) {
+export function createDiscussions({ previous, save, directory, config = {}, adapters, dispatch, cancelDispatch, sendSummary, keepNative = () => false, clock = Date.now }) {
   const rooms = Array.isArray(previous?.rooms) ? previous.rooms : [];
   for (const room of rooms) {
     for (const member of room.members) {
@@ -427,7 +430,8 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       const positions = participants.map(member => member.name + '：'
         + (room.messages.findLast(row => row.author === member.id)?.content.slice(0, 1600) ?? '未取得答复')).join('\n');
       return [identity, original, '各方最后一次发言：\n' + positions, cage ? transcript : transcript.slice(-64_000),
-        '讨论已收尾。请用 Markdown 给出议题原文、共识、分歧、各方最终立场和待老板决定的事项。',
+        '讨论已收尾。请用 Markdown 给出议题原文、共识、分歧、各方最终立场和待老板决定的事项。'
+        + (room.recipient ? '开头先写“## 结论摘要”，在 1200 字内说明结论、关键依据、分歧、待拍板事项和已确认的任务与负责人。下一节从二级标题开始。指挥中心只回传摘要，请勿另行发送。' : ''),
         '如有已确认的执行任务，另写“## 已确认任务”，严格使用下表，每项一行，同一人可有多项。'
         + '负责人填写单个成员原名（' + participants.map(row => row.name).join('、') + '），未指定时填“待分配”。'
         + '未约定的交付物和验收标准留空。提议、分歧和待拍板事项不得列入。没有已确认任务时写“## 已确认任务”并在下一行写“无”。不要自行派单。'
@@ -545,6 +549,8 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       }
       job.offline = 0;
       const latest = session.latestTurn;
+      job.nativeApproval = session.state === 'waiting_approval'
+        && (!job.turnId || job.turnId === (session.activeTurnId ?? latest?.id));
       const latestStatus = latest?.status ?? latest?.state;
       if (adapter.checkApprovals && latest?.id && latest.id !== job.beforeTurnId && (!job.turnId || latest.id === job.turnId)) {
         await adapter.checkApprovals([session]);
@@ -641,6 +647,45 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     member.status = 'thinking';
   }
 
+  async function resolveRecipient(input, viewer, members) {
+    if (viewer && input != null) throw bad('只能在指挥中心指定其他接收会话');
+    if (viewer && members.some(member => sameSource(member, viewer))) return null;
+    if (!viewer && input == null) return null;
+    const { target, sessionId } = viewer ?? input;
+    const workspacePath = viewer ? viewer.expectedWorkspace : input.workspacePath;
+    if (!Object.hasOwn(nicknames, target) || !clean(sessionId, 200) || !workspaceKey(target, workspacePath)
+        || !adapters[target]) throw bad('请重新选择结论接收方');
+    if (members.some(m => sameSource(m, input ?? viewer)) || discussionSessionIndex(rooms).has(sessionKey({ target, sessionId }))) {
+      throw bad('结论接收方应为独立的主会话，请选择其他会话');
+    }
+    // MCP 的发起会话已通过 Cage 凭证核验。看板选择的目标另行核验。
+    if (viewer) return { target, sessionId, workspacePath };
+    const row = await Promise.resolve().then(() => adapters[target].status(sessionId)).catch(() => null);
+    if (!row || row.sessionId !== sessionId || row.target !== target
+        || workspaceKey(target, row.workspacePath) !== workspaceKey(target, workspacePath)
+        || row.canSend === false && !liveStates.includes(row.state)
+        || typeof (target === 'cage-claude' ? adapters[target].sendReturn : adapters[target].send) !== 'function') {
+      throw bad('无法核对结论接收方，请刷新后重选或取消回传');
+    }
+    return { target, sessionId, workspacePath, title: clean(row.title, 300) || clean(input.title, 300) || sessionId };
+  }
+
+  function queueSummary(room) {
+    room.delivery = { status: 'queued', operationId: 'summary:' + randomUUID(), deadline: clock() + resultDeadlineMs };
+  }
+
+  async function pollSummary(room) {
+    if (!sendSummary || room.delivery?.status !== 'queued') return;
+    const delivery = room.delivery;
+    // 同一编号可安全查询持久队列，重启后也不会重发已受理的纪要。
+    const result = await sendSummary(room);
+    if (room.delivery !== delivery || result.result === 'queued') return;
+    delivery.status = result.result === 'accepted' ? 'sent' : result.result === 'not_sent' ? 'failed' : 'unknown';
+    delivery.reason = result.reason;
+    touch(room);
+    await persist();
+  }
+
   async function tick() {
     for (const room of rooms) {
       if (!['running', 'closing'].includes(room.state)) continue;
@@ -732,8 +777,12 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         job.prompt += note;
         delete job.referenceAfter;
       })));
-    await Promise.allSettled(rooms.filter(room => ['running', 'closing'].includes(room.state))
-      .flatMap(room => room.members.map(member => runMember(room, member))));
+    // 回传与其他房间同时推进，单个收件端暂时不可用时继续处理其他房间。
+    await Promise.allSettled(rooms.flatMap(room => {
+      if (room.state === 'finished' && room.delivery?.status === 'queued') return [pollSummary(room)];
+      if (!['running', 'closing'].includes(room.state)) return [];
+      return room.members.map(member => runMember(room, member));
+    }));
   }
 
   async function finish(room) {
@@ -748,6 +797,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       else room.summaryError = '纪要已保存在讨论室。写入所选目录失败：' + (error.code ?? '写入失败');
     }
     room.state = 'finished';
+    if (room.recipient && sendSummary) queueSummary(room);
     touch(room);
     await persist();
     // 先保存纪要再整理侧栏。只归档本次已分组、最后一轮仍属于本房间的空闲会话。
@@ -878,6 +928,22 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
 
   return {
     sessionIndex: () => discussionSessionIndex(rooms),
+    recipientIndex() {
+      const counts = new Map();
+      for (const room of rooms) {
+        if (!room.recipient || room.hidden) continue;
+        const main = room.recipient;
+        const key = JSON.stringify([sessionKey(main), workspaceKey(main.target, main.workspacePath)]);
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+      }
+      return row => counts.get(JSON.stringify([sessionKey(row), workspaceKey(row.target, row.workspacePath)]));
+    },
+    currentSummary(job) {
+      const room = locate(job.notice.mainNotification.discussionId);
+      return room?.state === 'finished' && room.delivery?.status === 'queued'
+        && room.delivery.operationId === job.operationId && sameSource(job, room.recipient)
+        && room.recipient.workspacePath === job.input.expectedWorkspace;
+    },
     paused: id => locate(id)?.state === 'paused',
     pendingApproval({ roomId, memberId, target, sessionId, turnId }) {
       const room = locate(roomId);
@@ -898,8 +964,13 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     async action(body, viewer) {
       if (stopped) throw conflict('讨论室正在停止');
       if (body.action === 'list') {
-        return { rooms: rooms.map(room => publicRoom(room, viewer)).filter(Boolean)
-          .map(({ id, title, state, round, updatedAt, waitingForInput }) => ({ id, title, state, round, updatedAt, waitingForInput })).reverse() };
+        return { rooms: rooms.map(room => publicRoom(room, viewer, false, roomApproval)).filter(Boolean)
+          .map(({ id, title, state, round, updatedAt, waitingForInput, hidden, recipient, delivery, members, summaryError, backgroundStatus }) =>
+            ({ id, title, state, round, updatedAt, waitingForInput, ...(!viewer && {
+              hidden, recipient, delivery: delivery?.status, summaryError: Boolean(summaryError),
+              approval: members.some(m => m.status === 'waiting_approval'),
+              attention: state === 'failed' || backgroundStatus === 'failed' || state !== 'finished' && members.some(m => m.error || m.recallAvailable)
+            }) })).reverse() };
       }
       if (body.action === 'create') {
         const prior = body.requestId && rooms.find(room => room.requestId === body.requestId && canManage(room, viewer));
@@ -923,12 +994,14 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
             throw bad('无法核对主持人会话或该会话当前无法接收消息');
           }
         }
+        const recipient = await resolveRecipient(body.recipient, viewer, members);
+        if (body.continuedFrom && (viewer || locate(body.continuedFrom)?.state !== 'finished')) throw bad('请选择已结束的讨论续会');
         const specified = clean(body.conclusionDirectory, 4096);
         if (body.conclusionDirectory && (viewer || !specified || !path.isAbsolute(specified))) throw bad('纪要目录须由老板在看板配置为本机绝对路径');
         const conclusionDirectory = specified || config.conclusionDirectory || path.join(directory, 'discussion-minutes');
         const room = { id: randomUUID(), title, topic, state: 'running', round: 1, sequence: 0, eventSequence: 0, members,
           messages: [], phase: 'check', owner: viewer ?? null, maxRounds, maxMessages, conclusionDirectory, updatedAt: clock(),
-          requestId: clean(body.requestId, 120) };
+          requestId: clean(body.requestId, 120), recipient, continuedFrom: body.continuedFrom || undefined };
         room.attachments = await upload(room, body.attachments, [...new Set(members.map(member => member.target))], viewer);
         const retry = room.requestId && rooms.find(item => item.requestId === room.requestId && canManage(item, viewer));
         if (retry) return { room: publicRoom(retry, viewer) };
@@ -946,8 +1019,16 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         }
         return { room: projection };
       }
-      if (body.action === 'configure' && !viewer) {
+      if (body.action === 'visibility' && !viewer && typeof body.hidden === 'boolean') {
+        room.hidden = body.hidden;
+      } else if (body.action === 'retry-summary' && !viewer && room.state === 'finished'
+          && room.delivery?.status === 'failed' && body.operationId === room.delivery.operationId) {
+        queueSummary(room);
+      } else if (body.action === 'configure' && !viewer) {
+        const recipient = Object.hasOwn(body, 'recipient')
+          ? await resolveRecipient(body.recipient, viewer, room.members) : room.recipient;
         configure(room, body);
+        room.recipient = recipient;
       } else if (body.action === 'confirm-join' && !viewer && room.state === 'running') {
         const member = room.members.find(row => row.id === body.memberId);
         if (!member?.joining || !member.ready || member.job || member.lostJob || !member.sessionId

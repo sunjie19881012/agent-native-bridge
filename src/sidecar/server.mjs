@@ -21,7 +21,7 @@ import { agyPollMs, readAntigravityQuota } from './antigravity-quota.mjs';
 import { cageAutoReadSources, cageReturnOperation, cageUnknownPrefix, createAutoRead, priorCageQuotaError, sendHostMessage } from './auto-read.mjs';
 import { listRunningConversations, readConversationInfo } from './conversation-title.mjs';
 import { createDispatchQueue } from './dispatch-queue.mjs';
-import { mainNotificationJob, checkMainNotification, deliverMainNotification } from './main-notification.mjs';
+import { mainNotificationJob, discussionSummaryJob, checkMainNotification, deliverMainNotification } from './main-notification.mjs';
 import { createDiscussions, discussionTargets } from './discussions.mjs';
 import { interfacePages } from './interface.mjs';
 import { gitDispatchSummary, gitRunner } from './git-summary.mjs';
@@ -226,14 +226,14 @@ export async function startSidecar({
   const commit = next => { state = next; return save('state.json', next); };
   const dispatchQueue = createDispatchQueue({ previous: savedQueue,
     save: value => save('dispatch-queue.json', value),
-    checkNotification: job => checkMainNotification(job, { preference, adapters, hostConversation, clock }),
+    checkNotification: job => checkMainNotification(job, { preference, adapters, hostConversation, clock, currentSummary: discussions.currentSummary }),
     async deliverCageReturn(job) {
       await writes; // Do not call Cage until the route is durable.
       return autoRead.deliverCageReturn(job);
     },
     async deliver(job) {
       if (job.notice.mainNotification) {
-        return deliverMainNotification(job, { preference, adapters, clock,
+        return deliverMainNotification(job, { preference, adapters, clock, currentSummary: discussions.currentSummary,
           sendHost: (...args) => callHost('send', sendMessage, args, true) });
       }
       if (job.notice.roomId && discussions.paused(job.notice.roomId)) return { result: 'not_sent', reason: 'queue_waiting_for_idle' };
@@ -273,6 +273,7 @@ export async function startSidecar({
 
   const discussions = createDiscussions({
     previous: savedDiscussions, directory, config: config.discussion, adapters, clock,
+    sendSummary: room => dispatchQueue.enqueue(discussionSummaryJob(room)),
     keepNative({ target, sessionId }) {
       const pref = preference(target + ':' + sessionId);
       return pref.starred || pref.mainSession || dispatchQueue.view().some(job => job.target === target && job.sessionId === sessionId);
@@ -678,8 +679,11 @@ export async function startSidecar({
           : agyQuotaInFlight ? '正在读取 AGY 额度' : 'agy 未提供额度') };
     }
     const discussionIndex = discussions.sessionIndex();
+    const receivingRooms = discussions.recipientIndex();
     for (const [target, info] of Object.entries(visibleTargets)) {
       const describe = row => {
+        const roomCount = receivingRooms(row);
+        if (roomCount) return { ...row, roomCount };
         const entry = discussionIndex.get(target + ':' + row.sessionId);
         if (!entry || entry.workspace !== workspaceKey(target, row.workspacePath)) return row;
         const { id, title, archived, attention } = entry;

@@ -93,6 +93,7 @@ function sessionButton(item, selected) {
   }
   const title = el('strong', '', row.title || row.sessionId);
   title.title = title.textContent;
+  if (row.roomCount) title.append(el('span', 'muted', ' · ' + row.roomCount + ' 间讨论'));
   if (pref.starred) title.append(el('span', 'star', ' ★'));
   const directory = row.workspacePath?.split(/[\\/]+/).filter(Boolean).at(-1);
   const source = [row.discussion && discussionLabel(row, true), person, client, row.cli && '后台 CLI'].filter(Boolean).join(' · ');
@@ -155,6 +156,13 @@ async function loadRecord({ row, info, key }) {
 
 function readerInfo({ row, pref }) {
   const meta = el('dl', 'reader-info');
+  if (row.roomCount) {
+    const rooms = el('dd', '');
+    rooms.append(button('查看关联讨论室 · ' + row.roomCount, () => openDiscussions(new URLSearchParams({
+      dashboard: '1', mainTarget: row.target, mainSession: row.sessionId
+    }))));
+    meta.append(el('dt', '', '结论接收'), rooms);
+  }
   const runtime = row.runtime ?? {};
   for (const [label, value] of [
     ['工作区', row.workspacePath], ['主会话', mainSessionLabel(pref.mainSession)],

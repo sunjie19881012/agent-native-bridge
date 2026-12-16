@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
+import { mkdtemp } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import http from 'node:http';
 import path from 'node:path';
 import { setImmediate as flush } from 'node:timers/promises';
@@ -136,6 +138,68 @@ async function fixture(t, saved = {}, configuredDsh, {
       { 'X-Sidecar-Token': token, ...headers })
   };
 }
+
+test('多间讨论向同一主会话排队，重启后按序只发摘要，不重绑也不补发历史纪要', async t => {
+  const conclusionDirectory = await mkdtemp(path.join(tmpdir(), 'summary-queue-'));
+  const main = { target: 'win-codex', sessionId: 'main-id', workspacePath: 'C:/demo' };
+  const rooms = ['A', 'B', 'old'].map(id => ({
+    id, state: id === 'old' ? 'finished' : 'closing', title: '专题' + id, topic: '讨论内容', recipient: main,
+    summary: '## 结论摘要\n结论' + id + '\n\n## 议题原文\n不回传的讨论过程', conclusionDirectory,
+    members: [{ name: '主持人', role: 'host', target: 'win-codex', sessionId: id, workspacePath: 'C:/demo' }],
+    messages: []
+  }));
+  let state = 'active';
+  const sent = [];
+  const adapterMethods = { 'win-codex': {
+    status: async () => ({ ...main, state }),
+    send: async input => { sent.push(input); state = 'active'; return { result: 'accepted', turnId: 't' + sent.length }; }
+  } };
+  const initial = await fixture(t, { 'discussions.json': { rooms } }, undefined, { adapterMethods });
+  const tick = f => [...f.intervals].find(row => row.fn.toString().includes('discussions.tick')).fn();
+  await tick(initial);
+  const queue = initial.files.get('dispatch-queue.json').jobs;
+  assert.deepEqual(queue.map(job => job.status), ['queued', 'queued']);
+  assert.equal(sent.length, 0);
+  const restarted = await fixture(t, structuredClone(Object.fromEntries(initial.files)), undefined, { adapterMethods });
+  restarted.extraSessions.push({ ...main, state });
+  const board = (await restarted.request('POST','/api/refresh?reason=manual',{})).body;
+  assert.equal(board.targets['win-codex'].catalog.sessions.find(row => row.sessionId === 'main-id').roomCount, 3);
+  state = 'idle';
+  await tick(restarted);
+  await tick(restarted);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].prompt, /专题A[\s\S]*结论A/);
+  assert.doesNotMatch(sent[0].prompt, /不回传的讨论过程/);
+  state = 'idle';
+  await tick(restarted);
+  await tick(restarted);
+  assert.equal(sent.length, 2);
+  assert.match(sent[1].prompt, /专题B[\s\S]*结论B/);
+  assert.deepEqual(sent.map(s => s.operationId), queue.map(job => job.operationId));
+  assert.deepEqual(restarted.files.get('discussions.json').rooms.map(room => room.delivery?.status), ['sent','sent',undefined]);
+  assert.equal(restarted.files.get('prefs.json')?.sessions?.['win-codex:main-id']?.mainSession, undefined);
+});
+
+test('排队后主会话工作区变化，拒绝投递，原房间保留失败状态', async t => {
+  const conclusionDirectory = await mkdtemp(path.join(tmpdir(), 'summary-target-'));
+  const recipient = { target: 'win-codex', sessionId: 'main', workspacePath: 'C:/project' };
+  const room = { id: 'changed', title: '回传', state: 'closing', recipient, members: [], messages: [],
+    topic: '讨论', summary: '摘要', conclusionDirectory };
+  const row = { ...recipient, state: 'waiting_approval' };
+  let sent = 0;
+  const f = await fixture(t, { 'discussions.json': { rooms: [room] } }, undefined, { adapterMethods: {
+    'win-codex': { status: async () => row, send: async () => { sent++; return { result: 'accepted' }; } }
+  } });
+  const tick = [...f.intervals].find(item => item.fn.toString().includes('discussions.tick')).fn;
+  await tick();
+  assert.equal(f.files.get('discussions.json').rooms[0].delivery.status, 'queued');
+  Object.assign(row, { state: 'idle', workspacePath: 'C:/different' });
+  await tick();
+  const { delivery } = f.files.get('discussions.json').rooms[0];
+  assert.equal(delivery.status, 'failed');
+  assert.equal(delivery.reason, 'main_session_changed');
+  assert.equal(sent, 0);
+});
 
 test('看板只标记讨论室专用会话，保留同名、跨工作区和手动拉入的会话', async t => {
   const target = 'win-codex';
