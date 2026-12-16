@@ -46,7 +46,8 @@ test('Antigravity catalog is read-only, selects top-level summaries and never ex
   assert.equal(catalog().catalog.sessions.length, 2);
   const refreshed = catalog({ fresh: true });
   assert.equal(refreshed.catalog.sessions[0].sessionId, 'root-3');
-  assert.equal(refreshed.catalog.sessions[0].state, 'unknown');
+  assert.equal(refreshed.catalog.sessions[0].state, 'active');
+  assert.equal(refreshed.catalog.sessions[0].desktop, true);
 });
 
 test('missing or incompatible Antigravity data degrades independently of other clients', async () => {

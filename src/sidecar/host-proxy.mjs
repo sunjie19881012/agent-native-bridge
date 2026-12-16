@@ -6,6 +6,8 @@ import { validHostId } from '../shared/pairing.mjs';
 import { bodyJson, isLoopbackHost, listenLoopback, sendJson, tokenMatches } from './http.mjs';
 import { findSidecar, runtimeName, runtimeUrl } from './runtime.mjs';
 
+// Leave room for Windows argument quoting, executable path and conversation ID.
+export const desktopMessageLimit = 12_000;
 const reads = new Set(['/api/state', '/api/summary', '/api/projects']);
 const writes = new Set(['/api/refresh', '/api/prefs', '/api/create', '/api/agy-cli', '/api/answer',
   '/api/dispatch-queue', '/api/dispatch-queue/edit', '/api/review-triage', '/api/discussions', '/api/cage-quota/reset']);
@@ -42,7 +44,7 @@ export async function startHostProxy({ port, directory, callbacks, uiToken }) {
         return answer(200, { value: await callbacks.conversation(args[0]) ?? null });
       }
       if (body.action === 'send' && args.length === 3 && validHostId(args[0])
-          && typeof args[1] === 'string' && args[1].length <= 4000
+          && typeof args[1] === 'string' && args[1].length <= desktopMessageLimit
           && (args[2]?.projectId === undefined || validHostId(args[2].projectId))) {
         await callbacks.send(args[0], args[1], { projectId: args[2]?.projectId });
         return answer(200, { value: null });
@@ -93,7 +95,7 @@ export async function startHostProxy({ port, directory, callbacks, uiToken }) {
       const response = await fetch(runtimeUrl(runtime.port) + '/api/host-attach', {
         method: 'POST', redirect: 'error', signal: AbortSignal.timeout(800),
         headers: { 'Content-Type': 'application/json', 'X-Bridge-Relay-Token': runtime.nudgeToken },
-        body: JSON.stringify({ port: selectedPort, token: callbackToken, detach })
+        body: JSON.stringify({ port: selectedPort, token: callbackToken, detach, desktopMessageLimit })
       });
       if (response.ok) attached = detach ? undefined : { key: runtime.nudgeToken, at: Date.now() };
     } catch { /* the owner may close between discovery and attach */ }

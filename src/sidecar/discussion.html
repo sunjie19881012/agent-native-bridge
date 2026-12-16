@@ -631,6 +631,9 @@ const friendlyErrors = {
   antigravity_creation_unconfirmed: '未确认 Antigravity 会话已创建',
   antigravity_acp_unavailable: 'Antigravity 暂不可派单',
   antigravity_session_load_failed: '无法接续 Antigravity 原会话',
+  antigravity_desktop_unavailable: '未连上 AGY 桌面会话，请打开 AGY 后重试',
+  antigravity_session_read_only: '此会话目前仅可查看',
+  antigravity_desktop_message_too_long: '超过 AGY 桌面消息长度限制，请精简内容后重试',
   antigravity_start_unconfirmed: '未确认开始，投递失败',
   antigravity_start_not_verified: '无法核对后台会话，请先检查原会话',
   antigravity_prompt_rejected: 'Antigravity 拒绝了派单',
@@ -2045,7 +2048,8 @@ function sessions() {
   return configuredTargets().flatMap(target => {
     const state = targets[target];
     const rows = new Map([...(state.catalog?.sessions ?? []), ...(state.sessions ?? [])].map(row => [row.sessionId, row]));
-    return [...rows.values()].filter(row => row.workspacePath && row.sessionId).map(row => ({ ...row, target }));
+    return [...rows.values()].filter(row => row.workspacePath && row.sessionId && (!row.desktop || row.canSend))
+      .map(row => ({ ...row, target }));
   });
 }
 function renderChoices({ filters, search, list, filter, selection, chooseFilter, chooseSession, allowed = configuredTargets(), dispatch = false }) {
@@ -2143,8 +2147,11 @@ function addDraft(name, member, tasks) {
     const show = (data, reason) => {
       if (version === destinationVersion) modelPicker(field('model'), field('thinking'), id, data, runtime, reason);
     };
-    show(null, id ? '正在读取…' : '请先选择目标端');
-    if (id) void catalog(id, usingNew ? undefined : selection.sessionId).then(data => show(data)).catch(() => show(null));
+    if (!usingNew && selection?.desktop) show(null, '沿用 AGY 桌面设置');
+    else {
+      show(null, id ? '正在读取…' : '请先选择目标端');
+      if (id) void catalog(id, usingNew ? undefined : selection.sessionId).then(data => show(data)).catch(() => show(null));
+    }
     back.disabled = !host?.sessionId || (!usingNew && id === host.target && selection?.sessionId === host.sessionId);
     if (back.disabled) back.checked = false;
     field('destination').textContent = id ? (usingNew ? '新建 · ' : '已有 · ') + id

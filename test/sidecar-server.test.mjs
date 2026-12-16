@@ -1174,6 +1174,19 @@ const descendants = node => [node, ...node.children.flatMap(descendants)];
 const readerButton = (panel, name) => descendants(panel.get('session-info'))
   .find(node => node.tag === 'button' && (node.textContent === name || node.attributes['aria-label'] === name));
 
+test('吉米尼桌面会话按派单能力显示入口，原窗口离线仍能读记录', async () => {
+  for (const canSend of [false, true]) {
+    const row = { ...panelRow('win-antigravity', 'Desktop', 'idle'), desktop: true, canSend };
+    const snapshot = { prefs: { sessions: {} }, targets: { [row.target]: panelTarget([row]) } };
+    const f = await panelFixture(snapshot, '', { grouped: false, summary: { messages: [{ role: 'user', text: '原窗口消息' }] } });
+    assert.match(f.get('targets').textContent, canSend ? /桌面 · 可派单/ : /桌面 · 仅可查看/);
+    f.get('targets').children[0].events.click();
+    await flush();
+    assert.match(f.get('session-info').textContent, /原窗口消息/);
+    assert.equal(Boolean(readerButton(f, '直接发消息')), canSend);
+  }
+});
+
 test('会话待审批操作固定在消息滚动区外，翻阅历史和切换基本信息都能提交当前审批', async () => {
   const row = { ...panelRow('win-antigravity', 'agy-fixture', 'waiting_approval'),
     question: { id: 'pending-77', summary: '读取资料', options: [{ id: 'deny', label: '拒绝本次' }] } };

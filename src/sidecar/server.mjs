@@ -28,7 +28,7 @@ import { gitDispatchSummary, gitRunner } from './git-summary.mjs';
 import { reviewDispatch } from './review-dispatch.mjs';
 import { createHeartbeat, heartbeatMs } from './heartbeat.mjs';
 import { startRemotePanel } from './remote-panel.mjs';
-import { startHostProxy } from './host-proxy.mjs';
+import { desktopMessageLimit, startHostProxy } from './host-proxy.mjs';
 import { bodyJson, isLoopbackHost, isLoopbackOrigin, listenLoopback, sendJson, tokenMatches } from './http.mjs';
 import { dashboardUrlFor, defaultDashboardPort, runtimeName, runtimeUrl, validPort } from './runtime.mjs';
 import { applySamples, initialSnapshot, latestQuota, originTrackingMs, quotaSummary, recordDispatch, returnRoutes, watchIds } from './snapshot.mjs';
@@ -171,6 +171,12 @@ export async function startSidecar({
   }
 
   const hostConversation = id => callHost('conversation', lookupConversation, [id]);
+  adapters[antigravityCatalogTarget]?.setDesktopHost?.({
+    available: hasHost,
+    messageLimit: () => independent ? companion?.messageLimit ?? 4000 : desktopMessageLimit,
+    conversation: hostConversation,
+    send: (...args) => callHost('send', sendMessage, args, true)
+  });
   function refreshDshUsage(force = false) {
     const nowMs = clock();
     if (!hasDsh || closing || usageInFlight || (!force && nowMs - usageCheckedAt < quotaPeriodMs)) return;
@@ -682,6 +688,9 @@ export async function startSidecar({
     const receivingRooms = discussions.recipientIndex();
     for (const [target, info] of Object.entries(visibleTargets)) {
       const describe = row => {
+        if (target === antigravityCatalogTarget && row.desktop) {
+          row = { ...row, canSend: Boolean(row.canSend && hasHost() && info.reachable && !info.readOnly) };
+        }
         const roomCount = receivingRooms(row);
         if (roomCount) return { ...row, roomCount };
         const entry = discussionIndex.get(target + ':' + row.sessionId);
@@ -987,9 +996,12 @@ export async function startSidecar({
         if (!validPort(peer?.port) || peer.port === selectedPort || !/^[a-f0-9]{64}$/.test(peer?.token ?? '')) {
           return answer(400, { error: 'invalid_host_relay' });
         }
+        const connected = hasHost();
         if (peer.detach === true) {
           if (peer.port === companion?.port && tokenMatches(peer.token, companion.token)) companion = undefined;
-        } else companion = { port: peer.port, token: peer.token, expiresAt: clock() + 15_000 };
+        } else companion = { port: peer.port, token: peer.token, expiresAt: clock() + 15_000,
+          messageLimit: peer.desktopMessageLimit === desktopMessageLimit ? desktopMessageLimit : 4000 };
+        if (connected !== hasHost() && adapters[antigravityCatalogTarget]?.setDesktopHost) heartbeat.nudge(antigravityCatalogTarget);
         return answer(200, { ok: true });
       }
       const queueViaUi = url.pathname === '/api/dispatch-queue' && !request.headers['x-bridge-token']
@@ -1026,8 +1038,9 @@ export async function startSidecar({
         const sessionId = url.searchParams.get('sessionId');
         if (sessionId !== null && !isSession(sessionId)) return answer(400, { error: 'invalid_session' });
         const requiresPrompt = !optionalTargets.includes(target);
-        const supportsModel = requiresPrompt || target === 'win-antigravity'
-          || !!adapters[target].models && !(sessionId && cageTargets.includes(target));
+        const desktop = sessionId && target === antigravityCatalogTarget && adapters[target].descriptor?.(sessionId)?.desktop;
+        const supportsModel = !desktop && (requiresPrompt || target === 'win-antigravity'
+          || !!adapters[target].models && !(sessionId && cageTargets.includes(target)));
         let capabilities;
         const [projects, catalog] = await Promise.all([
           listProjects(target, value => { capabilities = value; }), supportsModel ? listModels(target, sessionId ?? undefined) : combineCodexCatalog(null, [])
@@ -1107,6 +1120,10 @@ export async function startSidecar({
         const target = antigravityCatalogTarget;
         const adapter = adapters[target];
         if (!adapter || body.target !== target) return answer(200, { result: 'not_sent', reason: 'antigravity_acp_unavailable' });
+        if (body.action === 'list') {
+          const limit = Number.isInteger(body.limit) && body.limit > 0 ? Math.min(body.limit, 100) : 30;
+          return answer(200, { sessions: await adapter.list(limit) });
+        }
         if (body.action === 'status' && isSession(body.sessionId)) return answer(200, await adapter.status(body.sessionId) ?? {});
         if (body.action === 'interrupt' && isSession(body.sessionId) && isSession(body.expectedTurnId)
             && workspaceKey(target, body.expectedWorkspace)) {

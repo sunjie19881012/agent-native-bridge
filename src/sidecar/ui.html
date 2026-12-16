@@ -862,7 +862,11 @@
 
   function canHostDiscussion(row) {
     return (dashboardMode() || state?.mode === 'antigravity') && ['win-codex', 'win-antigravity', 'win-dsh', 'cage-claude'].includes(row.target)
-      && row.workspacePath && !state?.targets?.[row.target]?.readOnly;
+      && row.workspacePath && (!row.desktop || row.canSend) && !state?.targets?.[row.target]?.readOnly;
+  }
+
+  function desktopLabel(row) {
+    return row.desktop ? '桌面 · ' + (row.canSend ? '可派单' : '仅可查看') : '';
   }
 
   function copyButton(row, label) {
@@ -921,6 +925,7 @@
     head.append(heading, sessionBadge(row, code, reachable));
     node.append(head);
     const meta = el('div', 'card-meta');
+    if (row.desktop) meta.append(el('span', 'pair-badge', desktopLabel(row)));
     if (row.discussion) meta.append(el('span', 'pair-badge', discussionLabel(row)));
     const owner = mainSessionLabel(pref.mainSession);
     if (owner) {
@@ -1109,7 +1114,7 @@
     const hide = button(pref.hidden ? '恢复显示' : '隐藏', () => change({ hidden: !pref.hidden }));
     let send;
     if (reachable && row.workspacePath && !state.targets[row.target]?.readOnly && code !== 'offline'
-        && !(row.cli && !row.cli.connected) && !isOwnSession(row)) {
+        && (!row.desktop || row.canSend) && !(row.cli && !row.cli.connected) && !isOwnSession(row)) {
       send = button('直接发消息', () => openMessage(row));
     }
     if (reader || !send) {
@@ -1232,7 +1237,9 @@
     modelLabel.append(model);
     effortLabel.append(thinking);
     options.append(modelLabel, effortLabel);
-    if (!notifyMain) {
+    if (row.desktop && !notifyMain) {
+      options.textContent = '沿用 AGY 桌面会话的模型和审批设置';
+    } else if (!notifyMain) {
       modelPicker(model, thinking, target, null, row.runtime, '正在读取…');
       void request('/api/projects?target=' + encodeURIComponent(target) + '&sessionId=' + encodeURIComponent(sessionId))
         .catch(() => null).then(data => modelPicker(model, thinking, target,
@@ -1252,7 +1259,8 @@
     if (bind) for (const [reviewTarget, info] of Object.entries(state.targets)) {
       if (info.readOnly || !info.reachable) continue;
       for (const candidate of mergedSessions(info).values()) {
-        if (!candidate.workspacePath || isOwnSession(candidate) || reviewTarget === target && candidate.sessionId === sessionId) continue;
+        if (!candidate.workspacePath || candidate.desktop && !candidate.canSend || isOwnSession(candidate)
+            || reviewTarget === target && candidate.sessionId === sessionId) continue;
         reviewer.append(Object.assign(el('option', '', reviewTarget + ' · ' + (candidate.title || candidate.sessionId)), {
           value: JSON.stringify({ reviewTarget, reviewSessionId: candidate.sessionId, reviewWorkspace: candidate.workspacePath })
         }));
@@ -1296,6 +1304,9 @@
         if (!['queued', 'accepted'].includes(result?.result)) {
           if (result?.result === 'not_sent') previous = undefined;
           if (notifyMain && result?.message) throw new Error(result.message);
+          if (result?.reason === 'antigravity_desktop_message_too_long') throw new Error('超过 AGY 桌面消息长度限制，请精简内容或取消附带 Git 摘要');
+          if (result?.reason === 'antigravity_desktop_unavailable') throw new Error('未连上 AGY 桌面会话，请打开 AGY 后重试');
+          if (result?.reason === 'antigravity_session_read_only') throw new Error('此会话目前仅可查看');
           if (result?.reason === 'model_unsupported') throw new Error('目标端不支持所选模型或强度，消息未发送');
           if (result?.reason === 'approval_mode_unsupported') throw new Error('目标端未确认审批模式，消息未发送');
           throw new Error(result?.result === 'not_sent' ? '消息未发出，请检查目标会话后重试' : '送达情况未知，请先核对目标会话');
@@ -1464,8 +1475,8 @@
     const status = readOnly && row.updatedAt ? new Date(row.updatedAt).toLocaleString([], {
       month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit'
     }) : code === 'active' ? labels.active : hasNewReply(row, code) ? '新回复' : '';
-    if (directory || status || row.cli || row.discussion) {
-      const subtitle = el('span', 'compact-sub', [row.discussion && discussionLabel(row, true), row.cli && '后台 CLI', directory, status].filter(Boolean).join(' · '));
+    if (directory || status || row.desktop || row.cli || row.discussion) {
+      const subtitle = el('span', 'compact-sub', [row.discussion && discussionLabel(row, true), desktopLabel(row), row.cli && '后台 CLI', directory, status].filter(Boolean).join(' · '));
       if (workspacePath) subtitle.title = workspacePath;
       main.append(subtitle);
     }

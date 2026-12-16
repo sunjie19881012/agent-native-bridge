@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { AntigravityAcp } from '../src/adapters/antigravity-acp.mjs';
+import { createAntigravityCatalog } from '../src/sidecar/antigravity-catalog.mjs';
 import { createAntigravityCliStore } from '../src/adapters/antigravity-cli-store.mjs';
 import { cliLiveness } from '../src/adapters/antigravity-cli-liveness.mjs';
 import { applySamples, initialSnapshot } from '../src/sidecar/snapshot.mjs';
@@ -37,10 +38,10 @@ function field(number, value) {
   return Buffer.concat([Buffer.from(tag < 128 ? [tag, data.length] : [tag % 128 + 128, tag >> 7, data.length]), data]);
 }
 
-function fixture() {
+function fixture(directory = 'antigravity-cli') {
   const id = '8623d791-a8b7-421d-86a8-c39a10fd6919';
   const home = mkdtempSync(path.join(os.tmpdir(), 'bridge-cli-fixture-'));
-  const root = path.join(home, '.gemini', 'antigravity-cli');
+  const root = path.join(home, '.gemini', directory);
   mkdirSync(path.join(root, 'conversations'), { recursive: true });
   const index = new DatabaseSync(path.join(root, 'conversation_summaries.db'));
   index.exec(`CREATE TABLE conversation_summaries (conversation_id, title, workspace_uris, last_modified_time,
@@ -57,6 +58,51 @@ function fixture() {
   db.close();
   return { home, id, index, root, workspace };
 }
+
+test('AGY 桌面派单只送往原会话，按任务编号读取新回复，服务重启后仍可核对', async t => {
+  const { home, root, index, id, workspace } = fixture('antigravity');
+  t.after(() => index.close());
+  index.exec("ALTER TABLE conversation_summaries ADD COLUMN project_id TEXT DEFAULT 'desktop-project'");
+  index.exec("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE'");
+  const env = { USERPROFILE: home };
+  const create = () => new AntigravityAcp({ catalog: createAntigravityCatalog({ env }), cli: createAntigravityCliStore({ env }),
+    open: () => assert.fail('desktop must not load through ACP') });
+  const adapter = create();
+  let runState = 'RUN_STATE_RUNNING';
+  const sent = [];
+  adapter.setDesktopHost({ available: () => true, messageLimit: () => 12000, conversation: async () => ({ runState }),
+    send: async (...args) => sent.push(args) });
+  const job = { sessionId: id, expectedWorkspace: workspace, prompt: 'Test', operationId: 'op2' };
+  assert.equal((await adapter.send(job)).reason, 'queue_waiting_for_idle');
+  assert.equal(sent.length, 0);
+  runState = 'RUN_STATE_IDLE';
+  assert.equal((await adapter.send(job)).result, 'accepted');
+  assert.deepEqual(sent, [[id, '[AGY_BRIDGE_OP:op2]\nTest', { projectId: 'desktop-project' }]]);
+  assert.equal((await adapter.status(id)).state, 'pending_start');
+  assert.equal((await adapter.send(job)).reason, 'duplicate_send');
+  assert.deepEqual((await adapter.read(id, { turnId: 'op2' })).messages, []);
+  const db = new DatabaseSync(path.join(root, 'conversations', id + '.db'));
+  t.after(() => db.close());
+  const step = db.prepare('INSERT INTO steps VALUES (?, ?, 3, 0, ?)');
+  step.run(3, 14, field(19, field(2, sent[0][1])));
+  index.exec("UPDATE conversation_summaries SET step_count=4, status='CASCADE_RUN_STATUS_RUNNING'");
+  assert.equal((await adapter.status(id)).state, 'active');
+  step.run(4, 15, field(20, field(8, 'Done')));
+  index.exec("UPDATE conversation_summaries SET step_count=5, status='CASCADE_RUN_STATUS_IDLE'");
+  for (const instance of [adapter, create()]) {
+    const status = await instance.status(id);
+    assert.equal(status.cli, undefined);
+    assert.deepEqual(status.latestTurn, { id: 'op2', status: 'completed' });
+    const page = await instance.read(id, { turnId: 'op2' });
+    assert.deepEqual(page.messages.map(row => row.text), ['Test', 'Done']);
+    assert.equal(page.cli, undefined);
+    const sample = await instance.heartbeat({ overlappingReturns: [id] });
+    assert.deepEqual(sample.sessions[0].recentTurns, [{ id: 'fixture-operation', status: 'completed' }]);
+    assert.equal(sample.catalog[0].recentTurns, undefined);
+    assert.deepEqual((await instance.read(id, { turnId: 'fixture-operation' })).messages.map(row => row.text),
+      ['Question', 'Public answer']);
+  }
+});
 
 test('CLI records expose steps and public answers without exposing internal payloads', async () => {
   const { home, id, index, workspace } = fixture();

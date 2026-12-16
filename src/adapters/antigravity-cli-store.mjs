@@ -15,7 +15,7 @@ const stepNames = new Map([[14, '用户输入'], [15, '模型回复'], [17, '会
 const marker = /^\[AGY_BRIDGE_OP:([A-Za-z0-9][A-Za-z0-9_.:-]{0,127})\](?:\r?\n|$)/;
 const decoder = new TextDecoder('utf-8', { fatal: true });
 
-// Read only the public text fields observed in the CLI trajectory format.
+// Desktop and CLI use separate databases with the same public trajectory fields.
 // Other protobuf fields include internal context, reasoning and tool output.
 function field(bytes, wanted) {
   let offset = 0;
@@ -106,11 +106,12 @@ export function createAntigravityCliStore({ env = process.env, clock = Date.now,
     return row.sessionId ? row : undefined;
   }
 
-  function inspect(id, { operationId, turnId, read = false, owned = false } = {}) {
+  function inspect(id, { operationId, turnId, read = false, owned = false, desktop, history = false } = {}) {
     if (!uuidPattern.test(id)) return { evidence: 'missing' };
-    list();
-    const indexed = catalog.get(id);
-    const file = path.join(root, 'conversations', id + '.db');
+    if (!desktop) list();
+    const indexed = desktop ?? catalog.get(id);
+    const directory = desktop ? path.join(path.dirname(root), 'antigravity') : root;
+    const file = path.join(directory, 'conversations', id + '.db');
     try {
       if (!statSync(file).isFile()) return { evidence: 'unknown' };
       return readDb(file, db => {
@@ -123,10 +124,15 @@ export function createAntigravityCliStore({ env = process.env, clock = Date.now,
           const match = marker.exec(text);
           const operationId = match?.[1];
           return { idx: row.idx, text: match ? text.slice(match[0].length) : text,
-            id: operationId ?? 'cli-step-' + row.idx, operationId };
+            id: operationId ?? (desktop ? 'desktop-step-' : 'cli-step-') + row.idx, operationId };
         });
         const prompt = turnId || operationId ? prompts.find(row => row.id === (turnId ?? operationId)) : prompts[0];
-        const evidence = { count, last, evidence: 'read', row: indexed && summary(id) };
+        const evidence = { count, last, evidence: 'read', row: desktop ?? (indexed && summary(id)) };
+        if (desktop && history) {
+          const reply = db.prepare('SELECT 1 FROM steps WHERE idx > ? AND idx < ? AND step_type = ? AND status = 3 LIMIT 1');
+          evidence.recentTurns = prompts.flatMap((item, i) => i && item.operationId
+            && reply.get(item.idx, prompts[i - 1].idx, replyStep) ? [{ id: item.operationId, status: 'completed' }] : []);
+        }
         if (!prompt) return evidence;
         const end = prompts.findLast(row => row.idx > prompt.idx)?.idx ?? (last ?? prompt.idx) + 1;
         const generated = Boolean(db.prepare('SELECT 1 FROM steps WHERE idx > ? AND idx < ? LIMIT 1').get(prompt.idx, end));
@@ -134,10 +140,18 @@ export function createAntigravityCliStore({ env = process.env, clock = Date.now,
           .get(prompt.idx, end, userStep));
         const current = prompt === prompts[0];
         const sameInput = indexed?.inputIndex === -1 || indexed?.inputIndex === prompt.idx;
-        const settled = indexed?.state === 'idle' && indexed.cli.stepCount === count
+        const settled = !desktop && indexed?.state === 'idle' && indexed.cli.stepCount === count
           && sameInput;
         let status;
         if (!current) status = 'completed';
+        else if (desktop) {
+          if (desktop.state === 'interrupted') status = 'interrupted';
+          else if (desktop.state === 'active') status = 'inProgress';
+          else if (desktop.state === 'idle' && (desktop.stepCount == null || desktop.stepCount === count)
+              && db.prepare('SELECT 1 FROM steps WHERE idx > ? AND step_type = ? AND status = 3 LIMIT 1').get(prompt.idx, replyStep)) {
+            status = 'completed';
+          }
+        }
         else if (indexed?.killed) status = 'interrupted';
         else if (settled && progressed) status = 'completed';
         else if (indexed?.cli.runEvidence) {
@@ -177,7 +191,7 @@ export function createAntigravityCliStore({ env = process.env, clock = Date.now,
         })) };
       });
     } catch (error) {
-      return { evidence: error.code === 'ENOENT' || error.code === 'ENOTDIR' ? 'missing' : 'unknown', row: summary(id) };
+      return { evidence: error.code === 'ENOENT' || error.code === 'ENOTDIR' ? 'missing' : 'unknown', row: desktop ?? summary(id) };
     }
   }
 

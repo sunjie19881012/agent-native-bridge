@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import { nativeRpc } from '../shared/rpc.mjs';
 import { workspaceKey } from '../shared/state.mjs';
-import { BridgeError, notSent } from '../shared/errors.mjs';
+import { BridgeError, notSent, unknownOutcome } from '../shared/errors.mjs';
 import { formatConversation, publicMessage, redact } from '../shared/conversation.mjs';
 import { supportsApproval, workspaceProjects } from '../shared/creation.mjs';
 import { coversRead, readRequest, regularFile } from './antigravity-reads.mjs';
@@ -54,6 +54,8 @@ export class AntigravityAcp {
 
   enableNotifications(directory) { this.#notificationDirectory = directory; }
 
+  setDesktopHost(host) { this.desktopHost = host; }
+
   notificationSender(key) { return this.#notificationKeys.get(key); }
 
   notificationServer() {
@@ -73,6 +75,8 @@ export class AntigravityAcp {
     Object.assign(this, { program, catalog, cli, open, clock, timers, startTimeoutMs });
     this.rows = new Map();
     this.operations = new Set();
+    this.desktopPending = new Map();
+    this.desktopTurns = new Map();
     this.readingOptions = new Map();
     this.catalogCache = new Map();
     this.modelEfforts = new Map();
@@ -154,7 +158,11 @@ export class AntigravityAcp {
     void this.connection().then(client => client.reject(id)).catch(() => {});
   }
 
-  history() { return this.catalog({ fresh: true })?.catalog?.sessions ?? []; }
+  history() {
+    const snapshot = this.catalog({ fresh: true });
+    const rows = snapshot?.catalog?.sessions ?? [];
+    return snapshot?.reachable === false ? rows.map(row => ({ ...row, stale: true })) : rows;
+  }
   descriptor(id) { return this.cli?.summary(id) ?? this.history().find(row => row.sessionId === id); }
   all() {
     const catalog = [...this.history(), ...this.cli?.list() ?? []];
@@ -163,7 +171,7 @@ export class AntigravityAcp {
   projection(row) {
     const { target, sessionId, workspacePath, title, state, updatedAt, latestTurn, runtime, question } = row;
     const pending = publicQuestion(question);
-    const disk = row.cli ?? this.cli?.summary(sessionId)?.cli;
+    const disk = row.desktop ? undefined : row.cli ?? this.cli?.summary(sessionId)?.cli;
     const owned = Boolean(this.client && row.loading);
     const cli = (disk || row.createdInCli || row.readGrants?.length) && { ...disk, connected: owned,
       ...(row.readGrants?.length && { readGrants: row.readGrants }),
@@ -177,15 +185,28 @@ export class AntigravityAcp {
       ...(runtime && { runtime }), ...(pending && { question: pending }),
       ...(['pending_start', 'active', 'waiting_approval'].includes(state) && latestTurn && { activeTurnId: latestTurn.id }) };
   }
-  async list(limit = 30) {
+  async list(limit = 30, watched = []) {
     return Promise.all(this.all().sort((a, b) => String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? '')))
-      .slice(0, limit).map(row => this.inspectStatus(row.sessionId, row)));
+      .filter((row, index) => index < limit || watched.includes(row.sessionId) || this.desktopPending.has(row.sessionId))
+      .map(row => this.inspectStatus(row.sessionId, row)));
   }
-  async heartbeat() { const sessions = await this.list(100); return { sessions, catalog: sessions }; }
+  async heartbeat({ sessionIds = [], overlappingReturns = [] } = {}) {
+    const sessions = await this.list(100, sessionIds);
+    if (!overlappingReturns.length) return { sessions, catalog: sessions };
+    // Another message may have arrived before the next heartbeat. Only match
+    // earlier dispatches that have a public reply before the next user input.
+    const tracked = sessions.map(row => {
+      if (!row.desktop || !overlappingReturns.includes(row.sessionId)) return row;
+      const history = this.cli?.inspect(row.sessionId, { desktop: row, history: true });
+      return history?.recentTurns ? { ...row, recentTurns: history.recentTurns } : row;
+    });
+    return { sessions: tracked, catalog: sessions };
+  }
   async status(id) { return this.inspectStatus(id, this.rows.get(id) ?? this.descriptor(id)); }
 
   inspectStatus(id, row) {
     if (!row) return undefined;
+    if (row.desktop) return this.desktopStatus(row);
     if (row.prompt && !row.prompt.finished) {
       const disk = this.cli?.inspect(id, { operationId: row.latestTurn.id, owned: true });
       this.observeDisk(row, row.prompt, disk);
@@ -202,6 +223,34 @@ export class AntigravityAcp {
       }
     }
     return this.projection(row);
+  }
+
+  desktopStatus(row) {
+    const { sessionId, updatedAt, stepCount, state } = row;
+    const pending = this.desktopPending.get(sessionId);
+    const cached = this.desktopTurns.get(sessionId);
+    let latestTurn = cached?.latestTurn;
+    if (pending || !cached || cached.updatedAt !== updatedAt || cached.stepCount !== stepCount || cached.state !== state) {
+      latestTurn = this.cli?.inspect(sessionId, { desktop: row })?.latestTurn;
+      if (latestTurn && state === 'idle') {
+        if (this.desktopTurns.size >= 128) this.desktopTurns.delete(this.desktopTurns.keys().next().value);
+        this.desktopTurns.set(sessionId, { updatedAt, stepCount, state, latestTurn });
+      } else this.desktopTurns.delete(sessionId);
+    }
+    let current = state;
+    if (pending) {
+      if (latestTurn?.id === pending.id) this.desktopPending.delete(sessionId);
+      else if (this.clock() < pending.until) {
+        current = 'pending_start';
+        latestTurn = { id: pending.id, status: 'queued' };
+      } else {
+        this.desktopPending.delete(sessionId);
+        current = 'unknown';
+        latestTurn = { id: pending.id, status: 'unknown' };
+      }
+    }
+    const canSend = Boolean(this.desktopHost?.available() && row.workspacePath && !row.stale && current === 'idle');
+    return { ...this.projection({ ...row, state: current, latestTurn }), desktop: true, canSend };
   }
   async projects() { return workspaceProjects(target, this.all().map(row => ({ path: row.workspacePath }))); }
   pendingQuestion(id, scope) {
@@ -427,6 +476,11 @@ export class AntigravityAcp {
     if (!workspace || workspace !== workspaceKey(target, descriptor?.workspacePath)) return notSent('session_identity_mismatch');
     if (existing?.prompt?.finished) return notSent('antigravity_previous_turn_unconfirmed');
     if (mode === 'steer') return notSent('state_changed_before_send');
+    if (descriptor.desktop) {
+      if (model || thinking) return notSent('model_unsupported');
+      if (approvalMode) return notSent('approval_mode_unsupported');
+      return this.sendDesktop(descriptor, prompt, operationId, recall && resumeAfter);
+    }
     if (recall && resumeAfter) {
       const previous = this.inspectStatus(sessionId, descriptor);
       if (previous.latestTurn?.id !== resumeAfter || !['failed', 'interrupted', 'completed'].includes(previous.latestTurn.status)
@@ -469,6 +523,40 @@ export class AntigravityAcp {
     if (failure) return notSent(failure);
     if (row.state !== 'idle' || this.operations.has(operationId)) return notSent('queue_waiting_for_idle');
     return this.startPrompt(client, row, prompt, operationId);
+  }
+
+  async sendDesktop(row, prompt, operationId, resumeAfter) {
+    const host = this.desktopHost;
+    const { sessionId, projectId } = row;
+    if (!host?.available() || row.stale) return notSent('antigravity_desktop_unavailable');
+    if (this.operations.has(operationId)) return notSent('duplicate_send');
+    const text = '[AGY_BRIDGE_OP:' + operationId + ']\n' + prompt;
+    if (text.length > host.messageLimit()) return notSent('antigravity_desktop_message_too_long');
+    const status = this.desktopStatus(row);
+    if (['pending_start', 'active'].includes(status.state)) return notSent('queue_waiting_for_idle');
+    if (!status.canSend) return notSent('antigravity_session_read_only');
+    if (resumeAfter && status.latestTurn?.id !== resumeAfter) return notSent('target_execution_changed');
+    const info = await host.conversation(sessionId).catch(() => null);
+    if (info?.runState === 'RUN_STATE_RUNNING') return notSent('queue_waiting_for_idle');
+    if (info?.runState !== 'RUN_STATE_IDLE' || !host.available()) return notSent('antigravity_desktop_unavailable');
+    const fresh = this.descriptor(sessionId);
+    if (!fresh?.desktop || fresh.stale || fresh.projectId !== projectId
+        || workspaceKey(target, fresh.workspacePath) !== workspaceKey(target, row.workspacePath)) {
+      return notSent('session_identity_mismatch');
+    }
+    if (this.operations.has(operationId)) return notSent('duplicate_send');
+    if (fresh.state !== 'idle' || fresh.updatedAt !== row.updatedAt || this.desktopPending.has(sessionId)) {
+      return notSent('queue_waiting_for_idle');
+    }
+    this.operations.add(operationId);
+    this.desktopPending.set(sessionId, { id: operationId, until: this.clock() + this.startTimeoutMs });
+    try {
+      await host.send(sessionId, text, { projectId });
+      return { result: 'accepted', sessionId, turnId: operationId, operationId, receipt: 'pending_start' };
+    } catch {
+      // The host may already have accepted it. Never replay through ACP or create a replacement.
+      return unknownOutcome(operationId);
+    }
   }
 
   startPrompt(client, row, prompt, operationId) {
@@ -608,7 +696,8 @@ export class AntigravityAcp {
   async read(sessionId, { limit = 3, maxChars = 12_000, turnId } = {}) {
     const row = this.rows.get(sessionId);
     const descriptor = row ?? this.descriptor(sessionId);
-    const disk = this.cli?.inspect(sessionId, { turnId: turnId ?? row?.latestTurn?.id, read: true, owned: Boolean(row?.prompt) });
+    const disk = this.cli?.inspect(sessionId, { turnId: turnId ?? row?.latestTurn?.id, read: true, owned: Boolean(row?.prompt),
+      ...(descriptor?.desktop && { desktop: descriptor }) });
     const native = (row?.messages ?? []).filter(message => !turnId || message.turnId === turnId);
     const matched = disk?.messages ?? [];
     const messages = [...native];
@@ -620,7 +709,7 @@ export class AntigravityAcp {
       messages: messages.slice(-limit).reverse() }, maxChars);
     const toolCalls = row?.latestTurn?.id && (!turnId || turnId === row.latestTurn.id) ? [...row.toolCalls.values()] : [];
     return { ...page, ...(toolCalls.length && { toolCalls }),
-      ...(disk?.steps && { steps: disk.steps, cli: { ...disk.row?.cli, stepCount: disk.count } }) };
+      ...(!descriptor?.desktop && disk?.steps && { steps: disk.steps, cli: { ...disk.row?.cli, stepCount: disk.count } }) };
   }
 
   async close() {

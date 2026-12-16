@@ -163,7 +163,10 @@ export function createToolInvoker(adapters, {
       const fromCache = value => ({ ...value, sessions: value.sessions.slice(0, limit) });
       if (!args.fresh && cached && !cached.stale) return [id, fromCache(cached.value), cached.age, false];
       try {
-        const value = { reachable: true, sessions: await adapters[id].list(limit) };
+        // Only the running sidecar knows whether the AGY desktop relay is attached.
+        const hosted = id === antigravityTarget && acpDispatch
+          ? await acpDispatch({ action: 'list', target: id, limit }) : null;
+        const value = { reachable: true, sessions: hosted?.sessions ?? await adapters[id].list(limit) };
         live[id] = value;
         return [id, value, 0, false];
       } catch (error) {

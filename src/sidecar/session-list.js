@@ -96,7 +96,7 @@ function sessionButton(item, selected) {
   if (row.roomCount) title.append(el('span', 'muted', ' · ' + row.roomCount + ' 间讨论'));
   if (pref.starred) title.append(el('span', 'star', ' ★'));
   const directory = row.workspacePath?.split(/[\\/]+/).filter(Boolean).at(-1);
-  const source = [row.discussion && discussionLabel(row, true), person, client, row.cli && '后台 CLI'].filter(Boolean).join(' · ');
+  const source = [row.discussion && discussionLabel(row, true), person, client, desktopLabel(row), row.cli && '后台 CLI'].filter(Boolean).join(' · ');
   const mode = row.runtime?.approvalMode;
   const notice = codexApprovalNotice(mode);
   const subtitle = el('span', 'session-source', source + (directory ? ' / ' + directory : ''));
@@ -199,6 +199,7 @@ function sessionDetail(item) {
   title.title = title.textContent;
   const meta = el('div', 'reader-meta');
   meta.append(sessionBadge(row, code, info.reachable));
+  if (row.desktop) meta.append(el('span', 'pair-badge', desktopLabel(row)));
   if (row.discussion) meta.append(el('span', 'pair-badge', discussionLabel(row)));
   const model = [row.runtime?.model, row.runtime?.thinking, approvalLabel(row.runtime?.approvalMode)].filter(Boolean).join(' · ');
   if (model) {

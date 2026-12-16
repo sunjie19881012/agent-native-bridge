@@ -32,8 +32,10 @@ export function createAntigravityCatalog({ env = process.env, clock = Date.now }
       const store = new DatabaseSync(file, { readOnly: true });
       try {
         // This is a presentation catalog. Do not select prompts, responses, previews or raw summaries.
+        const columns = new Set(store.prepare('PRAGMA table_info(conversation_summaries)').all().map(row => row.name));
         const rows = store.prepare(`
-          SELECT conversation_id, title, workspace_uris, last_modified_time, status, killed, project_id
+          SELECT conversation_id, title, workspace_uris, last_modified_time, status, killed, project_id,
+            ${columns.has('step_count') ? 'step_count' : 'NULL'} AS step_count
           FROM conversation_summaries
           WHERE COALESCE(nesting_depth, 0) = 0 AND COALESCE(parent_conversation_id, '') = ''
           ORDER BY last_modified_time DESC, conversation_id
@@ -42,11 +44,13 @@ export function createAntigravityCatalog({ env = process.env, clock = Date.now }
           const updated = Date.parse(row.last_modified_time);
           return {
             target: antigravityCatalogTarget, sessionId: row.conversation_id,
+            desktop: true, stepCount: row.step_count,
             title: cleanPairText(row.title, 160) || 'Antigravity 会话',
             ...(validHostId(row.project_id) && { projectId: row.project_id }),
             workspacePath: workspacePath(row.workspace_uris),
             updatedAt: Number.isFinite(updated) ? new Date(updated).toISOString() : null,
-            state: row.killed === 1 ? 'interrupted' : row.status === 'CASCADE_RUN_STATUS_IDLE' ? 'idle' : 'unknown'
+            state: row.killed === 1 ? 'interrupted' : row.status === 'CASCADE_RUN_STATUS_IDLE' ? 'idle'
+              : row.status === 'CASCADE_RUN_STATUS_RUNNING' ? 'active' : 'unknown'
           };
         });
         return snapshot = { readOnly: true, reachable: true, sampledAt, sessions: [], catalog: { sampledAt, sessions } };

@@ -10,6 +10,8 @@ import { readLocalJson } from '../src/shared/bridge-cache.mjs';
 import { listenLoopback } from '../src/sidecar/http.mjs';
 import { dashboardUrlFor, findSidecar, runtimeName, startOwnedSidecar } from '../src/sidecar/runtime.mjs';
 import { runSidecar, startSidecar } from '../src/sidecar/server.mjs';
+import { AntigravityAcp } from '../src/adapters/antigravity-acp.mjs';
+import { createToolInvoker } from '../src/mcp/server.mjs';
 
 const mockAdapters = () => {
   const heartbeat = async () => ({ sessions: [], catalog: [] });
@@ -240,6 +242,65 @@ test('固定端口被其他程序占用时，Antigravity 侧栏记录警告并�
   assert.equal((await findSidecar(directory)).dashboardPort, null);
   assert.equal((await findSidecar(directory)).url, dashboardUrlFor(app.port));
   assert.equal(await fetch(baseUrl(fixed)).then(response => response.text()), 'unrelated');
+});
+
+test('吉米尼桌面派单经过独立服务和原生宿主，断开时只读，忙时排队，回执丢失不重投', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'bridge-native-dispatch-'));
+  const target = 'win-antigravity';
+  const row = { target, desktop: true, sessionId: 'native-fixture', projectId: 'fixture-project',
+    workspacePath: 'E:\\fixture', state: 'idle' };
+  let loaded = 0;
+  const adapter = new AntigravityAcp({ catalog: () => ({ catalog: { sessions: [row] } }),
+    open: async () => { loaded++; throw new Error('unexpected ACP'); } });
+  const app = await startOwnedSidecar(directory, () => start(directory, 'standalone', {
+    adapters: { ...mockAdapters(), [target]: adapter }, readAgyQuota: async () => null, readAntigravity: () => null, warn: () => {}
+  }));
+  t.after(() => app.close());
+  const runtime = await readLocalJson(runtimeName, { directory });
+  const post = async (route, data) => {
+    const response = await fetch(baseUrl(runtime.port) + route, { method: 'POST', body: JSON.stringify(data),
+      headers: { 'Content-Type': 'application/json', 'X-Bridge-Token': runtime.nudgeToken } });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const invoke = createToolInvoker({ [target]: adapter }, { autoWake: false, loadState: async () => null,
+    acpDispatch: data => post('/api/acp', data), queueDispatch: data => post('/api/dispatch-queue', data) });
+  const list = async () => (await invoke('bridge_list', { target, fresh: true })).targets[target].sessions[0];
+  const send = async (operationId, prompt = '模拟消息', override = {}, waitForReceipt = true) => {
+    const args = { target, operationId, prompt, sessionId: row.sessionId, expectedWorkspace: row.workspacePath, ...override };
+    let result = await invoke('bridge_send', args);
+    for (let i = 0; waitForReceipt && result.result === 'queued' && i < 30; i++) {
+      await delay(20);
+      result = await invoke('bridge_send', args);
+    }
+    return result;
+  };
+  assert.equal((await list()).canSend, false);
+  assert.equal((await send('offline')).reason, 'antigravity_desktop_unavailable');
+  let runState = 'RUN_STATE_IDLE';
+  const sent = [];
+  const proxy = await runSidecar({ AGENT_NATIVE_BRIDGE_HOME: directory, ANTIGRAVITY_SIDECAR_UI_TOKEN: 'test-token' }, {
+    lookupConversation: async id => id === row.sessionId ? { runState } : null,
+    sendMessage: async (...args) => { sent.push(args); throw new Error('lost receipt'); }
+  });
+  t.after(() => proxy.close());
+  await fetch(baseUrl(proxy.port) + '/api/state', { headers: { 'X-Sidecar-Token': 'test-token' } });
+  assert.equal((await list()).canSend, true);
+  assert.equal((await send('wrong', '模拟', { expectedWorkspace: 'E:\\other' })).reason, 'session_identity_mismatch');
+  const oversized = await send('too-long', '字'.repeat(12000));
+  assert.equal(oversized.reason, 'antigravity_desktop_message_too_long', JSON.stringify(oversized));
+  assert.equal((await send('override', '模拟', { thinking: 'high' })).reason, 'model_unsupported');
+  runState = 'RUN_STATE_UNKNOWN';
+  assert.equal((await send('unknown-state')).result, 'not_sent');
+  assert.equal(sent.length, 0);
+  runState = 'RUN_STATE_IDLE';
+  const long = '模拟'.repeat(2100);
+  assert.equal((await send('lost', long)).result, 'unknown');
+  assert.equal((await send('lost', long)).result, 'unknown');
+  assert.deepEqual(sent, [[row.sessionId, '[AGY_BRIDGE_OP:lost]\n' + long, { projectId: row.projectId }]]);
+  runState = 'RUN_STATE_RUNNING';
+  assert.equal((await send('busy', '稍后再发', {}, false)).result, 'queued');
+  assert.equal(loaded, 0);
 });
 
 test('Antigravity 侧栏和宿主回调共用独立看板，重启后自动重连且不接管端口', { timeout: 12_000 }, async t => {
