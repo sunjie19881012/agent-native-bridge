@@ -137,6 +137,20 @@ async function fixture(t, saved = {}, configuredDsh, {
   };
 }
 
+test('看板刷新只核验跟踪中的 Codex 会话，目录同步显示本轮审批', async t => {
+  const f = await fixture(t, {}, undefined, { adapterMethods: { [target]: {
+    async checkApprovals(rows) {
+      for (const row of rows) row.runtime = { approvalMode: 'codex-user' };
+    }
+  } } });
+  f.extraSessions.push({ target, sessionId: 'history', workspacePath: '/mock', state: 'idle' });
+  const result = await f.request('POST', '/api/refresh?reason=manual', {});
+  const { sessions, catalog } = result.body.targets[target];
+  assert.equal(sessions.find(row => row.sessionId === id).runtime.approvalMode, 'codex-user');
+  assert.equal(catalog.sessions.find(row => row.sessionId === id).runtime.approvalMode, 'codex-user');
+  assert.equal(catalog.sessions.find(row => row.sessionId === 'history').runtime, undefined);
+});
+
 test('生产默认绑定 127.0.0.1 的系统分配端口，关闭后清理运行时记录', { timeout: 10_000 }, async t => {
   const files = new Map();
   const app = await startSidecar({

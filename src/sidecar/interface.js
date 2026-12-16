@@ -8,7 +8,20 @@ const validPanelId = value => typeof value === 'string' && value.length === 36
 
 function approvalLabel(mode) {
   return ({ auto: 'Auto · 自动审核', default: '默认审批', 'workspace-write': '工作区写入',
+    'codex-auto': '帮我批准', 'codex-user': '本人审批', 'codex-custom': '自定义审批',
+    'codex-full': '完全访问', 'codex-never': '不请求审批', 'codex-unknown': '审批未核实',
     'accept-edits': '自动接受编辑', plan: '规划模式', custom: '自定义审批', 'danger-full-access': '完全访问' })[mode] || mode;
+}
+
+function codexWarningLabel(mode) {
+  return (mode === 'codex-unknown' ? '' : '启动时') + approvalLabel(mode);
+}
+
+function codexApprovalNotice(mode) {
+  if (!mode?.startsWith('codex-')) return '';
+  if (mode === 'codex-unknown') return '未读到本轮审批设置，请在 Codex 中核对。';
+  return '本轮启动时为「' + approvalLabel(mode) + '」。' + (mode === 'codex-auto'
+    ? '后续切换以 Codex 为准。' : '如需「帮我批准」，请在 Codex 原会话中切换。');
 }
 
 function approvalPicker(model, target, catalog, runtime, reason, option) {

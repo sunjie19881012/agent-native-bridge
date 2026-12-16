@@ -96,7 +96,14 @@ function sessionButton(item, selected) {
   if (pref.starred) title.append(el('span', 'star', ' ★'));
   const directory = row.workspacePath?.split(/[\\/]+/).filter(Boolean).at(-1);
   const source = [person, client, row.cli && '后台 CLI'].filter(Boolean).join(' · ');
+  const mode = row.runtime?.approvalMode;
+  const notice = codexApprovalNotice(mode);
   const subtitle = el('span', 'session-source', source + (directory ? ' / ' + directory : ''));
+  if (!own && notice && mode !== 'codex-auto') {
+    const warning = el('span', 'codex-approval-warning', codexWarningLabel(mode) + ' · ');
+    warning.title = notice;
+    subtitle.prepend(warning);
+  }
   subtitle.title = row.workspacePath || source;
   const status = queued && code !== 'waiting_approval' ? 'queued' : code;
   const label = status === 'queued' ? '回推排队' : code === 'waiting_approval' && row.question ? '待审批' : labels[code] || '待确认';
@@ -106,7 +113,7 @@ function sessionButton(item, selected) {
   const reply = summaries.get(key)?.messages?.findLast(m => m.role === 'assistant')?.text;
   const preview = row.question?.summary || pref.returnError || (queued && '回推排队中 · 第 ' + queued.position + ' 位')
     || pref.returnNotice || reply || (pref.mainSession && '主会话：' + mainSessionLabel(pref.mainSession))
-    || [row.runtime?.model, row.runtime?.thinking, approvalLabel(row.runtime?.approvalMode), row.runtime?.stage].filter(Boolean).join(' · ') || row.workspacePath;
+    || [row.runtime?.model, row.runtime?.thinking, (!notice || mode === 'codex-auto') && approvalLabel(mode), row.runtime?.stage].filter(Boolean).join(' · ') || row.workspacePath;
   if (preview) control.append(el('span', 'session-preview', preview));
   return control;
 }
@@ -151,7 +158,7 @@ function readerInfo({ row, pref }) {
   const runtime = row.runtime ?? {};
   for (const [label, value] of [
     ['工作区', row.workspacePath], ['主会话', mainSessionLabel(pref.mainSession)],
-    ['模型', runtime.model], ['思考强度', runtime.thinking], ['审批模式', approvalLabel(runtime.approvalMode)], ['阶段', runtime.stage],
+    ['模型', runtime.model], ['思考强度', runtime.thinking], ['审批模式', codexApprovalNotice(runtime.approvalMode) || approvalLabel(runtime.approvalMode)], ['阶段', runtime.stage],
     ['耗时', elapsedTime(runtime)], ['Token', Number.isFinite(runtime.tokens) ? runtime.tokens.toLocaleString() : ''],
     ['最后活动', row.updatedAt && new Date(row.updatedAt).toLocaleString('zh-CN')],
     ['客户端', row.target], ['会话 ID', row.sessionId]
@@ -198,6 +205,8 @@ function sessionDetail(item) {
   const duration = elapsedTime(row.runtime);
   if (duration) meta.append(el('span', '', duration));
   head.append(identity, title, meta);
+  const notice = codexApprovalNotice(row.runtime?.approvalMode);
+  if (notice && row.runtime.approvalMode !== 'codex-auto') head.append(el('div', 'codex-approval-warning', notice));
   const footer = el('footer', 'reader-footer');
   if (!info.readOnly) {
     const { primary, secondary } = sessionActions(row, key, pref, info.reachable, code, true);

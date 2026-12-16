@@ -599,6 +599,8 @@ export async function startSidecar({
               || returnRoutes(session).some(route => route.turnId && route.turnId !== session.latestTurn?.id)).map(session => session.sessionId),
             ...(cageTargets.includes(target) && { previousSessions: row.sessions })
           });
+          // Codex 目录与跟踪列表共享会话对象，历史目录无需逐条核验。
+          await adapters[target].checkApprovals?.(sample.sessions);
           return [target, { ...await matchOriginTurns(target, adapters[target], row.sessions, sample), quotaChecked: includeQuota }];
         } catch (error) {
           return [target, { error: errorDetails(error) }];

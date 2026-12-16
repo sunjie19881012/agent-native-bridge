@@ -1,6 +1,7 @@
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { createRolloutReader } from './win-rollout.mjs';
+import { createApprovalCheck } from './codex-approvals.mjs';
 import { connectPipe } from './win-pipe.mjs';
 import { readLocalCodexModels as readCodexModels } from '../shared/codex-models.mjs';
 import { stateDirectory } from '../shared/config.mjs';
@@ -116,6 +117,7 @@ export class WinCodex extends DesktopCodex {
       rollout: rollout ?? createRolloutReader(config.win.sessionsRoot)
     });
     this.hasExplicitBinding = Boolean(binding);
+    this.checkApprovals = createApprovalCheck('win-codex', config);
     this.discovery = { config, env, io, platform, createSocket };
     this.clock = clock;
     this.lastHealthyEndpoint = null;

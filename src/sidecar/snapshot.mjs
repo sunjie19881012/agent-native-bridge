@@ -85,6 +85,9 @@ function mergeSession(prior, { dispatchMatches, recentTurns, ...current }, now, 
     tracking: track && !finished && !current.approvalTimedOut && now - track.acceptedAt < originTrackingMs ? track : null,
     ...expireReturns(prior, now)
   };
+  if (next.tracking && !tracked && next.runtime?.approvalMode?.startsWith('codex-')) {
+    next.runtime = { ...next.runtime, approvalMode: 'codex-unknown' };
+  }
   const observed = new Map((recentTurns ?? []).map(turn => [turn.id, turn.status]));
   if (latest?.id) observed.set(latest.id, latest.status);
   const identity = { target: current.target, sessionId: current.sessionId, title: current.title };
@@ -180,6 +183,8 @@ export function recordDispatch(state, notice, now, primary = true) {
     target: notice.target, sessionId: notice.sessionId, title: '', state: 'unknown',
     workspacePath: notice.workspacePath, activeTurnId: null, activeFlags: [], updatedAt: null,
     ...previous,
+    ...(primary && !sameTurn && previous?.runtime?.approvalMode?.startsWith('codex-')
+      && { runtime: { ...previous.runtime, approvalMode: 'codex-unknown' } }),
     pendingReturns: append ? [...pendingReturns, { source, turnId, beforeTurnId: notice.beforeTurnId ?? null,
       acceptedAt: now, workspacePath: notice.workspacePath }] : pendingReturns,
     ...(primary && { unread: null, returnExpiredAt: null }),

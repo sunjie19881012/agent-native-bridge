@@ -4,6 +4,7 @@ import { promisify } from 'node:util';
 import { connectDaemon } from './ssh-daemon.mjs';
 import { connectRemoteDesktop } from './ssh-desktop.mjs';
 import { DesktopCodex } from './desktop-codex.mjs';
+import { createApprovalCheck } from './codex-approvals.mjs';
 import { sshRelayArgs } from './ssh-relay.mjs';
 import { codexChoiceAllowed, codexModelsRelay, combineCodexCatalog } from '../shared/codex-models.mjs';
 import { readPublicPage } from '../shared/conversation.mjs';
@@ -24,6 +25,7 @@ function responseArray(result, field) {
 export class RemoteCodex {
   constructor(config, { spawnProcess, openDaemon, execModels = runSsh, clock = Date.now } = {}) {
     this.config = config.remote;
+    this.checkApprovals = createApprovalCheck(target, config);
     this.spawnProcess = spawnProcess;
     this.execModels = execModels;
     this.clock = clock;

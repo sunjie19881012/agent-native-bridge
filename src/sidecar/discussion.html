@@ -260,6 +260,8 @@ body > .status { grid-row: 2; }
 .room-approval .row { min-width: 0; flex-wrap: wrap; }
 .room-approval button { white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
 .member-card.waiting-approval { border-color: var(--gold); background: var(--cream); }
+.codex-approval-warning { color: var(--gold); font-size: 12px; }
+.member-card .codex-approval-warning { grid-column: 1 / -1; justify-self: start; }
 .member-card.waiting-approval .state-badge { font-weight: 700; }
 .room-toolbar progress { border: 0; width: 94px; height: 6px; border-radius: 4px; overflow: hidden; appearance: none; }
 progress::-webkit-progress-bar { background: var(--line); }
@@ -776,6 +778,8 @@ function memberActions(member, value) {
   const heading = node('div', undefined, 'row');
   heading.append(node('strong', displayName(member), 'grow'), chip(roleNames[member.role]), memberBadge(member));
   menu.append(heading);
+  const notice = codexApprovalNotice(member.turnApproval);
+  if (notice) menu.append(node('p', notice, member.turnApproval === 'codex-auto' ? 'muted' : 'codex-approval-warning'));
   for (const grant of member.readGrants ?? []) {
     const line = node('div', undefined, 'room-approval');
     const scope = grant.scope === 'directory' ? '本会话可读目录及子目录' : '本会话可读文件';
@@ -932,10 +936,15 @@ function renderMembers(value) {
     caption.append(node('span', ' ' + roleNames[member.role]));
     identity.append(caption, node('small', [
       targetNames[member.target] ?? member.target, member.ready?.model ?? member.model,
-      member.ready?.thinking ?? member.thinking, approvalLabel(member.ready?.approvalMode), member.existing && '沿用现有会话'
+      member.ready?.thinking ?? member.thinking, (!member.turnApproval || member.turnApproval === 'codex-auto') && approvalLabel(member.turnApproval ?? member.ready?.approvalMode), member.existing && '沿用现有会话'
     ].filter(Boolean).join(' · ')));
     card.title = name + ' · ' + roleNames[member.role] + ' · ' + identity.lastChild.textContent;
     card.append(avatar(name, member.target), identity, memberBadge(member));
+    if (member.turnApproval && member.turnApproval !== 'codex-auto') {
+      const warning = node('span', codexWarningLabel(member.turnApproval), 'codex-approval-warning');
+      warning.title = codexApprovalNotice(member.turnApproval);
+      card.append(warning);
+    }
     list.append(card);
   }
   return list;
@@ -993,7 +1002,7 @@ function phaseCard(value) {
     person.append(node('span', undefined, 'dot role-' + member.role), document.createTextNode(displayName(member) + ' · ' + roleNames[member.role]));
     const model = row.insertCell();
     model.textContent = [member.ready?.model ?? member.model ?? '沿用默认', member.ready?.thinking ?? member.thinking,
-      approvalLabel(member.ready?.approvalMode)].filter(Boolean).join(' · ');
+      approvalLabel(member.turnApproval ?? member.ready?.approvalMode)].filter(Boolean).join(' · ');
     if (!member.ready) model.append(chip('待确认', 'chip model-pending'));
     else if (settingsNotice(member)) model.append(chip(settingsNotice(member), 'chip model-pending'));
     row.insertCell().append(memberBadge(member));

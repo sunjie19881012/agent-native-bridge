@@ -369,6 +369,26 @@ function discussionAtRound(round, roster = members) {
   return { ...native, room, engine: createDiscussions({ ...options, previous: { rooms: [room] } }), options };
 }
 
+test('讨论室展示 Codex 实际轮次的审批，续发重新核验且不写入派发参数', async () => {
+  const { room, engine, adapters, finish } = discussionAtRound(4);
+  const [host, lead] = room.members;
+  let mode = 'codex-user';
+  adapters[lead.target].checkApprovals = async ([row]) => { row.runtime = { approvalMode: mode }; };
+  const read = async () => (await engine.action({ action: 'read', roomId: room.id })).room.members[1];
+  for (mode of ['codex-user', 'codex-auto']) {
+    await engine.action({ action: 'post', roomId: room.id, message: '@约翰 请确认' }, host);
+    await engine.tick();
+    assert.equal((await read()).turnApproval, 'codex-unknown');
+    assert.equal(lead.job.approvalMode, undefined);
+    await engine.tick();
+    assert.equal((await read()).turnApproval, mode);
+    finish(lead.target, '已核实');
+    await engine.tick();
+    assert.equal((await read()).turnApproval, mode);
+    assert.equal(lead.approvalMode, undefined);
+  }
+});
+
 test('DSH 能调整并重报，切换模型后不复用旧强度', async () => {
   const { room, engine } = discussionAtRound(4);
   const member = room.members[2];

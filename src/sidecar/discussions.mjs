@@ -64,6 +64,7 @@ function publicRoom(room, viewer, full = false, approvalFor, agy) {
       const question = !viewer && approvalFor?.(room, member);
       const readGrants = !viewer && target === 'win-antigravity' && sessionId && agy?.readGrants?.(sessionId, workspacePath);
       return { id, name, nickname: members.some(other => other !== member && other.target === target) ? name : nicknames[target], role, target, model, thinking, approvalMode, workspacePath, ...(owner && { sessionId }), status, error, existing, ready,
+        ...(member.turnApproval && { turnApproval: member.turnApproval }),
         ...(question && { status: 'waiting_approval', question }),
         ...(readGrants?.length && { readGrants }),
         joining: member.joining, canRecheck: owner && canRecheck(room, member), recallAvailable: canRecall(member), needsSession: !sessionId };
@@ -489,6 +490,16 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       job.offline = 0;
       const latest = session.latestTurn;
       const latestStatus = latest?.status ?? latest?.state;
+      if (adapter.checkApprovals && latest?.id && latest.id !== job.beforeTurnId && (!job.turnId || latest.id === job.turnId)) {
+        await adapter.checkApprovals([session]);
+        if (member.job !== job) return;
+        const mode = session.runtime?.approvalMode ?? 'codex-unknown';
+        if (member.turnApproval !== mode) {
+          member.turnApproval = mode;
+          await persist();
+          if (member.job !== job) return;
+        }
+      }
       if (member.target === 'win-antigravity' && session.state === 'unknown' && session.cli) {
         fail(member, '原会话执行状态待核实，请先核对再召回', { ...job, reported: true });
         await persist();
@@ -562,6 +573,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
   }
 
   function prepare(room, member, kind) {
+    if (member.target === 'win-codex') member.turnApproval = 'codex-unknown';
     const job = { kind, role: member.role, stage: 'ready', round: kind.startsWith('ready') ? 0 : room.round, through: room.sequence, operationId: op(), deadline: clock() + resultDeadlineMs };
     if (member.target === 'win-antigravity') job.approvalMode = member.approvalMode ?? member.ready?.approvalMode;
     const prompt = promptFor(room, member, job);
