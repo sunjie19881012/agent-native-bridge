@@ -42,6 +42,13 @@ button.primary:hover { background: #3467ff; }
 .glyph, button .glyph { width: 17px; height: 17px; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round;
   stroke-linejoin: round; fill: none; flex: none; vertical-align: -.23em; }
 .cc-space { flex: 1; }
+#cc-build { margin: 0; position: fixed; inset: 54px 10px auto auto; padding: 14px 16px;
+  border-radius: 12px; border: 1px solid var(--line); background: var(--paper);
+  color: var(--ink); box-shadow: 0 8px 28px #14295422; width: min(280px,85vw); white-space: pre-line; line-height: 1.7; }
+#cc-build-info { font-variant-numeric: tabular-nums; margin: 6px 0; }
+#cc-build button:not([hidden]) { padding: 6px 12px; color: white; background: #2855df; }
+#cc-version[data-update="yes"] { width: auto; padding: 0 8px; color: white; background: #305ee6; font-size: 12px; white-space: nowrap; }
+@media(max-width:420px) { .cc-top:has(#cc-version[data-update="yes"]) #album { display:none } }
 header.cc-top, #topbar.cc-top { display: flex; grid-row: 1; gap: 12px; align-items: center; color: #c1cce2;
   background: var(--nav); border: 0; padding: 0 22px 0 0; min-width: 0; }
 .cc-top nav, .cc-brand, .cc-top nav > *, .cc-top > button { display: flex; align-items: center; gap: 8px; }

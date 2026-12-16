@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import http from 'node:http';
-import { interfacePages } from './interface.mjs';
+import { liveInterface } from './interface.mjs';
 import { readLocalJson } from '../shared/bridge-cache.mjs';
 import { validHostId } from '../shared/pairing.mjs';
 import { bodyJson, isLoopbackHost, listenLoopback, sendJson, tokenMatches } from './http.mjs';
@@ -15,7 +15,7 @@ const hostHeaders = ['content-type', 'x-agy-conversation-id', 'x-agy-project-id'
 
 // Serve the shared UI only. The standalone process owns all state and workers.
 export async function startHostProxy({ port, directory, callbacks, uiToken }) {
-  const pages = uiToken && await interfacePages();
+  const currentPages = uiToken && await liveInterface();
   const callbackToken = randomBytes(32).toString('hex');
   let selectedPort;
   let closing = false;
@@ -51,8 +51,9 @@ export async function startHostProxy({ port, directory, callbacks, uiToken }) {
       }
       return answer(400, { error: 'invalid_callback' });
     }
-    if (!pages) return answer(404, { error: 'not_found' });
+    if (!currentPages) return answer(404, { error: 'not_found' });
     if (request.method === 'GET' && ['/', '/ui.html', '/discussion.html'].includes(url.pathname)) {
+      const pages = await currentPages(true);
       // The host may inject its token after the shell loads. Never embed a service token.
       response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
         'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff' });
@@ -71,9 +72,11 @@ export async function startHostProxy({ port, directory, callbacks, uiToken }) {
     headers['x-bridge-relay-token'] = runtime.nudgeToken;
     url.searchParams.delete('dashboard');
     url.searchParams.delete('token');
+    const panelVersion = (await currentPages()).version;
     const upstream = http.request({ hostname: '127.0.0.1', port: runtime.port, method: request.method,
       path: url.pathname + url.search, headers }, reply => {
-      response.writeHead(reply.statusCode, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+      response.writeHead(reply.statusCode, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store',
+        'X-Panel-Version': panelVersion });
       reply.on('error', () => response.destroy());
       reply.pipe(response);
     });

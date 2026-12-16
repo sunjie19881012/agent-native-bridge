@@ -388,6 +388,11 @@
     </div>
   </header>
   <section id="create-panel" class="create-panel" aria-label="新建会话" hidden>
+    <select id="create-kind" aria-label="会话类型" aria-describedby="create-note">
+      <option value="normal">普通会话</option>
+      <option value="temporary">临时会话 · 完成后归档</option>
+    </select>
+    <small class="muted" id="create-note" hidden></small>
     <div class="create-row">
       <select id="create-target" aria-label="目标端"></select>
       <select id="create-thinking" aria-label="思考强度"></select>
@@ -730,7 +735,10 @@
       const error = await response.json().catch(() => ({}));
       throw Object.assign(new Error(error.message || 'HTTP ' + response.status), { status: response.status, code: error.error });
     }
-    return response.json();
+    const data = await response.json();
+    const installed = response.headers?.get?.('X-Panel-Version');
+    if (installed && data?.versions) data.versions.installed = installed;
+    return data;
   }
 
   function feedback(message) {
@@ -740,6 +748,7 @@
   }
 
   function update(next) {
+    panelVersion.update(next.versions);
     state = next;
     const now = Date.now();
     const antigravity = next.targets['win-antigravity'];
@@ -926,6 +935,7 @@
     node.append(head);
     const meta = el('div', 'card-meta');
     if (row.desktop) meta.append(el('span', 'pair-badge', desktopLabel(row)));
+    if (row.temporary) meta.append(el('span', 'pair-badge', temporaryLabel(row)));
     if (row.discussion) meta.append(el('span', 'pair-badge', discussionLabel(row)));
     const owner = mainSessionLabel(pref.mainSession);
     if (owner) {
@@ -1104,7 +1114,13 @@
     const change = values => setPrefs({ target: row.target, sessionId: row.sessionId, ...values });
     if (!reader) primary.append(button(summaries.has(key) ? '收起内容' : '读会话', () => toggleSummary(row, key), summaries.has(key)));
     primary.append(copyButton(row, '引用'));
-    if (canHostDiscussion(row)) primary.append(button('拉讨论组', () => discussionFromSession(row)));
+    if (row.temporary) primary.append(button('转为普通会话', async () => {
+      if (await change({ promote: true })) {
+        if (!grouped && activeView === 'temporary') chooseView('all');
+        feedback('已转为普通会话，后续不再自动归档');
+      }
+    }));
+    if (!row.temporary?.archived && canHostDiscussion(row)) primary.append(button('拉讨论组', () => discussionFromSession(row)));
     const star = button(pref.starred ? '★' : '☆', () => change({ starred: !pref.starred }), !!pref.starred);
     star.className = 'icon-button star-button';
     star.title = pref.starred ? '取消星标' : '星标';
@@ -1114,7 +1130,7 @@
     const hide = button(pref.hidden ? '恢复显示' : '隐藏', () => change({ hidden: !pref.hidden }));
     let send;
     if (reachable && row.workspacePath && !state.targets[row.target]?.readOnly && code !== 'offline'
-        && (!row.desktop || row.canSend) && !(row.cli && !row.cli.connected) && !isOwnSession(row)) {
+        && !row.temporary?.archived && (!row.desktop || row.canSend) && !(row.cli && !row.cli.connected) && !isOwnSession(row)) {
       send = button('直接发消息', () => openMessage(row));
     }
     if (reader || !send) {
@@ -1339,8 +1355,14 @@
     const recent = [];
     const hidden = [];
     const discussions = [];
+    const temporary = [];
     for (const row of filtered) {
       if (pref(row).hidden) hidden.push(row);
+      else if (row.temporary && !filtering && !onlyCurrent) {
+        const code = cardState(row, info.reachable !== false, monitored.has(row.sessionId));
+        if (pref(row).returnError || discussionAlert(row, code)) visible.push(row);
+        else temporary.push(row);
+      }
       else if (row.discussion && !filtering && !onlyCurrent) {
         const code = cardState(row, info.reachable !== false, monitored.has(row.sessionId));
         if (pref(row).returnError || discussionAlert(row, code)) visible.push(row);
@@ -1349,11 +1371,16 @@
       else if (filtering || isCurrent(row) || row.state === 'waiting_approval') visible.push(row);
       else recent.push(row);
     }
-    return { total: eligible.length, matched: filtered.length, monitored, visible, recent, hidden, discussions };
+    return { total: eligible.length, matched: filtered.length, monitored, visible, recent, hidden, discussions, temporary };
+  }
+
+  function temporaryLabel(row) {
+    if (row.temporary.deliveryIssue) return '临时 · 首条消息未确认送达';
+    return row.temporary.archived ? '临时 · 已归档' : '临时会话';
   }
 
   function discussionAlert(row, code) {
-    return row.discussion?.attention || row.question || row.state === 'waiting_approval'
+    return row.temporary?.deliveryIssue || row.discussion?.attention || row.question || row.state === 'waiting_approval'
       || ['waiting_approval', 'failed', 'interrupted', 'unverified'].includes(code);
   }
 
@@ -1476,7 +1503,7 @@
       month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit'
     }) : code === 'active' ? labels.active : hasNewReply(row, code) ? '新回复' : '';
     if (directory || status || row.desktop || row.cli || row.discussion) {
-      const subtitle = el('span', 'compact-sub', [row.discussion && discussionLabel(row, true), desktopLabel(row), row.cli && '后台 CLI', directory, status].filter(Boolean).join(' · '));
+      const subtitle = el('span', 'compact-sub', [row.temporary && temporaryLabel(row), row.discussion && discussionLabel(row, true), desktopLabel(row), row.cli && '后台 CLI', directory, status].filter(Boolean).join(' · '));
       if (workspacePath) subtitle.title = workspacePath;
       main.append(subtitle);
     }
@@ -1735,6 +1762,9 @@
       if (recent.length > 8) {
         group.append(sessionDrawer(groupKey + ':more-recent', '更多近期会话 · ' + (recent.length - 8), recent.slice(8), compact));
       }
+      if (grouped.temporary.length) {
+        group.append(sessionDrawer(groupKey + ':temporary', '临时会话 · ' + grouped.temporary.length, grouped.temporary, compact));
+      }
       if (discussions.length) {
         group.append(sessionDrawer(groupKey + ':discussions', '讨论室会话 · ' + discussions.length, discussions, compact));
       }
@@ -1750,7 +1780,16 @@
     const unfocused = background && typeof document.hasFocus === 'function' && !document.hasFocus();
     const headers = unfocused ? { 'X-Agy-Background-Poll': '1' } : undefined;
     const path = panelOpen ? '/api/state?panelOpen=' + panelOpen : '/api/state';
-    try { update(await request(path, undefined, headers)); }
+    try {
+      const snapshot = await request(path, undefined, headers);
+      temporaryAvailable = Boolean(snapshot.versions?.server);
+      update(snapshot);
+      if (panelVersion.resume) {
+        const saved = panelVersion.resume;
+        panelVersion.resume = undefined;
+        await restoreDashboard(saved);
+      }
+    }
     catch (error) {
       if (nativePanel) feedback(error.message);
       else if (!state) feedback(dashboardMode() ? '等待 Agent指挥中心连接' : '等待插件侧栏服务连接');
@@ -1766,10 +1805,19 @@
   const createTitle = byId('create-title');
   const createPrompt = byId('create-prompt');
   const createSubmit = byId('create-submit');
+  const createKind = byId('create-kind');
+  let temporaryAvailable = false;
   const createCancel = byId('create-cancel');
   let requiresPrompt = true;
   function updateCreateSubmit() {
     if (creating) return;
+    const temporary = createKind.value === 'temporary';
+    const note = byId('create-note');
+    note.hidden = !temporary;
+    note.textContent = (createTarget.value === 'win-antigravity' ? '后台 CLI 运行，原生列表不显示。'
+      : createTarget.value === 'win-codex' ? '优先放入 Codex 的临时分组，完成后尝试原生归档。'
+      : '仅在指挥中心分组，原生列表仍可能显示。') + '记录保留在「临时会话」，可转为普通会话。';
+    createPrompt.placeholder = temporary || requiresPrompt ? '首条消息（必填）' : '首条消息（可选）';
     const binds = createPrompt.value.trim() && (desktopSource || hostConversation()
       || (cageConversation && createTarget.value !== 'cage-claude'));
     createSubmit.textContent = binds ? '创建并绑定' : '创建会话';
@@ -1796,6 +1844,7 @@
     if (requestId !== projectRequest) return;
     const projects = result?.projects ?? [];
     requiresPrompt = result?.requiresPrompt ?? !target.endsWith('-dsh');
+    updateCreateSubmit();
     modelPicker(createModel, createThinking, target, result);
     createWorkspace.replaceChildren(...projects.map(({ path, label }) => {
       const option = el('option', '', label && label !== path ? label + ' · ' + path : path);
@@ -1808,17 +1857,19 @@
     createWorkspace.disabled = createSubmit.disabled = false;
   }
 
-  byId('new-session').onclick = () => {
+  function openCreatePanel(preferred = shownTarget) {
     if (creating) return;
     if (!createPanel.hidden) return closeCreatePanel();
     const configured = targets.filter(target => state?.targets[target] && !state.targets[target].readOnly);
     if (!configured.length) return feedback('等待同步目标端后再新建会话');
     createTarget.replaceChildren(...configured.map(target => Object.assign(el('option', '', target), { value: target })));
-    createTarget.value = configured.includes(shownTarget) ? shownTarget : configured[0];
+    createTarget.value = configured.includes(preferred) ? preferred : configured[0];
     createPanel.hidden = false;
     return loadProjects();
   };
+  byId('new-session').onclick = () => openCreatePanel();
   createTarget.addEventListener('change', loadProjects);
+  createKind.addEventListener('change', updateCreateSubmit);
   createPrompt.addEventListener('input', updateCreateSubmit);
   createCancel.onclick = closeCreatePanel;
   createSubmit.onclick = async () => {
@@ -1833,8 +1884,10 @@
     const { approvalMode } = modelOverrides(createModel, createThinking);
     const model = createModel.disabled ? '' : createModel.value;
     if (!workspacePath) return feedback('请选择或填写目标端的工作区绝对路径');
-    if (requiresPrompt && !prompt.trim()) return feedback('该端新建会话需要填写首条消息');
-    const inputs = [createTarget, createWorkspace, createPath, createTitle, createPrompt, createThinking,
+    const temporary = createKind.value === 'temporary';
+    if (temporary && !temporaryAvailable) return feedback('请先更新指挥中心服务，尚未创建普通或临时会话');
+    if ((temporary || requiresPrompt) && !prompt.trim()) return feedback('请填写首条消息');
+    const inputs = [createKind, createTarget, createWorkspace, createPath, createTitle, createPrompt, createThinking,
       createModel, createModel.approval, createCancel, createSubmit].filter(Boolean);
     const disabled = inputs.map(input => input.disabled);
     creating = true;
@@ -1842,14 +1895,20 @@
     createSubmit.textContent = '创建中…';
     try {
       const next = await request('/api/create', {
+        ...(temporary && { temporary: true }),
         target, workspacePath, ...(title && { title }), ...(prompt.trim() && { prompt }),
         ...(cageSessionId && { cageSessionId }),
         ...(desktopSource && prompt.trim() && { desktopSource }),
         ...(thinking && { thinking }), ...(model && { model }), ...(approvalMode && { approvalMode })
       });
       closeCreatePanel();
+      createKind.value = 'normal';
       createTitle.value = createPrompt.value = createPath.value = createThinking.value = createModel.value = '';
       update(next.state);
+      if (temporary && (!next.created.promptDelivery || next.created.promptDelivery.result === 'accepted')) {
+        return feedback('已放入「临时会话」' + (next.created.bound ? '，已绑定主会话' : '')
+          + (target === 'win-codex' && !next.created.grouped ? '。Codex 原生分组不可用，仅在看板归档' : ''));
+      }
       feedback(next.created.promptDelivery?.reason === 'approval_mode_unsupported'
         ? '会话已创建，审批模式未确认，未发送消息。请核对原生设置'
         : ['cage_launch_settings_unavailable', 'model_unsupported'].includes(next.created.promptDelivery?.reason)
@@ -1939,6 +1998,50 @@
   document.addEventListener('visibilitychange', onFocus, nativePanel?.listenerOptions);
   window.addEventListener('focus', onFocus, nativePanel?.listenerOptions);
   setInterval(() => { if (document.visibilityState === 'visible') void readState({ background: true }); }, 5000);
+  const panelVersion = versionControl('dashboard', () => {
+    if (creating || document.querySelector?.('dialog[open]') ||
+        Array.from(document.querySelectorAll?.('#targets textarea, #session-info textarea') ?? []).some(input => input.value))
+      return '请先处理打开的对话框或未发送的消息。';
+    return { owner: currentConversation(), activeView, selectedTarget, searchQuery, readerKey: reader?.key,
+      onlyCurrent: state && conversationScope(state, currentConversation()).effectiveOnlyCurrent,
+      draft: (!createPanel.hidden || createPrompt.value || createTitle.value) ? {
+        target: createTarget.value, title: createTitle.value, prompt: createPrompt.value, kind: createKind.value,
+        workspace: createWorkspace.hidden ? createPath.value : createWorkspace.value, model: createModel.value,
+        thinking: createThinking.value, approval: createModel.approval?.value
+      } : null };
+  });
+  async function restoreDashboard(saved) {
+    if (!saved || !state) return;
+    activeView = saved.activeView || 'all';
+    selectedTarget = saved.selectedTarget;
+    if (saved.owner && saved.owner === currentConversation()) setScopeFilter(saved.owner, saved.onlyCurrent);
+    searchInput.value = saved.searchQuery || '';
+    applySearch(searchInput.value);
+    if (saved.readerKey) {
+      const item = sessionRows(targets.filter(id => state.targets[id]), currentConversation(), false)
+        .find(item => item.key === saved.readerKey && !isOwnSession(item.row));
+      if (item) {
+        reader = { key: item.key, tab: 'messages', scroll: 0, follow: true };
+        void loadRecord(item);
+        if (narrowBoard.matches) detail.showPopover();
+      }
+    }
+    const draft = saved.draft;
+    if (!draft) return;
+    createTitle.value = draft.title;
+    createPrompt.value = draft.prompt;
+    createKind.value = draft.kind;
+    await openCreatePanel(draft.target);
+    if (draft.target !== createTarget.value || saved.owner !== currentConversation()) {
+      return feedback('草稿已恢复，来源或目标已变化，请核对后再发送');
+    }
+    if (createWorkspace.hidden) createPath.value = draft.workspace;
+    else createWorkspace.value = draft.workspace;
+    if (draft.model) { createModel.value = draft.model; createModel.onchange?.(); }
+    if (draft.thinking) createThinking.value = draft.thinking;
+    if (createModel.approval && draft.approval) createModel.approval.value = draft.approval;
+    updateCreateSubmit();
+  }
   void readState({ panelOpen: panelHost });
 </script>
 </body>

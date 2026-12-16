@@ -1,4 +1,5 @@
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { discussionPage } from './discussion-page.mjs';
 
 const asset = file => new URL(file, import.meta.url);
@@ -19,9 +20,37 @@ export async function interfacePages({ combined = false } = {}) {
       return [key, { name, src: 'data:image/webp;base64,' + bytes.toString('base64') }];
     }))
   ]);
-  const library = 'const portraitLibrary = ' + JSON.stringify(Object.fromEntries(portraitsData)) + ';\n' + controls;
+  const version = createHash('sha256').update(JSON.stringify([dashboard, discussion, css, controls, sessions]
+    .map(source => source.replaceAll('\r\n', '\n')).concat(portraitsData))).digest('hex').slice(0, 12);
+  const library = "const panelBuild = '" + version + "';\nconst portraitLibrary = " + JSON.stringify(Object.fromEntries(portraitsData)) + ';\n' + controls;
   const compose = page => page.replace('</style>', () => css + '\n</style>')
+    .replace('<div class="cc-space"></div>', '$&<button type="button" class="tool-icon" id="cc-version" aria-label="版本信息" title="版本信息" popovertarget="cc-build">ⓘ</button>'
+      + '<div popover id="cc-build"><strong>版本信息</strong><div id="cc-build-info"></div><button class="primary" id="cc-reload" hidden>点击更新</button><div id="cc-update-note" role="status"></div></div>')
     .replace('// INCLUDE interface', () => combined ? '' : library);
   return { dashboard: compose(dashboard).replace('// INCLUDE sessions', () => sessions), discussion: compose(discussionPage(dashboard, discussion)),
-    shared: combined ? library : '' };
+    version, shared: combined ? library : '' };
+}
+
+// 安装包覆盖后按需重读页面，保留上一次完整构建，避免每次轮询都解码头像。
+export async function liveInterface() {
+  const files = ['ui.html', 'discussion.html', 'interface.css', 'interface.js', 'session-list.js',
+    ...Object.keys(portraits).map(key => 'avatars/' + key + '.webp')];
+  const signature = async () => (await Promise.all(files.map(async file => {
+    const info = await stat(asset(file));
+    return info.mtimeMs + ':' + info.size;
+  }))).join('|');
+  let previous = await signature(), pages = await interfacePages(), nextCheck = 0, checking;
+  return async (force = false) => {
+    if (checking) return checking;
+    if (!force && Date.now() < nextCheck) return pages;
+    nextCheck = Date.now() + 10000;
+    checking = signature().then(async current => {
+      if (current !== previous) {
+        pages = await interfacePages();
+        previous = current;
+      }
+      return pages;
+    }).catch(() => pages).finally(() => { checking = undefined; });
+    return checking;
+  };
 }

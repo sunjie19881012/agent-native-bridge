@@ -1,3 +1,58 @@
+function versionControl(page, capture) {
+  const get = id => document.getElementById(id);
+  const toggle = get('cc-version'), info = get('cc-build-info'), note = get('cc-update-note'), reload = get('cc-reload');
+  const native = window.codexCommandCenter;
+  const key = 'agent-command-center.update.' + page;
+  let resume = native?.resume;
+  if (!native) {
+    try {
+      const saved = JSON.parse(window.sessionStorage.getItem(key));
+      window.sessionStorage.removeItem(key);
+      if (saved?.expires > Date.now()) resume = saved;
+    } catch { /* 有些宿主禁用会话存储 */ }
+  }
+  let installed;
+  if (!toggle || !info) return { update() {} };
+  info.textContent = '当前面板  ' + panelBuild + '\n正在读取服务版本…';
+  const stuck = resume?.from === panelBuild;
+  if (stuck) {
+    note.textContent = '客户端仍在使用旧页面，请重新打开指挥中心侧栏。';
+    get('cc-build').showPopover?.();
+  }
+  reload.onclick = async () => {
+    if (reload.disabled || !installed || installed === panelBuild) return;
+    const state = capture();
+    if (typeof state === 'string') { note.textContent = state; return; }
+    const saved = { ...state, page, from: panelBuild, expires: Date.now() + 300000 };
+    reload.disabled = true;
+    try {
+      if (native) {
+        const receipt = await native.request('/panel/resume', saved);
+        if (!receipt?.saved) throw new Error();
+        note.textContent = '已暂存 5 分钟。如果仍显示旧版，请在当前对话重新打开指挥中心。';
+      } else window.sessionStorage.setItem(key, JSON.stringify(saved));
+    } catch {
+      reload.disabled = false;
+      note.textContent = '无法暂存当前页面，已取消更新。请先保存草稿。';
+      return;
+    }
+    try { window.location.reload(); }
+    catch { note.textContent = '客户端禁止自动重载，请在当前对话重新打开侧栏。'; }
+  };
+  return { resume, update(versions) {
+    if (!versions) return;
+    installed = Object.hasOwn(versions, 'installed') ? versions.installed : versions.ui;
+    const next = Boolean(installed && installed !== panelBuild);
+    toggle.dataset.update = next ? 'yes' : 'no';
+    toggle.textContent = next ? '更新 ↑' : 'ⓘ';
+    toggle.title = next ? '发现新版本，点击更新' : '版本信息';
+    toggle.setAttribute('aria-label', toggle.title);
+    info.textContent = '当前面板  ' + panelBuild + '\n本端已安装  ' + (installed || '未确认')
+      + '\n指挥中心服务  ' + versions.server + (next ? '\n发现新版本' : '');
+    reload.hidden = !next;
+  } };
+}
+
 const agentProfiles = {
   'win-codex': ['约翰', 'Windows · Codex', 'gpt'], '101-codex': ['马克', '101 · Codex', 'gpt'],
   'cage-claude': ['克小姐', 'Cage · Claude', 'claude'], 'win-antigravity': ['吉米尼', 'Antigravity', 'gemini'],

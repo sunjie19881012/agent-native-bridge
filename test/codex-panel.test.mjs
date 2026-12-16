@@ -24,6 +24,20 @@ async function fixture(request, html, target) {
   return { rpc, open, send, handle };
 }
 
+test('面板更新只允许同一线程恢复一次，101 根据实际安装的页面判断版本', async () => {
+  const f = await fixture(async url => Response.json(String(url).includes('dashboard-session')
+    ? { token: 'a'.repeat(64), desktopBinding: true, remoteBinding: true }
+    : { versions: { ui: 'bbbbbbbbbbbb', server: 'test' } }), "const panelBuild = 'aaaaaaaaaaaa';", '101-codex');
+  const owner = randomUUID(), panel = await f.open(owner), other = randomUUID();
+  const draft = { page: 'discussion', message: 'draft' };
+  assert.equal((await f.send(panel, owner, '/api/state'))._meta.data.versions.installed, 'aaaaaaaaaaaa');
+  assert.equal((await f.send(panel, owner, '/panel/resume', draft))._meta.data.saved, true);
+  assert.equal((await f.send(panel, other, '/panel/resume')).isError, true);
+  assert.equal((await f.send(await f.open(other), other, '/panel/resume'))._meta.data, null);
+  assert.deepEqual((await f.send(await f.open(owner), owner, '/panel/resume'))._meta.data, draft);
+  assert.equal((await f.send(panel, owner, '/panel/resume'))._meta.data, null);
+});
+
 test('Codex 本地市场包含线程入口、内置看板和讨论室，面板请求工具不向模型开放', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'codex-market-'));
   await buildMarketplace(root);

@@ -15,8 +15,8 @@ const writeTools = new Set(['send_message_to_thread', 'create_thread', 'set_thre
   'create_sidebar_section', 'move_thread_to_sidebar_section', 'set_thread_archived']);
 const sectionName = '讨论室';
 
-function discussionSection(sections) {
-  const matches = sections?.filter(s => s.name === sectionName && typeof s.sectionId === 'string'
+function discussionSection(sections, name) {
+  const matches = sections?.filter(s => s.name === name && typeof s.sectionId === 'string'
     && s.sectionId && !['pinned', 'threads', 'chats'].includes(s.sectionId));
   return matches?.length === 1 ? matches[0] : null;
 }
@@ -139,20 +139,23 @@ export class WinCodex extends DesktopCodex {
   }
 
   // 并发创建多个成员时只建一个分组。分组失败不重试创建会话。
-  async groupDiscussion({ sessionId, workspacePath }) {
+  groupTemporary(session) { return this.groupDiscussion(session, '临时会话'); }
+
+  async groupDiscussion({ sessionId, workspacePath }, name = sectionName) {
     if (!uuidPattern.test(sessionId)) return null;
-    this.sectionLookup ??= this.withPipe(async client => {
+    const lookup = name === sectionName ? 'sectionLookup' : 'temporaryLookup';
+    this[lookup] ??= this.withPipe(async client => {
       if (!client.supportsInput('move_thread_to_sidebar_section', 'sectionId')) return null;
       const list = async () => (await client.call('list_threads', { limit: 1 })).sections;
       let sections = await list();
       if (!Array.isArray(sections)) return null;
-      if (!sections.some(s => s.name === sectionName)) {
-        await client.call('create_sidebar_section', { name: sectionName });
+      if (!sections.some(s => s.name === name)) {
+        await client.call('create_sidebar_section', { name });
         sections = await list();
       }
-      return discussionSection(sections)?.sectionId;
-    }).finally(() => { this.sectionLookup = null; });
-    const sectionId = await this.sectionLookup;
+      return discussionSection(sections, name)?.sectionId;
+    }).finally(() => { this[lookup] = null; });
+    const sectionId = await this[lookup];
     if (!sectionId) return null;
     return this.withPipe(async client => {
       await this.snapshot(client, sessionId, { metadata: true, expectedWorkspace: workspacePath });
@@ -161,11 +164,22 @@ export class WinCodex extends DesktopCodex {
     });
   }
 
-  async archiveDiscussion({ sessionId, workspacePath, sectionId, turnId }, stillDedicated) {
+  archiveTemporary(session, check) { return this.archiveDiscussion(session, check, '临时会话'); }
+
+  async restoreTemporary({ sessionId, workspacePath, turnId }) {
+    return this.withPipe(async client => {
+      const { turns } = await this.snapshot(client, sessionId, { metadata: true, expectedWorkspace: workspacePath });
+      if (!turnId || turns[0]?.id !== turnId) return false;
+      await client.call('set_thread_archived', { threadId: sessionId, archived: false, hostId: 'local', source: 'codex' });
+      return true;
+    });
+  }
+
+  async archiveDiscussion({ sessionId, workspacePath, sectionId, turnId }, stillDedicated, name = sectionName) {
     if (!uuidPattern.test(sessionId) || !sectionId || !turnId) return false;
     return this.withPipe(async client => {
       const { sections } = await client.call('list_threads', { limit: 1 });
-      const section = discussionSection(sections);
+      const section = discussionSection(sections, name);
       if (section?.sectionId !== sectionId || !section.itemKeys?.some(key =>
         key === sessionId || key.endsWith(':' + sessionId))) return false;
       const { thread, turns } = await this.snapshot(client, sessionId, { metadata: true, expectedWorkspace: workspacePath });

@@ -608,8 +608,19 @@ function option(value, label = value) {
 async function api(url, body) {
   if (nativePanel) return nativePanel.request(url, body);
   const send = window.sidecar?.fetch || fetch;
-  const res = await send(url, body ? { method: 'POST', headers, body: JSON.stringify(body) } : { headers });
+  const submit = () => send(url, body ? { method: 'POST', headers, body: JSON.stringify(body) } : { headers });
+  let res = await submit();
+  if (dashboardToken && res.status === 401 && (await res.clone().json().catch(() => ({}))).error === 'invalid_token') {
+    const auth = await send('/api/dashboard-session?dashboard=1', { redirect: 'error', cache: 'no-store' });
+    const replacement = auth.ok && (await auth.json()).token;
+    if (/^[a-f0-9]{64}$/.test(replacement)) {
+      headers['X-Sidecar-Token'] = replacement;
+      res = await submit();
+    }
+  }
   const result = await res.json();
+  const installed = res.headers?.get?.('X-Panel-Version');
+  if (installed && result?.versions) result.versions.installed = installed;
   if (!res.ok || result.error) throw Object.assign(new Error(result.message ?? result.error?.message ?? result.error ?? '操作失败'), { status: res.status });
   return result;
 }
@@ -1506,7 +1517,9 @@ async function refresh() {
   if (refreshing) { refreshAfterApproval = true; return; }
   refreshing = true;
   try {
-    const { rooms } = await discuss({ action: 'list' });
+    const { rooms, versions } = await discuss({ action: 'list' });
+    panelVersion.update(versions);
+    if (activeRoom && !rooms.some(item => item.id === activeRoom)) activeRoom = null;
     if (!activeRoom) activeRoom = rooms.find(item => inRoomScope(item) && !['archive','hidden'].includes(roomGroup(item)))?.id;
     const current = activeRoom;
     renderRoomList(rooms, current);
@@ -1626,6 +1639,7 @@ function fileControls(prefix) {
     });
   }
   return {
+    get count() { return pending.length; },
     async value() {
       return Promise.all(pending.map(async file => {
         const base64 = await new Promise((resolve, reject) => {
@@ -2395,7 +2409,19 @@ themeControl.onclick = async () => {
   catch (error) { applyRoomTheme(old); status(error.message); }
   finally { themeControl.disabled = false; }
 };
+const panelVersion = versionControl('discussion', () => {
+  if (postFiles.count || createFiles.count) return '附件无法随页面恢复，请先发送或移除附件。';
+  if (document.querySelector?.('dialog[open]') || $('send-message').disabled || submittingApprovals.size)
+    return '请先处理打开的对话框，或等待操作完成。';
+  return { activeRoom, selectedMain, onlyMain, message: message.value };
+});
+if (panelVersion.resume) {
+  ({ activeRoom, selectedMain, onlyMain } = panelVersion.resume);
+}
 await refresh();
+if (panelVersion.resume?.message && activeRoom === panelVersion.resume.activeRoom) {
+  message.value = panelVersion.resume.message;
+}
 setInterval(refresh, 3000);
 if (locationQuery.has('dispatch')) {
   if (!nativePanel) history.replaceState(null, '', '/discussion.html?dashboard=1' + panelScope);

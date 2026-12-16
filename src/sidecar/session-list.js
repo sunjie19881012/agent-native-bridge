@@ -96,7 +96,7 @@ function sessionButton(item, selected) {
   if (row.roomCount) title.append(el('span', 'muted', ' · ' + row.roomCount + ' 间讨论'));
   if (pref.starred) title.append(el('span', 'star', ' ★'));
   const directory = row.workspacePath?.split(/[\\/]+/).filter(Boolean).at(-1);
-  const source = [row.discussion && discussionLabel(row, true), person, client, desktopLabel(row), row.cli && '后台 CLI'].filter(Boolean).join(' · ');
+  const source = [row.temporary && temporaryLabel(row), row.discussion && discussionLabel(row, true), person, client, desktopLabel(row), row.cli && '后台 CLI'].filter(Boolean).join(' · ');
   const mode = row.runtime?.approvalMode;
   const notice = codexApprovalNotice(mode);
   const subtitle = el('span', 'session-source', source + (directory ? ' / ' + directory : ''));
@@ -200,6 +200,7 @@ function sessionDetail(item) {
   const meta = el('div', 'reader-meta');
   meta.append(sessionBadge(row, code, info.reachable));
   if (row.desktop) meta.append(el('span', 'pair-badge', desktopLabel(row)));
+  if (row.temporary) meta.append(el('span', 'pair-badge', temporaryLabel(row)));
   if (row.discussion) meta.append(el('span', 'pair-badge', discussionLabel(row)));
   const model = [row.runtime?.model, row.runtime?.thinking, approvalLabel(row.runtime?.approvalMode)].filter(Boolean).join(' · ');
   if (model) {
@@ -321,7 +322,7 @@ function renderSessions(configured, currentId, onlyCurrent) {
   const rows = sessionRows(configured, currentId, onlyCurrent);
   const available = rows.filter(item => !item.pref.hidden);
   const includeDiscussions = onlyCurrent || Boolean(searchQuery.trim());
-  const visible = available.filter(i => !i.row.discussion || includeDiscussions || i.queued || i.pref.returnError || discussionAlert(i.row, i.code));
+  const visible = available.filter(i => (!i.row.discussion && !i.row.temporary) || includeDiscussions || i.queued || i.pref.returnError || discussionAlert(i.row, i.code));
   const filters = [
     ['all', '全部会话', 'grid', visible],
     ['approval', '等你确认', 'help', visible.filter(i => i.code === 'waiting_approval')],
@@ -329,6 +330,7 @@ function renderSessions(configured, currentId, onlyCurrent) {
     ['queued', '回推排队', 'clock', visible.filter(i => i.queued)],
     ['starred', '我的星标', 'star', available.filter(i => i.pref.starred)],
     ['discussions', '讨论室会话', 'folder', available.filter(i => i.row.discussion)],
+    ['temporary', '临时会话', 'folder', available.filter(i => i.row.temporary)],
     ['hidden', '已隐藏', 'folder', rows.filter(i => i.pref.hidden)]
   ];
   nav.replaceChildren();
@@ -339,7 +341,7 @@ function renderSessions(configured, currentId, onlyCurrent) {
   shownTarget = configured.includes(selectedTarget) ? selectedTarget : 'all';
   for (const [id, label, icon, matches] of filters) {
     const selected = shownTarget === 'all' && activeView === id;
-    if (!matches.length && !selected && ['hidden', 'discussions'].includes(id)) continue;
+    if (!matches.length && !selected && ['hidden', 'discussions', 'temporary'].includes(id)) continue;
     const tab = button('', () => chooseView(id), selected);
     tab.append(byId('icon-' + icon).content.cloneNode(true), el('span', '', label), el('small', '', String(matches.length)));
     nav.append(tab);

@@ -101,7 +101,8 @@ async function fixture(t, { sections, listInputs, historyFailure, quotaTimeout, 
             sections.find(s => s.sectionId === args.sectionId).itemKeys.push('codex:thread:local:' + args.threadId);
             data = {};
           } else if (tool === 'set_thread_archived') {
-            assert.deepEqual(args, { threadId: sessionId, archived: true, hostId: 'local', source: 'codex' });
+            assert.equal(typeof args.archived, 'boolean');
+            assert.deepEqual(args, { threadId: sessionId, archived: args.archived, hostId: 'local', source: 'codex' });
             data = {};
           } else if (tool === 'read_thread') {
             assert.equal(args.includeOutputs, expectOutputs());
@@ -153,6 +154,25 @@ async function fixture(t, { sections, listInputs, historyFailure, quotaTimeout, 
   };
 }
 
+test('临时分组与讨论室分开，移出分组或置顶后不自动归档', async t => {
+  const sections = [];
+  const f = await fixture(t, { sections });
+  const input = { sessionId, workspacePath: workspace };
+  const [room, temp] = await Promise.all([f.adapter.groupDiscussion(input), f.adapter.groupTemporary(input)]);
+  assert.notEqual(room, temp);
+  assert.equal(sections.find(s => s.sectionId === temp).name, '临时会话');
+  const args = { ...input, turnId, sectionId: temp };
+  assert.equal(await f.adapter.archiveDiscussion(args, () => true), false);
+  f.setThread({ isPinned: true });
+  assert.equal(await f.adapter.archiveTemporary(args, () => true), false);
+  f.setThread({ isPinned: false });
+  assert.equal(await f.adapter.archiveTemporary(args, () => true), true);
+  assert.equal(await f.adapter.restoreTemporary(args), true);
+  assert.deepEqual(f.calls.filter(c => c.params.tool === 'set_thread_archived').map(c => c.params.arguments.archived), [true, false]);
+  sections.find(s => s.sectionId === temp).itemKeys = [];
+  assert.equal(await f.adapter.archiveTemporary(args, () => true), false);
+});
+
 test('讨论室并发创建只建一组，归档前核对分组、工作区、最后轮次与空闲状态', async t => {
   const sections = [];
   const f = await fixture(t, { sections });
@@ -172,7 +192,7 @@ test('讨论室并发创建只建一组，归档前核对分组、工作区、�
   assert.equal(await archive(), true);
   sections[0].itemKeys = [];
   assert.equal(await archive(), false);
-  assert.equal(f.calls.filter(c => c.params.tool === 'set_thread_archived').length, 1);
+  assert.deepEqual(f.calls.filter(c => c.params.tool === 'set_thread_archived').map(c => c.params.arguments.archived), [true]);
   assert.equal(await (await fixture(t)).adapter.groupDiscussion(input), null);
 });
 

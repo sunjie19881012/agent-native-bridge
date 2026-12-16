@@ -73,6 +73,7 @@ function defineTools(targetNames, autoWake, cageOriginStdin, hostId) {
     }, [...writeSessionKeys, 'expectedTurnId'], false),
     toolDefinition('bridge_create', '在指定工作区新建原生会话，可提供首条消息。', {
       target, workspacePath: text(4096), title: text(512), prompt: text(128_000), ...overrides,
+      temporary: { type: 'boolean', default: false, description: '临时会话需首条消息，完成后归档。原生端是否隐藏取决于客户端。' },
       ...((autoWake || cageOriginStdin) && {
         autoReadOnFinish: { type: 'boolean', default: true,
           description: cageOriginStdin ? '有首条消息时，默认将结果回推到发起派单的已授权 Cage 会话。传 false 关闭。'
@@ -280,6 +281,14 @@ export function createToolInvoker(adapters, {
     if (name === 'bridge_answer') {
       const ok = hasCageOrigin && await originRequest('/api/origin-answer', { ...args, proof: cageOrigin });
       return ok ? { result: 'answered' } : { result: 'not_sent', reason: 'answer_not_available' };
+    }
+    if (name === 'bridge_create' && args.temporary === true) {
+      if (cageOrigin !== undefined && !hasCageOrigin) return originUnavailable;
+      if (!args.prompt?.trim()) return { result: 'not_sent', reason: 'initial_prompt_required' };
+      // 只交给指挥中心创建一次。回执不明时不能改走原生接口再建一次。
+      return await post('/api/temporary-create', { ...args, ...(autoWake && host),
+        ...(hasCageOrigin && { proof: cageOrigin }) }, { timeoutMs: 90_000, json: true }).catch(() => false)
+        || { result: 'unknown', reason: 'sidecar_unavailable' };
     }
     if (args.target === antigravityTarget && acpDispatch && ['bridge_create', 'bridge_status', 'bridge_read', 'bridge_interrupt'].includes(name)) {
       const result = await acpDispatch({ action: name.slice('bridge_'.length), ...args, ...host,

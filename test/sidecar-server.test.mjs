@@ -139,6 +139,82 @@ async function fixture(t, saved = {}, configuredDsh, {
   };
 }
 
+test('临时会话只在当前任务完成后归档，重启后仍能阅读、转为普通会话', async t => {
+  const f = await fixture(t, {}, undefined, { adapterMethods: { [target]: {
+    create: async () => ({ result: 'created', target, sessionId: id, workspacePath: '/mock',
+      promptDelivery: { result: 'accepted', turnId: lastTurn } })
+  } } });
+  const input = { target, workspacePath: '/mock', title: '临时任务', temporary: true };
+  assert.equal((await f.request('POST', '/api/create', input)).status, 400);
+  const result = await f.request('POST', '/api/create', { ...input, prompt: 'check' });
+  assert.equal(result.body.created.bound, undefined);
+  const refresh = async () => (await f.request('POST', '/api/refresh?reason=manual', {})).body.targets[target].sessions[0];
+  f.observe('waiting_approval', lastTurn);
+  assert.equal((await refresh()).temporary.archived, false);
+  f.observe('idle', 'unrelated', 'completed');
+  assert.equal((await refresh()).temporary.archived, false);
+  f.conclude();
+  assert.equal((await refresh()).temporary.archived, true);
+  const saved = Object.fromEntries(f.files);
+  // 模拟重启时原生历史列表已过滤归档项，只有偏好设置中的索引可用。
+  delete saved['state.json'];
+  const restarted = await fixture(t, saved);
+  const { body } = await restarted.request('GET', '/api/state');
+  assert.equal(body.targets[target].sessions[0].temporary.archived, true);
+  assert.equal(body.versions.ui, pages.version);
+  assert.ok(body.versions.server);
+  const history = await restarted.request('GET', '/api/summary?target=' + target + '&sessionId=' + id + '&view=reader');
+  assert.equal(history.body.messages[0].text, 'safe answer');
+  const promote = () => restarted.request('POST', '/api/prefs', { target, sessionId: id, promote: true });
+  assert.equal((await promote()).body.targets[target].sessions[0].temporary, undefined);
+  assert.equal((await promote()).status, 409);
+});
+
+test('Windows 临时任务核对派单标记后只归档一次，恢复时使用同一轮次', async t => {
+  for (const matches of [true, false]) {
+    const win = 'win-codex', sessionId = randomUUID(), workspacePath = 'C:/demo';
+    const archives = [], restores = [];
+    let marker;
+    const f = await fixture(t, {}, undefined, { adapterMethods: { [win]: {
+      create: async input => {
+        marker = input.prompt.split('\n')[0];
+        return { result: 'created', target: win, sessionId, workspacePath };
+      },
+      groupTemporary: async () => 'temporary-section',
+      matchesDispatch: async ({ operationId }) => matches && marker === '[AGY_BRIDGE_OP:' + operationId + ']',
+      archiveTemporary: async (args, check) => { archives.push(args); return check(); },
+      restoreTemporary: async args => { restores.push(args); return true; }
+    } } });
+    const made = await f.request('POST', '/api/create', { target: win, temporary: true, workspacePath, prompt: '短任务' });
+    assert.equal(made.body.created.grouped, true);
+    f.extraSessions.push({ target: win, sessionId, workspacePath, state: 'idle', latestTurn: { id: lastTurn, status: 'completed' } });
+    await f.request('POST', '/api/refresh?reason=manual', {});
+    await f.request('POST', '/api/refresh?reason=manual', {});
+    assert.deepEqual(archives, matches ? [{ sessionId, workspacePath, sectionId: 'temporary-section', turnId: lastTurn }] : []);
+    await f.request('POST', '/api/prefs', { target: win, sessionId, promote: true });
+    assert.deepEqual(restores, matches ? [{ sessionId, workspacePath, turnId: lastTurn }] : []);
+  }
+});
+
+test('临时创建只信任内部凭证，成功时登记主会话且不泄漏看板状态', async t => {
+  let calls = 0;
+  const f = await fixture(t, {}, undefined, { adapterMethods: { [target]: { create: async () => {
+    calls++;
+    return { result: 'created', sessionId: id, workspacePath: '/mock', target };
+  } } } });
+  const create = headers => f.request('POST', '/api/temporary-create', {
+    target, workspacePath: '/mock', prompt: 'check', conversationId: 'test_origin'
+  }, headers);
+  assert.equal((await create()).status, 401);
+  const { body } = await create({ 'X-Bridge-Token': f.files.get(runtimeName).nudgeToken });
+  assert.equal(body.bound, true);
+  assert.equal(body.state, undefined);
+  assert.equal(calls, 1);
+  const pref = f.files.get('prefs.json').sessions[target + ':' + id];
+  assert.equal(pref.temporary.operationId, pref.mainSession.dispatchId);
+  assert.equal(pref.mainSession.returnEnabled, true);
+});
+
 test('多间讨论向同一主会话排队，重启后按序只发摘要，不重绑也不补发历史纪要', async t => {
   const conclusionDirectory = await mkdtemp(path.join(tmpdir(), 'summary-queue-'));
   const main = { target: 'win-codex', sessionId: 'main-id', workspacePath: 'C:/demo' };
@@ -1042,6 +1118,7 @@ async function panelFixture(snapshot, conversationId, { systemDark = false, cach
   const html = pages.dashboard;
   const ids = ['views','view-list','view-title','album','filters','filter','session-info','group-mode','board','sync-status', 'synced', 'usage', 'refresh', 'pause', 'reset-cage-quota', 'notifications', 'theme-toggle', 'current-only',
     'target-tabs', 'controller', 'outside-approvals', 'feedback', 'targets', 'search', 'clear-search', 'new-session', 'create-panel',
+    'create-kind', 'create-note', 'cc-version', 'cc-build-info', 'cc-update-note', 'cc-reload',
     'create-target', 'create-thinking', 'create-model', 'create-workspace', 'create-workspace-input', 'create-title', 'create-prompt',
     'create-submit', 'create-cancel', 'desktop-source', 'direct-message'];
   const nodes = new Map(ids.map(id => [id, testNode(id)]));
@@ -1128,6 +1205,18 @@ const panelRow = (target, sessionId, state = 'idle') => ({
   target, sessionId, state, title: sessionId, workspacePath: '/mock/workspace'
 });
 const panelTarget = (sessions, catalog = []) => ({ reachable: true, sessions, catalog: { sessions: catalog } });
+
+test('临时会话单列，待审批和失败在默认看板可见，归档后保留入口', async () => {
+  const rows = ['idle', 'active', 'waiting_approval', 'failed'].map(state =>
+    ({ ...panelRow(target, 'temp-' + state, state), temporary: { archived: state === 'idle' } }));
+  const info = panelTarget(rows);
+  const f = await panelFixture({ prefs: { sessions: {} }, targets: { [target]: info } }, '', { grouped: false });
+  assert.equal(f.get('targets').children.length, 2);
+  f.get('view-list').children.find(tab => tab.textContent.includes('临时会话')).events.click();
+  assert.equal(f.get('targets').children.length, 4);
+  assert.match(f.get('targets').textContent, /已归档/);
+  assert.equal(cardFixture().groupSessions(info, () => ({})).temporary.length, 2);
+});
 
 test('普通列表和分组隔离讨论会话，保留审批、异常、搜索及单独入口', async () => {
   const target = 'win-codex';

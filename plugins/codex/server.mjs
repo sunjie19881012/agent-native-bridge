@@ -69,6 +69,8 @@ export function createPanelServer({ port = 17788, request = fetch, html, target 
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('本机指挥中心端口无效');
   const base = 'http://127.0.0.1:' + port;
   const panels = new Map();
+  const resumes = new Map();
+  let lastVersion, lastCheck = 0;
   const readPanel = () => html ?? readFileSync(new URL('panel.html', import.meta.url), 'utf8');
   let token;
   async function local(path, options = {}) {
@@ -88,6 +90,20 @@ export function createPanelServer({ port = 17788, request = fetch, html, target 
     const owner = panels.get(panel);
     if (!owner || (threadId !== undefined && threadId !== owner.threadId)) throw new Error('对话已变化，请重新打开指挥中心');
     const route = typeof path === 'string' && path.split('?')[0];
+    if (path === '/panel/resume' && owner.threadId && threadId === owner.threadId) {
+      const entry = resumes.get(threadId);
+      resumes.delete(threadId);
+      if (body !== undefined) {
+        if (!['dashboard', 'discussion'].includes(body?.page) || JSON.stringify(body).length > 256000)
+          throw new Error('草稿太长，请先保存后再更新');
+        if (resumes.size >= 16) resumes.delete(resumes.keys().next().value);
+        const saved = { body, expires: Date.now() + 300000 };
+        resumes.set(threadId, saved);
+        setTimeout(() => { if (resumes.get(threadId) === saved) resumes.delete(threadId); }, 300000).unref();
+        return { status: 200, data: { saved: true } };
+      }
+      return { status: 200, data: entry?.expires > Date.now() ? entry.body : null };
+    }
     if (!(body === undefined ? readRoutes : writeRoutes).includes(route)
         || (body !== undefined && (!body || typeof body !== 'object' || Array.isArray(body)))) {
       throw new Error('无效的面板操作');
@@ -102,7 +118,16 @@ export function createPanelServer({ port = 17788, request = fetch, html, target 
         body.desktopSource = { target, sessionId: owner.threadId };
       }
     }
-    return dashboardRequest(path, body);
+    const response = await dashboardRequest(path, body);
+    if (response.data?.versions) {
+      if (Date.now() - lastCheck > 10000) {
+        lastCheck = Date.now();
+        try { lastVersion = readPanel().match(/const panelBuild = '([a-f0-9]{12})'/)?.[1]; }
+        catch { lastVersion = undefined; }
+      }
+      response.data.versions.installed = lastVersion ?? null;
+    }
+    return response;
   }
 
   async function dashboardRequest(path, body) {

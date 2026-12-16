@@ -5,6 +5,20 @@ import path from 'node:path';
 import test from 'node:test';
 import { createToolInvoker } from '../src/mcp/server.mjs';
 
+test('bridge_create 临时任务要求首条消息，超时不走第二条创建路径', async () => {
+  const calls = [];
+  const invoke = createToolInvoker({ 'win-codex': { create: async () => assert.fail('重复创建') } }, {
+    post: async (...args) => { calls.push(args); return false; }, autoWake: false, cageOrigin: 'proof'
+  });
+  const input = { target: 'win-codex', workspacePath: 'C:/demo', title: '测试', temporary: true };
+  assert.equal((await invoke('bridge_create', input)).reason, 'initial_prompt_required');
+  assert.equal((await invoke('bridge_create', { ...input, prompt: '试运行' })).result, 'unknown');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], '/api/temporary-create');
+  assert.equal(calls[0][1].proof, 'proof');
+  assert.equal(calls[0][2].json, true);
+});
+
 const request = (id, method, params) => ({ jsonrpc: '2.0', id, method, params });
 const initialize = version => request(1, 'initialize', { protocolVersion: version, capabilities: {}, clientInfo: { name: 'mock', version: '1' } });
 const ready = request(undefined, 'notifications/initialized');

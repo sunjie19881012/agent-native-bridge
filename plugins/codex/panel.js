@@ -17,7 +17,7 @@ function call(method, params) {
   });
 }
 
-async function navigate(page, query = new URLSearchParams()) {
+async function navigate(page, query = new URLSearchParams(), resume) {
   currentPage?.abort();
   const controller = currentPage = new AbortController();
   const { signal } = controller;
@@ -34,7 +34,7 @@ async function navigate(page, query = new URLSearchParams()) {
       { status, code: data.error });
     return data;
   };
-  window.codexCommandCenter = { threadId: instance.threadId, target: instance.target, query, request, navigate, listenerOptions: { signal } };
+  window.codexCommandCenter = { threadId: instance.threadId, target: instance.target, query, request, navigate, resume, listenerOptions: { signal } };
   const poll = (fn, ms) => {
     if (signal.aborted) return;
     const timer = window.setInterval(() => {
@@ -58,7 +58,12 @@ window.addEventListener('message', ({ source, data }) => {
     if (!next?.panel || instance?.panel === next.panel) return;
     instance = next;
     notice.hidden = true;
-    void navigate('dashboard');
+    const owner = instance;
+    const restore = owner.threadId ? call('tools/call', { name: 'panel_request',
+      arguments: { panel: owner.panel, path: '/panel/resume' } }).then(reply => reply._meta?.data).catch(() => null) : null;
+    void Promise.resolve(restore).then(resume => {
+      if (instance === owner) void navigate(resume?.page === 'discussion' ? 'discussion' : 'dashboard', new URLSearchParams(), resume);
+    });
   } else if (data.method === 'ui/resource-teardown') {
     currentPage?.abort();
     window.parent.postMessage({ jsonrpc: '2.0', id: data.id, result: {} }, '*');

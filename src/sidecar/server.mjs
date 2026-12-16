@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { unlink } from 'node:fs/promises';
+import { readFile, unlink } from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -23,7 +23,7 @@ import { listRunningConversations, readConversationInfo } from './conversation-t
 import { createDispatchQueue } from './dispatch-queue.mjs';
 import { mainNotificationJob, discussionSummaryJob, checkMainNotification, deliverMainNotification } from './main-notification.mjs';
 import { createDiscussions, discussionTargets } from './discussions.mjs';
-import { interfacePages } from './interface.mjs';
+import { liveInterface } from './interface.mjs';
 import { gitDispatchSummary, gitRunner } from './git-summary.mjs';
 import { reviewDispatch } from './review-dispatch.mjs';
 import { createHeartbeat, heartbeatMs } from './heartbeat.mjs';
@@ -115,11 +115,14 @@ export async function startSidecar({
   remove = unlink, listen = server => server.listen({ host: '127.0.0.1', port })
 } = {}) {
   const load = name => read(name, { directory });
-  const [previous, savedPrefs, { dashboard: ui, discussion: discussionUi }, savedQueue, savedDiscussions] = await Promise.all([
-    load('state.json'), load('prefs.json').then(value => value ?? load('preferences.json')), interfacePages(),
+  const [previous, savedPrefs, pages, savedQueue, savedDiscussions] = await Promise.all([
+    load('state.json'), load('prefs.json').then(value => value ?? load('preferences.json')), liveInterface(),
     load('dispatch-queue.json'), load('discussions.json')
   ]);
   const targets = [...bridgeTargets, ...optionalTargets.filter(target => adapters[target])];
+  const serviceBuild = manifest.version + '+' + createHash('sha256')
+    .update(await readFile(new URL(import.meta.url))).digest('hex').slice(0, 10);
+  const versions = async () => ({ ui: (await pages()).version, server: serviceBuild });
   const cage = adapters['cage-claude'];
   adapters['win-antigravity']?.enableNotifications?.(directory);
   const hasDsh = targets.some(target => dshTargets.includes(target));
@@ -621,6 +624,7 @@ export async function startSidecar({
       if (next.state.targets['win-codex']?.reachable) lastPipeHint = undefined;
       await commit(next.state);
       autoRead.offer(next.transitions);
+      await archiveCompletedTemporary();
       if (!closing) void dispatchQueue.tick();
       for (const event of next.transitions) {
         const id = event.source?.operationId;
@@ -652,6 +656,59 @@ export async function startSidecar({
       return { intervalMs: next.state.intervalMs };
     }
   });
+
+  const temporaryLocks = new Set();
+  async function archiveCompletedTemporary() {
+    for (const [target, info] of Object.entries(state.targets)) {
+      if (!info.reachable || closing) continue;
+      for (const row of info.sessions) {
+        const { sessionId, latestTurn } = row;
+        const key = target + ':' + sessionId;
+        const temp = preference(key).temporary;
+        if (!temp || temp.archived || !temp.started || temp.keepOpen || temporaryLocks.has(key)
+            || row.state !== 'idle' || row.outcome !== 'completed' || latestTurn?.status !== 'completed'
+            || !latestTurn.id || row.pendingReturns?.length || row.returnExpiredAt || row.approvalTimedOut || row.question
+            || workspaceKey(target, row.workspacePath) !== workspaceKey(target, temp.workspacePath)
+            || (temp.turnId && latestTurn.id !== temp.turnId)) continue;
+        const dedicated = () => preference(key).temporary === temp && preference(key).latestDispatch?.id === temp.operationId
+          && !preference(key).returnError && !discussions.sessionIndex().has(key) && !discussions.recipientIndex()(row)
+          && !dispatchQueue.view().some(job => job.returnFor === key || (job.target === target && job.sessionId === sessionId));
+        if (!dedicated()) continue;
+        temporaryLocks.add(key);
+        try {
+          const turnId = latestTurn.id;
+          const adapter = adapters[target];
+          let nativeArchived = false;
+          if (temp.sectionId && !temp.turnId && adapter.matchesDispatch) {
+            const matched = await Promise.resolve().then(() => adapter.matchesDispatch({
+              sessionId, expectedWorkspace: temp.workspacePath, operationId: temp.operationId, turnId
+            })).catch(() => false);
+            if (!dedicated()) continue;
+            if (!matched) {
+              await updatePreference(key, prior => ({ ...prior, temporary: { ...temp, keepOpen: true } }));
+              continue;
+            }
+          }
+          if (temp.sectionId && adapter.archiveTemporary && (temp.turnId || adapter.matchesDispatch)) {
+            nativeArchived = await adapter.archiveTemporary({
+              sessionId, workspacePath: temp.workspacePath, sectionId: temp.sectionId, turnId
+            }, dedicated).catch(() => false);
+          }
+          await updatePreference(key, prior => prior.temporary !== temp ? prior : { ...prior,
+            temporary: { ...temp, archived: true, archivedAt: clock(), nativeArchived, turnId } });
+        } finally { temporaryLocks.delete(key); }
+      }
+    }
+  }
+
+  function temporaryRecord(target, sessionId) {
+    const temp = preference(target + ':' + sessionId).temporary;
+    if (!temp) return null;
+    return { target, sessionId, title: temp.title, workspacePath: temp.workspacePath,
+      updatedAt: new Date(temp.archivedAt ?? temp.createdAt).toISOString(),
+      state: temp.archived ? 'idle' : 'unknown', ...(temp.archived && { outcome: 'completed',
+        latestTurn: { id: temp.turnId, status: 'completed' } }) };
+  }
 
   function cageDestinations() {
     const row = state.targets['cage-claude'];
@@ -688,6 +745,12 @@ export async function startSidecar({
     const receivingRooms = discussions.recipientIndex();
     for (const [target, info] of Object.entries(visibleTargets)) {
       const describe = row => {
+        const temp = preference(target + ':' + row.sessionId).temporary;
+        if (temp && workspaceKey(target, row.workspacePath) === workspaceKey(target, temp.workspacePath)) {
+          row = { ...row, title: row.title || temp.title, temporary: { deliveryIssue: !temp.started,
+            archived: temp.archived && !['active', 'waiting_approval'].includes(row.state)
+              && (!row.latestTurn || row.latestTurn.id === temp.turnId), nativeArchived: temp.nativeArchived } };
+        }
         if (target === antigravityCatalogTarget && row.desktop) {
           row = { ...row, canSend: Boolean(row.canSend && hasHost() && info.reachable && !info.readOnly) };
         }
@@ -700,6 +763,12 @@ export async function startSidecar({
       };
       if (info.sessions) info.sessions = info.sessions.map(describe);
       if (info.catalog?.sessions) info.catalog = { ...info.catalog, sessions: info.catalog.sessions.map(describe) };
+      const known = new Set([...(info.sessions ?? []), ...(info.catalog?.sessions ?? [])].map(row => row.sessionId));
+      for (const [key, pref] of Object.entries(prefs.sessions)) {
+        if (!pref.temporary || !key.startsWith(target + ':')) continue;
+        const id = key.slice(target.length + 1);
+        if (!known.has(id)) (info.sessions ??= []).push(describe(temporaryRecord(target, id)));
+      }
     }
     const currentInitiator = Object.values(prefs.sessions).reduce((latest, row) => row?.mainSession
       && (!latest || compareDispatch(dispatchRank(row.mainSession), dispatchRank(latest)) > 0) ? row.mainSession : latest, null);
@@ -810,7 +879,8 @@ export async function startSidecar({
       title: cleanPairText(destination.title, 80) };
   }
 
-  async function createSession(body, uiConversationId, answer, hostView, fromDashboard) {
+  async function createSession(body, uiConversationId, answer, hostView, fromDashboard, verifiedSource) {
+    if (body.temporary !== undefined && typeof body.temporary !== 'boolean') return answer(400, { error: 'invalid_create' });
     const { target, workspacePath, thinking, approvalMode } = body;
     if (approvalMode !== undefined && !supportsApproval(target, approvalMode)) {
       return answer(400, { error: 'approval_mode_unsupported', message: '请选择目标端支持的审批模式' });
@@ -827,12 +897,12 @@ export async function startSidecar({
     if ((model || thinking) && optionalTargets.includes(target) && target !== 'win-antigravity' && !adapters[target].models)
       return answer(400, { error: 'model_unsupported', message: '此端暂不支持指定模型或思考强度' });
     if (invalidHostIds(body)) return answer(400, { error: 'invalid_host_id', message: 'Antigravity 对话 ID 格式无效' });
-    if ((body.title !== undefined && (typeof body.title !== 'string' || body.title.length > 120))
+    if ((body.title !== undefined && (typeof body.title !== 'string' || body.title.length > (body.temporary ? 512 : 120)))
         || (body.prompt !== undefined && (typeof body.prompt !== 'string' || body.prompt.length > 128_000))) {
       return answer(400, { error: 'invalid_create', message: '标题或首条消息格式无效' });
     }
     const prompt = body.prompt?.trim() ? body.prompt : undefined;
-    if (!prompt && !optionalTargets.includes(target)) {
+    if (!prompt && (body.temporary || !optionalTargets.includes(target))) {
       return answer(400, { error: 'initial_prompt_required', message: creationMessages.initial_prompt_required });
     }
     const title = body.title?.trim() || [...(prompt?.trim().split(/\r?\n/, 1)[0] ?? '')].slice(0, 36).join('') || '新会话';
@@ -855,7 +925,8 @@ export async function startSidecar({
         return answer(409, { error: 'cage_create_binding_unavailable', message: '当前 Cage 会话暂不可接收回推，尚未创建目标会话' });
       }
     }
-    const operationId = source && prompt !== undefined ? randomUUID() : undefined;
+    if (verifiedSource) source = verifiedSource;
+    const operationId = (source || body.temporary) && prompt !== undefined ? randomUUID() : undefined;
     const dispatchStartedAt = clock();
     const result = await adapters[target].create({
       workspacePath, title, ...(prompt !== undefined && { prompt: operationId ? '[AGY_BRIDGE_OP:' + operationId + ']\n' + prompt : prompt }),
@@ -872,11 +943,26 @@ export async function startSidecar({
       || (!cageTargets.includes(target) && result.promptDelivery === undefined));
     if (started) {
       await rememberDispatch({ action: 'create', target, sessionId: result.sessionId, workspacePath: result.workspacePath, tracking: true, operationId, dispatchStartedAt,
+        autoReadOnFinish: body.autoReadOnFinish,
         turnId: result.promptDelivery?.turnId, beforeTurnId: result.promptDelivery?.beforeTurnId, receipt: result.promptDelivery?.receipt
       }, source);
     }
+    let sectionId;
+    if (body.temporary) {
+      const { sessionId } = result;
+      const key = target + ':' + sessionId;
+      const temporary = { title, workspacePath: result.workspacePath || workspacePath, operationId, started,
+        createdAt: dispatchStartedAt, archived: false, turnId: result.promptDelivery?.turnId };
+      temporaryLocks.add(key);
+      try {
+        await updatePreference(key, prior => ({ ...prior, temporary }));
+        sectionId = await adapters[target].groupTemporary?.({ sessionId, workspacePath: temporary.workspacePath }).catch(() => null);
+        if (sectionId) await updatePreference(key, prior => ({ ...prior, temporary: { ...temporary, sectionId } }));
+      } finally { temporaryLocks.delete(key); }
+    }
     heartbeat.nudge(target);
-    return answer(200, { created: { ...result, ...((started && operationId) && { bound: true }) }, state: view(hostView) });
+    return answer(200, { created: { ...result, ...(started && source && { bound: true }),
+      ...(body.temporary && { temporary: true, grouped: Boolean(sectionId) }) }, state: view(hostView) });
   }
 
   async function discussionDispatch(body, answer) {
@@ -963,12 +1049,13 @@ export async function startSidecar({
       if (request.method === 'GET' && url.pathname === '/discussion.html' && dashboardPage) {
         response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
           'X-Content-Type-Options': 'nosniff', ...(dshFrame ? dshPolicy : { 'Content-Security-Policy': "frame-ancestors 'self'" }) });
-        return response.end(discussionUi.replace("const dashboardToken = '';",
+        return response.end((await pages(true)).discussion.replace("const dashboardToken = '';",
           'const dashboardToken = ' + JSON.stringify(dashboardToken) + ';'));
       }
       if (request.method === 'GET' && ['/', '/ui.html'].includes(url.pathname)) {
         response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
           'X-Content-Type-Options': 'nosniff', ...(dshFrame ? dshPolicy : dashboardPage && { 'X-Frame-Options': 'DENY' }) });
+        const { dashboard: ui } = await pages(true);
         return response.end(dashboardPage ? ui.replace("const dashboardToken = '';", 'const dashboardToken = ' + JSON.stringify(dashboardToken) + ';') : ui);
       }
       if (!url.pathname.startsWith('/api/')) return answer(404, { error: 'not_found' });
@@ -1006,7 +1093,7 @@ export async function startSidecar({
       }
       const queueViaUi = url.pathname === '/api/dispatch-queue' && !request.headers['x-bridge-token']
         && (fromDashboard || relayed || (uiToken && tokenMatches(request.headers['x-sidecar-token'], uiToken)));
-      const internal = !queueViaUi && ['/api/nudge', '/api/catalog', '/api/origin-dispatch', '/api/dispatch-queue', '/api/origin-answer', '/api/acp', '/api/discussion-mcp', '/api/notify-main-mcp'].includes(url.pathname);
+      const internal = !queueViaUi && ['/api/nudge', '/api/catalog', '/api/origin-dispatch', '/api/dispatch-queue', '/api/origin-answer', '/api/acp', '/api/temporary-create', '/api/discussion-mcp', '/api/notify-main-mcp'].includes(url.pathname);
       if (internal && !tokenMatches(request.headers['x-bridge-token'], nudgeToken)) return answer(401, { error: 'invalid_token' });
       if (!internal && !fromDashboard && !relayed && (dashboardListener || independent
           || (uiToken && !tokenMatches(request.headers['x-sidecar-token'], uiToken)))) {
@@ -1030,7 +1117,7 @@ export async function startSidecar({
           lastPanelCheck.set(target, clock());
           void reconnect(target);
         }
-        return answer(200, view(relayed));
+        return answer(200, { ...view(relayed), versions: await versions() });
       }
       if (request.method === 'GET' && url.pathname === '/api/projects') {
         const target = url.searchParams.get('target');
@@ -1053,7 +1140,7 @@ export async function startSidecar({
         if (!isTarget(target) || !isSession(id)) return answer(404, { error: 'session_not_found' });
         const row = state.targets[target];
         const matches = session => session.sessionId === id;
-        const selected = row.sessions.find(matches) ?? row.catalog?.sessions?.find(matches);
+        const selected = row.sessions.find(matches) ?? row.catalog?.sessions?.find(matches) ?? temporaryRecord(target, id);
         if (!selected) return answer(404, { error: 'session_not_found' });
         const event = selected.unread;
         const reader = url.searchParams.get('view') === 'reader';
@@ -1069,9 +1156,19 @@ export async function startSidecar({
       }
       if (request.method !== 'POST') return answer(404, { error: 'not_found' });
       const bodyLimit = url.pathname === '/api/discussions' ? 24 * 1024 * 1024
-        : ['/api/dispatch-queue', '/api/acp'].includes(url.pathname) ? 800 * 1024 : undefined;
+        : ['/api/dispatch-queue', '/api/acp', '/api/temporary-create'].includes(url.pathname) ? 800 * 1024 : undefined;
       const body = await bodyJson(request, bodyLimit);
       if (!object(body)) return answer(400, { error: 'invalid_json' });
+      if (url.pathname === '/api/temporary-create') {
+        const origin = body.proof === undefined ? null : await verifyOrigin(body.proof);
+        if (body.proof !== undefined && !origin) return answer(200, { result: 'not_sent', reason: 'cage_origin_unavailable' });
+        const { target, workspacePath, title, prompt, thinking, model, autoReadOnFinish, conversationId, projectId } = body;
+        return await createSession({ target, workspacePath, title, prompt, thinking, model, autoReadOnFinish,
+          conversationId, projectId, temporary: true }, undefined, (status, value) => answer(200, value.created
+          ? { ...value.created, ...(origin && value.created.bound && autoReadOnFinish !== false && { returnToOrigin: 'registered' }) }
+          : { result: status === 409 ? 'unknown' : 'not_sent', reason: value.error }), false, false,
+          origin && { ...origin, target: 'cage-claude' });
+      }
       if (url.pathname === '/api/notify-main' || url.pathname === '/api/notify-main-mcp') {
         return answer(200, await notifyMain(body, internal, fromDashboard));
       }
@@ -1110,7 +1207,9 @@ export async function startSidecar({
         try {
           if (!viaMcp && body.action === 'dispatch') return await discussionDispatch(body, answer);
           if (!viaMcp && body.action === 'targets') return answer(200, { targets: discussionTargets });
-          return answer(200, await discussions.action(body, origin ? { target: 'cage-claude', sessionId: origin.sessionId, expectedWorkspace: origin.expectedWorkspace } : null));
+          const result = await discussions.action(body, origin ? { target: 'cage-claude', sessionId: origin.sessionId, expectedWorkspace: origin.expectedWorkspace } : null);
+          if (!viaMcp && body.action === 'list') return answer(200, { ...result, versions: await versions() });
+          return answer(200, result);
         } catch (error) {
           if (!error.status) throw error;
           return answer(viaMcp ? 200 : error.status, { error: error.message });
@@ -1301,6 +1400,30 @@ export async function startSidecar({
         return answer(200, { ...view(relayed, reason === 'manual'), ...result });
       }
       if (url.pathname === '/api/prefs') {
+        if (body.promote === true && isTarget(body.target) && isSession(body.sessionId)) {
+          const key = body.target + ':' + body.sessionId;
+          const temp = preference(key).temporary;
+          if (!temp || temporaryLocks.has(key)) return answer(409, { error: 'temporary_unavailable', message: '会话状态已变化，请刷新后重试' });
+          temporaryLocks.add(key);
+          try {
+            if (temp.nativeArchived && !await adapters[body.target].restoreTemporary?.({ sessionId: body.sessionId,
+              workspacePath: temp.workspacePath, turnId: temp.turnId })) {
+              return answer(409, { error: 'restore_failed', message: '未能恢复原生会话，已保留临时记录' });
+            }
+            const target = body.target;
+            const info = state.targets[target];
+            if (!info.sessions.some(row => row.sessionId === body.sessionId)
+                && !info.catalog?.sessions?.some(row => row.sessionId === body.sessionId)) {
+              // 恢复原生目录之前，让转为普通会话的记录立即可见。
+              const restored = { ...temporaryRecord(target, body.sessionId), outcomeAt: clock() };
+              await commit({ ...state, targets: { ...state.targets,
+                [target]: { ...info, sessions: [restored, ...info.sessions] } } });
+            }
+            await updatePreference(key, ({ temporary, ...prior }) => ({ ...prior, hidden: false }));
+            heartbeat.nudge(body.target);
+            return answer(200, view(relayed));
+          } finally { temporaryLocks.delete(key); }
+        }
         if (Object.keys(body).some(key => !['target', 'sessionId', 'starred', 'hidden', 'theme', 'paused', 'notifications'].includes(key))
             || (Object.hasOwn(body, 'theme') && !themeModes.has(body.theme))
             || ['paused', 'notifications', 'starred', 'hidden'].some(key => Object.hasOwn(body, key) && typeof body[key] !== 'boolean')) {
