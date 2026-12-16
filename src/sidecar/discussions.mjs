@@ -21,6 +21,31 @@ const integer = (value, fallback, upper) => value === undefined ? fallback
 const bad = message => Object.assign(new Error(message), { status: 400 });
 const conflict = message => Object.assign(new Error(message), { status: 409 });
 const sameSource = (member, source) => member.target === source?.target && member.sessionId === source?.sessionId;
+const sessionKey = row => row.target + ':' + row.sessionId;
+
+// 以房间的创建记录认领专用会话。任何房间的发起人、沿用会话都优先保留。
+export function discussionSessionIndex(rooms) {
+  const index = new Map();
+  const protectedKeys = new Set();
+  for (const room of rooms) {
+    if (room.owner?.sessionId) protectedKeys.add(sessionKey(room.owner));
+    for (const member of [...room.members, ...(room.replacedSessions ?? [])]) {
+      if (!member.sessionId) continue;
+      const key = sessionKey(member);
+      if (member.existing || index.has(key)) {
+        protectedKeys.add(key);
+        continue;
+      }
+      const workspace = workspaceKey(member.target, member.workspacePath);
+      if (!workspace) continue;
+      index.set(key, { workspace, id: room.id, title: room.title, archived: room.state === 'finished',
+        attention: room.state === 'failed' || (room.state !== 'finished'
+          && Boolean(member.error || member.lostJob || member.status === 'waiting_approval')) });
+    }
+  }
+  for (const key of protectedKeys) index.delete(key);
+  return index;
+}
 const canRecall = member => Boolean(member.lostJob && (member.sessionId || member.lostJob.kind === 'ready' || member.lostJob.replacing));
 
 export function mentionedMembers(text, members, author) {
@@ -82,6 +107,7 @@ function publicRoom(room, viewer, full = false, approvalFor, agy) {
       const readGrants = !viewer && target === 'win-antigravity' && sessionId && agy?.readGrants?.(sessionId, workspacePath);
       return { id, name, nickname: members.some(other => other !== member && other.target === target) ? name : nicknames[target], role, target, model, thinking, approvalMode, workspacePath, ...(owner && { sessionId }), status, error, existing, ready,
         ...(member.turnApproval && { turnApproval: member.turnApproval }),
+        ...(!viewer && member.sidebar && { sidebar: member.sidebar }),
         ...(question && { status: 'waiting_approval', question }),
         ...(readGrants?.length && { readGrants }),
         joining: member.joining, canRecheck: owner && canRecheck(room, member), recallAvailable: canRecall(member), needsSession: !sessionId };
@@ -89,7 +115,7 @@ function publicRoom(room, viewer, full = false, approvalFor, agy) {
     messages: visible };
 }
 
-export function createDiscussions({ previous, save, directory, config = {}, adapters, dispatch, cancelDispatch, clock = Date.now }) {
+export function createDiscussions({ previous, save, directory, config = {}, adapters, dispatch, cancelDispatch, keepNative = () => false, clock = Date.now }) {
   const rooms = Array.isArray(previous?.rooms) ? previous.rooms : [];
   for (const room of rooms) {
     for (const member of room.members) {
@@ -116,6 +142,10 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
   }).join('\n');
   const canManage = (room, viewer) => !viewer || sameSource(room.owner ?? {}, viewer);
   const pending = room => room.members.some(member => member.job && !member.joining);
+  function dedicated(room, member) {
+    return !member.existing && !keepNative(member)
+      && discussionSessionIndex(rooms).get(sessionKey(member))?.id === room.id;
+  }
 
   // 审批属于当前 ACP 连接。按派发轮次实时核对，不把审批详情写入房间记录或返回给 MCP 成员。
   function roomApproval(room, member) {
@@ -253,6 +283,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     member.lostJob = null;
     if (room.completedOperations?.includes(job.operationId)) return;
     (room.completedOperations ??= []).push(job.operationId);
+    if (member.sectionId) member.discussionTurnId = job.turnId;
     if (job.kind === 'ready') {
       let report = {};
       try { report = JSON.parse(/^\s*READY\s+(\{[^\r\n]+\})\s*$/i.exec(text)?.[1]); } catch { /* Report the available native metadata. */ }
@@ -466,6 +497,14 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
           }
         }
         await persist();
+        if (member.sessionId && adapter.groupDiscussion && dedicated(room, member)) {
+          const { sessionId, workspacePath } = member;
+          const sectionId = await adapter.groupDiscussion({ sessionId, workspacePath }).catch(() => null);
+          if (member.sessionId !== sessionId) return;
+          member.sectionId = sectionId;
+          member.sidebar = sectionId ? 'grouped' : 'unchanged';
+          await persist();
+        }
         return;
       }
       if (job.stage === 'ready' || job.stage === 'queue') {
@@ -711,6 +750,18 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     room.state = 'finished';
     touch(room);
     await persist();
+    // 先保存纪要再整理侧栏。只归档本次已分组、最后一轮仍属于本房间的空闲会话。
+    for (const member of room.members) {
+      const adapter = adapters[member.target];
+      if (!member.sectionId || !member.discussionTurnId || member.error || member.lostJob
+          || member.job || !adapter?.archiveDiscussion || !dedicated(room, member)) continue;
+      const archived = await adapter.archiveDiscussion({
+        sessionId: member.sessionId, workspacePath: member.workspacePath,
+        sectionId: member.sectionId, turnId: member.discussionTurnId
+      }, () => dedicated(room, member)).catch(() => false);
+      member.sidebar = archived ? 'archived' : 'kept';
+      await persist();
+    }
   }
 
   function wslPath(file) {
@@ -826,6 +877,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
   }
 
   return {
+    sessionIndex: () => discussionSessionIndex(rooms),
     paused: id => locate(id)?.state === 'paused',
     pendingApproval({ roomId, memberId, target, sessionId, turnId }) {
       const room = locate(roomId);
@@ -943,7 +995,14 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         }
         // This is a different destination. Keep the room and the question,
         // but do not reuse the operation sent to the previous session.
+        if (member.sessionId && !member.existing) {
+          const { target, sessionId, workspacePath } = member;
+          (room.replacedSessions ??= []).push({ target, sessionId, workspacePath });
+        }
         member.sessionId = undefined;
+        delete member.sidebar;
+        delete member.sectionId;
+        delete member.discussionTurnId;
         member.existing = false;
         member.lostJob = null;
         member.error = null;

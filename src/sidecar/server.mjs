@@ -273,6 +273,10 @@ export async function startSidecar({
 
   const discussions = createDiscussions({
     previous: savedDiscussions, directory, config: config.discussion, adapters, clock,
+    keepNative({ target, sessionId }) {
+      const pref = preference(target + ':' + sessionId);
+      return pref.starred || pref.mainSession || dispatchQueue.view().some(job => job.target === target && job.sessionId === sessionId);
+    },
     save: value => save('discussions.json', value),
     cancelDispatch: operationId => dispatchQueue.edit(operationId, 'cancel'),
     dispatch: (member, job, roomId) => enqueueDiscussion(member.target === 'cage-claude' ? { ...member, model: undefined, thinking: undefined }
@@ -672,6 +676,17 @@ export async function startSidecar({
         rateLimits: currentQuota,
         quotaError: agyQuotaError ?? (currentQuota ? null : agyQuota ? 'AGY 额度快照已过期'
           : agyQuotaInFlight ? '正在读取 AGY 额度' : 'agy 未提供额度') };
+    }
+    const discussionIndex = discussions.sessionIndex();
+    for (const [target, info] of Object.entries(visibleTargets)) {
+      const describe = row => {
+        const entry = discussionIndex.get(target + ':' + row.sessionId);
+        if (!entry || entry.workspace !== workspaceKey(target, row.workspacePath)) return row;
+        const { id, title, archived, attention } = entry;
+        return { ...row, discussion: { id, title, archived, attention } };
+      };
+      if (info.sessions) info.sessions = info.sessions.map(describe);
+      if (info.catalog?.sessions) info.catalog = { ...info.catalog, sessions: info.catalog.sessions.map(describe) };
     }
     const currentInitiator = Object.values(prefs.sessions).reduce((latest, row) => row?.mainSession
       && (!latest || compareDispatch(dispatchRank(row.mainSession), dispatchRank(latest)) > 0) ? row.mainSession : latest, null);

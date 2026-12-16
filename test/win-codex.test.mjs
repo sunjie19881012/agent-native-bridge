@@ -49,7 +49,7 @@ function connectMockPipe(server) {
     : net.createConnection({ host: '127.0.0.1', port: address.port });
 }
 
-async function fixture(t, { listInputs, historyFailure, quotaTimeout, discover, requestTimeoutMs = 1500, expectOutputs = () => false, ...extra } = {}) {
+async function fixture(t, { sections, listInputs, historyFailure, quotaTimeout, discover, requestTimeoutMs = 1500, expectOutputs = () => false, ...extra } = {}) {
   const endpoint = '\\\\.\\pipe\\codex-app-tools-' + randomUUID();
   const callerThreadId = randomUUID();
   const sockets = new Set();
@@ -74,8 +74,10 @@ async function fixture(t, { listInputs, historyFailure, quotaTimeout, discover, 
         let error;
         if (request.method === 'tools/list') {
           result = { tools: ['list_threads', 'read_thread', 'send_message_to_thread', 'get_usage_limits',
-            'list_projects', 'create_thread', 'set_thread_title'].map(name => ({
+            'list_projects', 'create_thread', 'set_thread_title',
+            ...(sections ? ['create_sidebar_section', 'move_thread_to_sidebar_section', 'set_thread_archived'] : [])].map(name => ({
             name, namespace: 'fixture', ...(name === 'create_thread' && { inputSchema: { required: ['prompt'] } }),
+            ...(name === 'move_thread_to_sidebar_section' && { inputSchema: { properties: { sectionId: {} } } }),
             ...(name === 'list_threads' && listInputs && { inputSchema: {
               properties: Object.fromEntries(listInputs.map(property => [property, {}]))
             } })
@@ -91,7 +93,16 @@ async function fixture(t, { listInputs, historyFailure, quotaTimeout, discover, 
             if (args.mode === 'history' && historyFailure === 'timeout') return;
             if (args.mode === 'history' && historyFailure === 'rejected') error = { code: -32602, message: 'fixture rejected history' };
             if (args.mode === 'history' && historyFailure === 'failed') result = { success: false };
-            data = { pinnedThreads: [thread], threads: [thread, { ...thread, id: 'remote', hostId: 'other-host' }] };
+            data = { sections, pinnedThreads: [thread], threads: [thread, { ...thread, id: 'remote', hostId: 'other-host' }] };
+          } else if (tool === 'create_sidebar_section') {
+            data = { name: args.name, sectionId: randomUUID(), itemKeys: [] };
+            sections.push(data);
+          } else if (tool === 'move_thread_to_sidebar_section') {
+            sections.find(s => s.sectionId === args.sectionId).itemKeys.push('codex:thread:local:' + args.threadId);
+            data = {};
+          } else if (tool === 'set_thread_archived') {
+            assert.deepEqual(args, { threadId: sessionId, archived: true, hostId: 'local', source: 'codex' });
+            data = {};
           } else if (tool === 'read_thread') {
             assert.equal(args.includeOutputs, expectOutputs());
             assert.equal(args.turnLimit, 1);
@@ -141,6 +152,29 @@ async function fixture(t, { listInputs, historyFailure, quotaTimeout, discover, 
     setSendReply: value => { sendReply = value; }
   };
 }
+
+test('讨论室并发创建只建一组，归档前核对分组、工作区、最后轮次与空闲状态', async t => {
+  const sections = [];
+  const f = await fixture(t, { sections });
+  const input = { sessionId, workspacePath: workspace };
+  const ids = await Promise.all([f.adapter.groupDiscussion(input), f.adapter.groupDiscussion(input)]);
+  assert.equal(sections.length, 1);
+  assert.equal(sections[0].name, '讨论室');
+  assert.deepEqual(ids, [sections[0].sectionId, sections[0].sectionId]);
+  const args = { ...input, turnId, sectionId: ids[0] };
+  const archive = (fields = {}, safe = true) => f.adapter.archiveDiscussion({ ...args, ...fields }, () => safe);
+  await assert.rejects(archive({ workspacePath: 'C:\\other' }), { code: 'SESSION_IDENTITY_MISMATCH' });
+  assert.equal(await archive({ turnId: randomUUID() }), false);
+  assert.equal(await archive({}, false), false);
+  f.setThread({ status: { type: 'active', activeFlags: ['waitingOnApproval'] } });
+  assert.equal(await archive(), false);
+  f.setThread({ status: { type: 'idle' } });
+  assert.equal(await archive(), true);
+  sections[0].itemKeys = [];
+  assert.equal(await archive(), false);
+  assert.equal(f.calls.filter(c => c.params.tool === 'set_thread_archived').length, 1);
+  assert.equal(await (await fixture(t)).adapter.groupDiscussion(input), null);
+});
 
 test('Windows 桌面按工具 schema 请求纯本地历史，旧 schema 和缺失的可选参数保持兼容', async t => {
   const inputs = ['mode', 'source', 'hostId', 'archived'];

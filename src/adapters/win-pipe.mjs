@@ -5,7 +5,8 @@ import { nativeRpc } from '../shared/rpc.mjs';
 
 const allowedTools = new Set([
   'list_threads', 'read_thread', 'send_message_to_thread', 'get_usage_limits',
-  'list_projects', 'create_thread', 'set_thread_title'
+  'list_projects', 'create_thread', 'set_thread_title',
+  'create_sidebar_section', 'move_thread_to_sidebar_section', 'set_thread_archived'
 ]);
 const maxFrame = 8 * 1024 * 1024;
 

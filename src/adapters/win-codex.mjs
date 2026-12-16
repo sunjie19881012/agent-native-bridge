@@ -6,12 +6,20 @@ import { connectPipe } from './win-pipe.mjs';
 import { readLocalCodexModels as readCodexModels } from '../shared/codex-models.mjs';
 import { stateDirectory } from '../shared/config.mjs';
 import { BridgeError } from '../shared/errors.mjs';
-import { pipePattern, uuidPattern } from '../shared/state.mjs';
+import { pipePattern, sessionView, uuidPattern } from '../shared/state.mjs';
 import { DesktopCodex } from './desktop-codex.mjs';
 
 const rolloutName = /^rollout-.+-([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\.jsonl$/i;
 const retryPipeCodes = new Set(['PIPE_UNAVAILABLE', 'NATIVE_DISCONNECTED', 'NATIVE_TIMEOUT']);
-const writeTools = new Set(['send_message_to_thread', 'create_thread', 'set_thread_title']);
+const writeTools = new Set(['send_message_to_thread', 'create_thread', 'set_thread_title',
+  'create_sidebar_section', 'move_thread_to_sidebar_section', 'set_thread_archived']);
+const sectionName = '讨论室';
+
+function discussionSection(sections) {
+  const matches = sections?.filter(s => s.name === sectionName && typeof s.sectionId === 'string'
+    && s.sectionId && !['pinned', 'threads', 'chats'].includes(s.sectionId));
+  return matches?.length === 1 ? matches[0] : null;
+}
 const unhealthyCooldownMs = 60_000;
 const failoverProbeTimeoutMs = 3_000;
 
@@ -128,6 +136,46 @@ export class WinCodex extends DesktopCodex {
 
   async models() {
     return this.readModelCatalog();
+  }
+
+  // 并发创建多个成员时只建一个分组。分组失败不重试创建会话。
+  async groupDiscussion({ sessionId, workspacePath }) {
+    if (!uuidPattern.test(sessionId)) return null;
+    this.sectionLookup ??= this.withPipe(async client => {
+      if (!client.supportsInput('move_thread_to_sidebar_section', 'sectionId')) return null;
+      const list = async () => (await client.call('list_threads', { limit: 1 })).sections;
+      let sections = await list();
+      if (!Array.isArray(sections)) return null;
+      if (!sections.some(s => s.name === sectionName)) {
+        await client.call('create_sidebar_section', { name: sectionName });
+        sections = await list();
+      }
+      return discussionSection(sections)?.sectionId;
+    }).finally(() => { this.sectionLookup = null; });
+    const sectionId = await this.sectionLookup;
+    if (!sectionId) return null;
+    return this.withPipe(async client => {
+      await this.snapshot(client, sessionId, { metadata: true, expectedWorkspace: workspacePath });
+      await client.call('move_thread_to_sidebar_section', { threadId: sessionId, sectionId, hostId: 'local', source: 'codex' });
+      return sectionId;
+    });
+  }
+
+  async archiveDiscussion({ sessionId, workspacePath, sectionId, turnId }, stillDedicated) {
+    if (!uuidPattern.test(sessionId) || !sectionId || !turnId) return false;
+    return this.withPipe(async client => {
+      const { sections } = await client.call('list_threads', { limit: 1 });
+      const section = discussionSection(sections);
+      if (section?.sectionId !== sectionId || !section.itemKeys?.some(key =>
+        key === sessionId || key.endsWith(':' + sessionId))) return false;
+      const { thread, turns } = await this.snapshot(client, sessionId, { metadata: true, expectedWorkspace: workspacePath });
+      const latest = turns[0];
+      if (thread.isPinned || thread.activeTurnId || latest?.id !== turnId || latest.status !== 'completed'
+          || sessionView(this.target, thread, latest).state !== 'idle'
+          || !stillDedicated()) return false;
+      await client.call('set_thread_archived', { threadId: sessionId, archived: true, hostId: 'local', source: 'codex' });
+      return true;
+    });
   }
 
   // Detection only. A named pipe alone does not prove Codex can answer.

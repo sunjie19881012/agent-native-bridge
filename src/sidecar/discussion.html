@@ -782,6 +782,9 @@ function memberActions(member, value) {
   const heading = node('div', undefined, 'row');
   heading.append(node('strong', displayName(member), 'grow'), chip(roleNames[member.role]), memberBadge(member));
   menu.append(heading);
+  const sidebar = { grouped: 'Codex 侧栏 · 讨论室', unchanged: 'Codex 未确认分组，保留原位置',
+    archived: 'Codex 会话已归档', kept: 'Codex 会话保留在原客户端' }[member.sidebar];
+  if (sidebar) menu.append(node('p', sidebar, 'muted'));
   const notice = codexApprovalNotice(member.turnApproval);
   if (notice) menu.append(node('p', notice, member.turnApproval === 'codex-auto' ? 'muted' : 'codex-approval-warning'));
   for (const grant of member.readGrants ?? []) {

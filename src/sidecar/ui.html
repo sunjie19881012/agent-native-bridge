@@ -921,6 +921,7 @@
     head.append(heading, sessionBadge(row, code, reachable));
     node.append(head);
     const meta = el('div', 'card-meta');
+    if (row.discussion) meta.append(el('span', 'pair-badge', discussionLabel(row)));
     const owner = mainSessionLabel(pref.mainSession);
     if (owner) {
       const chip = el('span', 'pair-badge' + (current ? ' current' : ''), '主会话：' + owner);
@@ -1326,12 +1327,28 @@
     const visible = [];
     const recent = [];
     const hidden = [];
+    const discussions = [];
     for (const row of filtered) {
       if (pref(row).hidden) hidden.push(row);
+      else if (row.discussion && !filtering && !onlyCurrent) {
+        const code = cardState(row, info.reachable !== false, monitored.has(row.sessionId));
+        if (pref(row).returnError || discussionAlert(row, code)) visible.push(row);
+        else discussions.push(row);
+      }
       else if (filtering || isCurrent(row) || row.state === 'waiting_approval') visible.push(row);
       else recent.push(row);
     }
-    return { total: eligible.length, matched: filtered.length, monitored, visible, recent, hidden };
+    return { total: eligible.length, matched: filtered.length, monitored, visible, recent, hidden, discussions };
+  }
+
+  function discussionAlert(row, code) {
+    return row.discussion?.attention || row.question || row.state === 'waiting_approval'
+      || ['waiting_approval', 'failed', 'interrupted', 'unverified'].includes(code);
+  }
+
+  function discussionLabel(row, compact = false) {
+    const label = row.discussion.archived ? '讨论已结束' : '讨论室';
+    return compact ? label : label + ' · ' + row.discussion.title;
   }
 
   function isCurrentSession(pref, currentId) {
@@ -1400,7 +1417,7 @@
   function matchesQuery(row, query) {
     const terms = String(query || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
     if (!terms.length) return true;
-    const haystack = [row.title, row.workspacePath, row.sessionId].filter(Boolean).join(' ').toLowerCase();
+    const haystack = [row.title, row.discussion?.title, row.workspacePath, row.sessionId].filter(Boolean).join(' ').toLowerCase();
     return terms.every(term => {
       if (haystack.includes(term)) return true;
       let index = 0;
@@ -1447,8 +1464,8 @@
     const status = readOnly && row.updatedAt ? new Date(row.updatedAt).toLocaleString([], {
       month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit'
     }) : code === 'active' ? labels.active : hasNewReply(row, code) ? '新回复' : '';
-    if (directory || status || row.cli) {
-      const subtitle = el('span', 'compact-sub', [row.cli && '后台 CLI', directory, status].filter(Boolean).join(' · '));
+    if (directory || status || row.cli || row.discussion) {
+      const subtitle = el('span', 'compact-sub', [row.discussion && discussionLabel(row, true), row.cli && '后台 CLI', directory, status].filter(Boolean).join(' · '));
       if (workspacePath) subtitle.title = workspacePath;
       main.append(subtitle);
     }
@@ -1684,7 +1701,7 @@
       return;
     }
     for (const { target, info, grouped, isCli } of groups) {
-      const { total, matched, monitored, visible, recent, hidden } = grouped;
+      const { total, matched, monitored, visible, recent, hidden, discussions } = grouped;
       const group = el('section', 'group');
       const heading = el('div', 'group-head');
       const countText = !info.reachable ? labels[connectionState(info)]
@@ -1706,6 +1723,9 @@
       recent.slice(0, 8).forEach(row => group.append(compact(row)));
       if (recent.length > 8) {
         group.append(sessionDrawer(groupKey + ':more-recent', '更多近期会话 · ' + (recent.length - 8), recent.slice(8), compact));
+      }
+      if (discussions.length) {
+        group.append(sessionDrawer(groupKey + ':discussions', '讨论室会话 · ' + discussions.length, discussions, compact));
       }
       if (hidden.length) {
         group.append(sessionDrawer(groupKey + ':hidden', '已隐藏 · ' + hidden.length, hidden, full));

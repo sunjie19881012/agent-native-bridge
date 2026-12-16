@@ -6,7 +6,7 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createToolInvoker } from '../src/mcp/server.mjs';
 import { preflightFailure, BridgeError } from '../src/shared/errors.mjs';
-import { createDiscussions, mentionedMembers } from '../src/sidecar/discussions.mjs';
+import { createDiscussions, discussionSessionIndex, mentionedMembers } from '../src/sidecar/discussions.mjs';
 import { startSidecar } from '../src/sidecar/server.mjs';
 import { AntigravityAcp } from '../src/adapters/antigravity-acp.mjs';
 import { nativeRpc } from '../src/shared/rpc.mjs';
@@ -353,6 +353,52 @@ test('discussion isolates round one, resumes durable member turns and closes wit
   assert.match(await readFile(final.summaryPath, 'utf8'), /首轮议题[\s\S]*可以实行/);
   assert.equal((await engine.action({ action: 'read', roomId, full: true }, participant)).room.messages.length, 6);
   await engine.close();
+});
+
+test('发起人、跨房间复用和手动拉入的会话优先保留，重邀前的专用会话仍可归类', () => {
+  const make = sessionId => ({ ...members[1], sessionId });
+  const rooms = [
+    { id: 'first', state: 'running', members: ['origin', 'manual', 'shared', 'error'].map(make),
+      replacedSessions: [make('replaced')] },
+    { id: 'second', owner: make('origin'), members: [{ ...make('manual'), existing: true }, make('shared')] }
+  ];
+  rooms[0].members[3].lostJob = { kind: 'ready' };
+  const index = discussionSessionIndex(rooms);
+  assert.deepEqual([...index.keys()], ['win-codex:error', 'win-codex:replaced']);
+  assert.equal(index.get('win-codex:error').attention, true);
+});
+
+test('讨论室专用会话创建时分组，重启后先保存纪要，仅归档未被接手的会话', async () => {
+  for (const keep of [false, true]) {
+    const { room, options, finish, adapters } = discussionAtRound(3);
+    room.conclusionDirectory = await mkdtemp(path.join(tmpdir(), 'e8-group-'));
+    const member = room.members[1];
+    member.sessionId = undefined;
+    member.job = { kind: 'initial', stage: 'ready', round: 3, operationId: 'op', prompt: '问题', through: 9 };
+    let saved;
+    options.save = async state => { saved = structuredClone(state); };
+    const grouped = [], archived = [];
+    adapters['win-codex'].groupDiscussion = async input => { grouped.push(input); return 'section'; };
+    adapters['win-codex'].archiveDiscussion = async (input, check) => {
+      archived.push({ ...input, eligible: check(), state: saved.rooms[0].state });
+      return true;
+    };
+    const engine = createDiscussions({ ...options, previous: { rooms: [room] } });
+    await engine.tick();
+    assert.deepEqual(grouped, [{ sessionId: 'win-codex-room', workspacePath: local }]);
+    finish('win-codex', '已确认');
+    await engine.tick();
+    await engine.close();
+    const restored = saved.rooms[0];
+    restored.state = 'closing';
+    restored.summary = '已完成讨论';
+    const resumed = createDiscussions({ ...options, previous: saved, keepNative: () => keep });
+    await resumed.tick();
+    assert.equal(restored.state, 'finished');
+    assert.deepEqual(archived, keep ? [] : [{ sessionId: 'win-codex-room', workspacePath: local,
+      sectionId: 'section', turnId: 'turn-op', eligible: true, state: 'finished' }]);
+    await resumed.close();
+  }
 });
 
 function discussionAtRound(round, roster = members) {

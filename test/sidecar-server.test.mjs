@@ -137,6 +137,23 @@ async function fixture(t, saved = {}, configuredDsh, {
   };
 }
 
+test('看板只标记讨论室专用会话，保留同名、跨工作区和手动拉入的会话', async t => {
+  const target = 'win-codex';
+  const workspacePath = 'C:/demo';
+  const rows = ['auto', 'manual', 'other', 'normal'].map(sessionId =>
+    ({ target, sessionId, title: '同名', state: 'idle', workspacePath }));
+  const members = [rows[0], { ...rows[1], existing: true }, { ...rows[2], workspacePath: 'C:/other' }];
+  const room = { id: 'room', state: 'finished', title: '专项评审', members, messages: [] };
+  const f = await fixture(t, { 'discussions.json': { rooms: [room] } });
+  f.extraSessions.push(...rows);
+  const result = await f.request('POST', '/api/refresh?reason=manual', {});
+  const catalog = result.body.targets[target].catalog.sessions;
+  assert.deepEqual(catalog.filter(row => row.discussion).map(row => row.sessionId), ['auto']);
+  assert.deepEqual(catalog.find(row => row.sessionId === 'auto').discussion,
+    { id: 'room', title: '专项评审', archived: true, attention: false });
+  assert.equal(rows[0].discussion, undefined);
+});
+
 test('看板刷新只核验跟踪中的 Codex 会话，目录同步显示本轮审批', async t => {
   const f = await fixture(t, {}, undefined, { adapterMethods: { [target]: {
     async checkApprovals(rows) {
@@ -1043,6 +1060,32 @@ async function panelFixture(snapshot, conversationId, { systemDark = false, cach
   };
 }
 
+const panelRow = (target, sessionId, state = 'idle') => ({
+  target, sessionId, state, title: sessionId, workspacePath: '/mock/workspace'
+});
+const panelTarget = (sessions, catalog = []) => ({ reachable: true, sessions, catalog: { sessions: catalog } });
+
+test('普通列表和分组隔离讨论会话，保留审批、异常、搜索及单独入口', async () => {
+  const target = 'win-codex';
+  const discussion = { title: '专项评审', archived: false };
+  const rows = [panelRow(target, 'normal'), ...['idle', 'active', 'waiting_approval', 'failed'].map(code =>
+    ({ ...panelRow(target, 'room-' + code, code), discussion }))];
+  const snapshot = { prefs: { sessions: {} }, targets: { [target]: panelTarget(rows) } };
+  const f = await panelFixture(snapshot, '', { grouped: false });
+  const list = () => f.get('targets').children;
+  assert.equal(list().length, 3);
+  assert.match(f.get('targets').textContent, /等待原窗口审批/);
+  assert.match(f.get('targets').textContent, /失败/);
+  f.get('view-list').children.find(tab => tab.textContent.includes('讨论室会话')).events.click();
+  assert.equal(list().length, 4);
+  const { groupSessions } = cardFixture();
+  const groups = query => groupSessions(snapshot.targets[target], () => ({}), query);
+  assert.equal(groups().discussions.length, 2);
+  assert.equal(groups().visible.length, 2);
+  assert.equal(groups().recent.length, 1);
+  assert.equal(groups('专项评审').visible.length, 4);
+});
+
 test('新版会话列表按主会话、审批、星标和回推筛选，队列独立变动触发更新', async () => {
   const target = 'win-codex';
   const snapshot = { prefs: { sessions: { 'win-codex:a': { starred: true } } }, targets: {
@@ -1064,10 +1107,6 @@ test('新版会话列表按主会话、审批、星标和回推筛选，队列�
 });
 
 const descendants = node => [node, ...node.children.flatMap(descendants)];
-const panelRow = (target, sessionId, state = 'idle') => ({
-  target, sessionId, state, title: sessionId, workspacePath: '/mock/workspace'
-});
-const panelTarget = (sessions, catalog = []) => ({ reachable: true, sessions, catalog: { sessions: catalog } });
 const readerButton = (panel, name) => descendants(panel.get('session-info'))
   .find(node => node.tag === 'button' && (node.textContent === name || node.attributes['aria-label'] === name));
 
