@@ -5,7 +5,7 @@ import { supportsApproval, supportsThinking } from '../shared/creation.mjs';
 import { workspaceKey } from '../shared/state.mjs';
 import { hasDispatchedTurn } from '../shared/conversation.mjs';
 import { discussionTasks } from './discussion-tasks.mjs';
-import { followupContext, hostGuide, writeDiscussionReference } from './discussion-context.mjs';
+import { discussionUpdates, followupContext, hostGuide, writeDiscussionReference } from './discussion-context.mjs';
 
 const roles = ['host', 'lead', 'participant'];
 export const discussionTargets = ['win-codex', 'win-antigravity', 'win-dsh', 'cage-claude'];
@@ -131,12 +131,19 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       ...(existing && { existing, sessionId }), status: 'waiting', seen: 0 };
   }
 
-  function append(room, author, content, attachments = [], { event = true, round = room.round, kind,
+  function append(room, author, content, attachments = [], { event = true, round = room.round, kind, confirmation,
     role = room.members.find(member => member.id === author)?.role } = {}) {
     const to = mentionedMembers(content, room.members.filter(member => !member.joining), author);
     const message = { id: randomUUID(), at: clock(), author, role, content, attachments, to, round, kind, sequence: ++room.sequence };
     room.messages.push(message);
     touch(room);
+    if (confirmation) {
+      // 确认计入本轮发言，只通知主持人，不再触发其他成员旁听。
+      message.confirmation = true;
+      const moderator = host(room);
+      if (room.state === 'running' && author !== moderator.id) moderator.trigger = true;
+      return message;
+    }
     if (event && room.state === 'running') {
       const hostId = host(room).id;
       for (const id of to) {
@@ -216,6 +223,11 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
   }
 
   function storeTurn(room, member, job, text, runtime) {
+    // 旧任务没有保存点名编号，只核对该次投递范围，执行中收到的新点名留到下次。
+    const noComment = ['[无需补充]', '无补充', '无需补充'].includes(text.trim());
+    if (noComment && job.kind === 'followup' && !job.mentions) {
+      job.mentions = discussionUpdates(room, member, job.through).filter(row => row.to.includes(member.id)).map(row => row.sequence);
+    }
     member.job = null;
     member.status = 'replied';
     if (job.kind !== 'ready') member.seen = job.through;
@@ -255,6 +267,13 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       } else {
         room.background = text.slice(0, 8000);
         append(room, member.id, room.background, [], { event: false, kind: 'background' });
+      }
+      return;
+    }
+    if (noComment && (job.kind === 'followup' || job.mentions?.length)) {
+      if (job.mentions?.length && room.messages.length < room.maxMessages) {
+        append(room, member.id, '无补充（回应 #' + job.mentions.join('、#') + '）', [],
+          { round: job.round, role: job.role, confirmation: true });
       }
       return;
     }
@@ -302,6 +321,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     if (!notes.length) return;
     const extra = notes.map(row => renderRow(room, member, row, row.content)).join('\n').slice(-8000);
     job.prompt = job.prompt.slice(0, 121000 - extra.length) + '\n\n召回时补充的要求：\n' + extra;
+    job.mentions = [...(job.mentions ?? []), ...notes.map(row => row.sequence)];
     job.through = notes.at(-1).sequence;
   }
 
@@ -325,7 +345,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     const identity = '讨论「' + room.title + '」，你是「' + member.name + '」。';
     const bounds = member.role === 'host'
       ? '你是主持人。协调讨论并按需追问。当前只讨论议题。纪要由讨论室保存。\n' + hostGuide(room, member)
-      : '以只读身份参与讨论。只阅读与分析，不修改文件、不派单。只有有实质补充时才回复，或仅回复 [无需补充]。';
+      : '以只读身份参与讨论。只阅读与分析，不修改文件、不派单。被点名或收到 @All 时请明确回答，没有补充就回复“无补充”。旁听时若无实质补充，仅回复 [无需补充]。';
     const original = '议题原文：\n' + room.topic + '\n附件路径及类型（客户端无法查看时可按描述说明）：\n' + attachmentsText(room.attachments, member.target);
     if (job.kind === 'ready') return identity + '\n只确认实际使用的模型与思考强度，暂不开始讨论，也不要调用工具。请回复一行 READY {"model":"实际模型","thinking":"实际思考强度"}。不知道的字段写未报告。';
     if (job.kind === 'ready-review') return identity + '\n以下成员均已返回就绪，请检查后回复 READY，提醒老板确认。\n' + readyList(room);
@@ -340,6 +360,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       const context = followupContext(room, member, job.through,
         line => mentionedMembers(line, activeMembers), (row, content) => renderRow(room, member, row, content));
       job.referenceAfter = context.after;
+      job.mentions = context.mentions;
       return [identity, bounds, '当前成员：' + roster(room), '第 ' + job.round + ' 轮。' + context.body].join('\n\n');
     }
     const transcript = room.messages.map(row => (room.members.find(item => item.id === row.author)?.name ?? (row.author === 'system' ? '讨论室' : '老板'))
@@ -898,7 +919,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         member.lostJob = null;
         member.error = null;
         member.status = 'thinking';
-        member.job = { kind: job.kind, role: job.role, prompt: job.prompt, stage: 'ready', round: job.round, through: job.through, replacing: true,
+        member.job = { kind: job.kind, role: job.role, prompt: job.prompt, stage: 'ready', round: job.round, through: job.through, mentions: job.mentions, replacing: true,
           deadline: clock() + resultDeadlineMs, operationId: op() };
         restoreAgyTask(room, member, member.job);
       } else if (body.action === 'post') {

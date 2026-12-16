@@ -144,6 +144,7 @@ test('吉米尼原轮已中断，点名补充后以新编号在原会话恢复 A
   assert.equal(calls[1][1].value, 'auto');
   assert.equal(calls[2][1].sessionId, sessionId);
   assert.match(calls[2][1].prompt[0].text, /原任务[\s\S]*重点核对第四章/);
+  assert.deepEqual(member.job.mentions, [10]);
   assert.notEqual(member.job.turnId, 'old');
   assert.equal((await adapter.status(sessionId)).state, 'pending_start');
 });
@@ -726,6 +727,81 @@ test('第 5 轮主持人点名主力立即触发下一轮，答复回到主持�
   assert.deepEqual(room.messages.map(row => [row.author, row.round]), [[host.id, 5], [lead.id, 6]]);
 });
 
+test('吉米尼被点名后返回静默标记，计入实际回复轮次，只通知主持人且不重复派发', async () => {
+  const agy = { target: 'win-antigravity', name: '吉米尼', role: 'participant', workspacePath: local };
+  const { room, engine, calls, finish } = discussionAtRound(5, [...members, agy]);
+  const [host, , , gemini] = room.members;
+  await engine.action({ action: 'post', roomId: room.id, message: '@吉米尼 没有异议请回无补充' }, host);
+  await engine.tick();
+  finish(agy.target, '[无需补充]');
+  await engine.tick();
+  const reply = room.messages.at(-1);
+  assert.deepEqual([reply.author, reply.round, reply.content], [gemini.id, 6, '无补充（回应 #10）']);
+  assert.ok(!reply.kind);
+  await engine.tick();
+  assert.match(calls.at(-1).prompt, /吉米尼\n无补充（回应 #10）/);
+  finish(host.target, '[无需补充]');
+  await engine.tick();
+  await engine.tick();
+  assert.deepEqual(calls.map(call => call.target), [agy.target, host.target]);
+  assert.equal(room.messages.length, 2);
+});
+
+test('全员确认后同批出现长文，主持人仍收到先到的确认', async () => {
+  const { room, engine, calls, finish } = discussionAtRound(3);
+  const [host, lead, participant] = room.members;
+  await engine.action({ action: 'post', roomId: room.id, message: '@All 还有问题吗？' }, host);
+  await engine.tick();
+  finish(lead.target, '[无需补充]');
+  finish(participant.target, '正文'.repeat(6000));
+  await engine.tick();
+  await engine.tick();
+  const prompt = calls.find(call => call.target === host.target).prompt;
+  assert.match(prompt, /正文[\s\S]*约翰\n无补充（回应 #10）/);
+  assert.equal(prompt.match(/无补充（回应 #10）/g).length, 1);
+  assert.ok(prompt.length < 9000);
+});
+
+test('主持人同时收到老板点名和旧版任务的确认，回复不覆盖主持人纪要', async () => {
+  const { room, engine, calls, finish } = discussionAtRound(5);
+  const [host, , participant] = room.members;
+  const question = '@小深 再核对一遍';
+  await engine.action({ action: 'post', roomId: room.id, message: question }, host);
+  await engine.tick();
+  delete participant.job.mentions;
+  finish(participant.target, '[无需补充]');
+  await engine.tick();
+  await engine.action({ action: 'post', roomId: room.id, message: '@克小姐 结果如何？' });
+  await engine.tick();
+  const prompt = calls.find(call => call.target === host.target).prompt;
+  assert.match(prompt, /结果如何？[\s\S]*成员确认：[\s\S]*小深\n无补充（回应 #10）/);
+  finish(host.target, '无补充');
+  await engine.tick();
+  assert.equal(room.hostNote, question);
+  assert.equal(room.messages.at(-1).content, '无补充（回应 #12）');
+  assert.equal(host.trigger, false);
+});
+
+test('旁听时收到的新点名留给下一次答复，不把旁听的空回复当作确认', async () => {
+  const { room, engine, calls, finish } = discussionAtRound(3);
+  const [host, lead] = room.members;
+  lead.trigger = true;
+  await engine.tick();
+  for (const message of ['@约翰 核对甲', '@约翰 核对乙']) {
+    await engine.action({ action: 'post', roomId: room.id, message }, host);
+  }
+  finish(lead.target, '[无需补充]');
+  await engine.tick();
+  assert.equal(room.messages.length, 2);
+  await engine.tick();
+  assert.match(calls.at(-1).prompt, /核对甲[\s\S]*核对乙/);
+  finish(lead.target, '无补充');
+  await engine.tick();
+  assert.equal(room.messages.at(-1).content, '无补充（回应 #10、#11）');
+  await engine.tick();
+  assert.deepEqual(calls.map(call => call.target), [lead.target, lead.target, host.target]);
+});
+
 test('主持人主动点名全员时排除自己，主力忙时的追问在恢复后只派一次', async () => {
   const { room, engine, calls, finish, options } = discussionAtRound(3);
   const [host, lead, participant] = room.members;
@@ -742,8 +818,11 @@ test('主持人主动点名全员时排除自己，主力忙时的追问在恢�
   await restored.tick();
   await restored.tick();
   await restored.tick();
-  assert.deepEqual(calls.slice(2).map(call => call.target), [lead.target]);
-  assert.match(calls[2].prompt, /再补充一个例子/);
+  assert.deepEqual(calls.slice(2).map(call => call.target), [host.target, lead.target]);
+  assert.match(calls[2].prompt, /约翰\n无补充（回应 #10）/);
+  assert.match(calls[2].prompt, /小深\n无补充（回应 #10）/);
+  assert.match(calls[3].prompt, /再补充一个例子/);
+  assert.doesNotMatch(calls[3].prompt, /请分别回答/);
 });
 
 test('Codex 回执缺失时只核对，自动检查和再次点名均不重派，迟到的首次答复只收一次', async () => {

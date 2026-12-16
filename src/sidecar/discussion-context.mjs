@@ -14,6 +14,7 @@ export function hostGuide(room, host) {
   });
   return [
     '成员进度（按消息编号，正在处理的内容不算已读）：' + progress.join('、'),
+    '成员回复“无补充”表示已回答该问题，无需重复点名确认。',
     '点名前，逐人核对从其已处理位置之后到现在的讨论，缺少依据时按编号查看临时原文。只总结影响对方任务的老板决定、变更、分歧和必要依据。'
       + '连续参与时用几句话，间隔较长时可详述，最多 2000 字。没有变化就写“无新背景”。',
     '每位被点名者单独写一段，放在发言末尾。全员问题相同时才用 @All。段内用姓名，不再点名。格式如下：',
@@ -45,12 +46,20 @@ function excerpt(text, budget) {
     + text.slice(head - space).replace(/^[\uDC00-\uDFFF]/, '');
 }
 
+export function discussionUpdates(room, member, through) {
+  return room.messages.filter(row => row.sequence > (member.seen ?? 0) && row.sequence <= through
+    && row.author !== member.id && discussionRow(row));
+}
+
 export function followupContext(room, member, through, resolve, render) {
   const seen = member.seen ?? 0;
-  const rows = room.messages.filter(row => row.sequence > seen && row.sequence <= through
-    && row.author !== member.id && discussionRow(row));
+  const rows = discussionUpdates(room, member, through);
   const direct = rows.filter(row => row.to.includes(member.id));
-  const limit = member.role === 'participant' ? 4000 : 8000;
+  // 为主持人预留确认消息的位置，避免同批长回复挤掉先到的确认。
+  const confirmations = member.role === 'host'
+    ? rows.filter(row => row.confirmation).map(row => render(row, row.content)) : [];
+  const notice = confirmations.length ? '\n成员确认：\n' + excerpt(confirmations.join('\n'), 1200) : '';
+  const limit = (member.role === 'participant' ? 4000 : 8000) - notice.length;
   let body;
   if (direct.length) {
     // Split the budget fairly across outstanding questions. Never silently drop
@@ -67,17 +76,18 @@ export function followupContext(room, member, through, resolve, render) {
     const updates = [];
     let left = limit;
     for (const row of rows.reverse()) {
+      if (row.confirmation && notice) continue;
       if (left < 100) break;
       const text = excerpt(render(row, row.content), left);
       updates.unshift(text);
       left -= text.length + 2;
     }
-    body = '本次讨论进展：\n' + (updates.join('\n\n') || '暂无新发言');
+    body = '本次讨论进展：\n' + (updates.join('\n\n') || (notice ? '' : '暂无新发言'));
   }
   // The moderator may need an older interval to brief a returning participant.
   const after = member.role === 'host'
     ? Math.min(seen, ...room.members.filter(m => !m.joining).map(m => m.seen ?? 0)) : seen;
-  return { body, after };
+  return { body: body + notice, after, mentions: direct.map(row => row.sequence) };
 }
 
 // Snapshots contain room messages only. An immutable path keeps retries and
