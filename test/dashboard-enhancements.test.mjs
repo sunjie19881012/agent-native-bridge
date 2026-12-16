@@ -106,6 +106,27 @@ test('ACP 切模型后使用新回报的强度，拒绝旧档位，保留原模�
   assert.deepEqual(calls, ['second']);
 });
 
+test('AGY 断网只返回审批模式时不降级，恢复后重新加载原会话并只投一次', async () => {
+  const workspacePath = 'E:\\fixture', sessionId = 'after-outage';
+  let loads = 0, sends = 0;
+  const approval = { type: 'select', id: 'mode', currentValue: 'auto', options: [{ value: 'auto' }] };
+  const model = { type: 'select', id: 'model', currentValue: 'fixture-high', options: [{ value: 'fixture-high' }] };
+  const adapter = new AntigravityAcp({ catalog: () => ({ catalog: { sessions: [{ sessionId, workspacePath, state: 'idle' }] } }),
+    open: async () => ({ load: true, async request(method, args) {
+      assert.equal(args.sessionId, sessionId);
+      if (method === 'session/load') return { configOptions: ++loads === 1 ? [approval] : [approval, model] };
+      assert.equal(method, 'session/prompt');
+      sends++;
+      return new Promise(() => {});
+    } }) });
+  const task = { sessionId, expectedWorkspace: workspacePath, prompt: 'test', model: 'fixture', thinking: 'high',
+    approvalMode: 'auto', operationId: 'test-outage' };
+  assert.equal((await adapter.send(task)).reason, 'antigravity_models_unavailable');
+  assert.equal(sends, 0);
+  assert.equal((await adapter.send(task)).result, 'accepted');
+  assert.deepEqual([loads, sends], [2, 1]);
+});
+
 test('ACP 新会话先核对 Auto，已有会话仅按明确选择调整，未确认时不投递', async () => {
   const workspacePath = 'E:\\fixture';
   const calls = [];

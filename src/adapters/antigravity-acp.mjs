@@ -323,7 +323,8 @@ export class AntigravityAcp {
   async models(sessionId) {
     const row = sessionId && this.rows.get(sessionId);
     let options = row?.options ?? (!sessionId ? this.defaults : undefined);
-    if (!options?.length && this.cli) {
+    const hasModels = options => optionValues(this.sessionOption({ options }, 'model')).length > 0;
+    if (!hasModels(options) && this.cli && (!row || row.state === 'idle')) {
       const record = sessionId ? this.cli.summary(sessionId)
         : this.cli.list().find(item => item.state === 'idle' && item.cli?.stepCount === 0);
       if (record) {
@@ -336,7 +337,7 @@ export class AntigravityAcp {
             this.readingOptions.set(key, this.inspectOptions(record).finally(() => this.readingOptions.delete(key)));
           }
           options = await this.readingOptions.get(key);
-          if (options?.length) {
+          if (hasModels(options)) {
             if (this.catalogCache.size >= 32) this.catalogCache.delete(this.catalogCache.keys().next().value);
             this.catalogCache.set(key, { options, updatedAt: record.updatedAt, until: this.clock() + 300_000 });
           }
@@ -406,6 +407,7 @@ export class AntigravityAcp {
       approvalMode = 'auto';
     }
     const failure = await this.applyOptions(client, row, model, thinking, approvalMode);
+    if (failure && client.load && !optionValues(this.sessionOption(row, 'model')).length) row.loading = null;
     return { result: 'created', sessionId: row.sessionId, workspacePath, title, ...((prompt || failure) && {
       promptDelivery: failure ? notSent(failure) : this.startPrompt(client, row, prompt, operationId)
     }) };
@@ -458,6 +460,11 @@ export class AntigravityAcp {
     try { await row.loading; } catch { return notSent('antigravity_session_load_failed'); }
     if (row.state !== 'idle') return notSent('queue_waiting_for_idle');
     if (this.operations.has(operationId)) return notSent('duplicate_send');
+    if ((model || thinking) && !optionValues(this.sessionOption(row, 'model')).length) {
+      // A network outage can leave only the mode selector. Retry load on the next explicit send.
+      row.loading = null;
+      return notSent('antigravity_models_unavailable');
+    }
     const failure = await this.applyOptions(client, row, model, thinking, approvalMode);
     if (failure) return notSent(failure);
     if (row.state !== 'idle' || this.operations.has(operationId)) return notSent('queue_waiting_for_idle');

@@ -444,7 +444,8 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         member.status = 'thinking';
         if (result.result !== 'accepted') {
           job.confirmedNotSent = result.result === 'not_sent';
-          fail(member, result.reason ?? '发送回执未知');
+          fail(member, result.reason === 'antigravity_models_unavailable'
+            ? '暂时读不到模型列表，未发送。网络恢复后请召回' : result.reason ?? '发送回执未知');
         } else {
           job.stage = 'observe';
           job.turnId = result.turnId;
