@@ -369,6 +369,63 @@ function discussionAtRound(round, roster = members) {
   return { ...native, room, engine: createDiscussions({ ...options, previous: { rooms: [room] } }), options };
 }
 
+test('成员卡只认本轮发言，未点名的口头收尾保持开放，明确点名后继续讨论', async () => {
+  const { room, engine, calls, finish } = discussionAtRound(4, [
+    members[0], { ...members[1], role: 'participant' }, members[2]
+  ]);
+  const [host, john, other] = room.members;
+  const read = async () => (await engine.action({ action: 'read', roomId: room.id })).room;
+  const list = async () => (await engine.action({ action: 'list' })).rooms[0];
+  const statuses = async () => (await read()).members.map(m => m.status);
+  room.messages.push(
+    { author: john.id, round: 3, sequence: 8, content: '同意', to: [] },
+    { author: other.id, round: 3, sequence: 9, content: '同意', to: [] }
+  );
+  await engine.action({ action: 'post', roomId: room.id, message: '两位回复无补充即可，讨论到此结束。' }, host);
+  await engine.tick();
+  assert.equal(calls.length, 0);
+  assert.equal((await read()).state, 'running');
+  assert.equal((await read()).waitingForInput, true);
+  assert.equal((await list()).waitingForInput, true);
+  assert.deepEqual(await statuses(), ['replied', 'not_spoken', 'not_spoken']);
+  assert.equal(john.status, 'replied');
+
+  await engine.action({ action: 'post', roomId: room.id, message: '@All 请确认' }, host);
+  assert.equal((await list()).waitingForInput, false);
+  assert.deepEqual(await statuses(), ['replied', 'pending_start', 'pending_start']);
+  await engine.tick();
+  assert.equal((await read()).round, 5);
+  assert.deepEqual(await statuses(), ['not_spoken', 'thinking', 'thinking']);
+  finish(john.target, '无补充');
+  finish(other.target, '无补充');
+  await engine.tick();
+  assert.deepEqual(await statuses(), ['pending_start', 'replied', 'replied']);
+  await engine.tick();
+  assert.match(calls.at(-1).prompt, /必须.*@成员名.*@All/);
+  assert.match(calls.at(-1).prompt, /结束讨论.*纪要/);
+  finish(host.target, '[无需补充]');
+  await engine.tick();
+  assert.equal((await read()).waitingForInput, true);
+  assert.deepEqual(await statuses(), ['not_spoken', 'not_spoken', 'not_spoken']);
+  await engine.close();
+});
+
+test('待交接、待加入、待召回和自动收尾期间不显示等待新发言', async () => {
+  const { room, engine } = discussionAtRound(4);
+  const waiting = async () => (await engine.action({ action: 'read', roomId: room.id })).room.waitingForInput;
+  for (const field of ['handoff', 'joining', 'lostJob']) {
+    room.members[0][field] = true;
+    assert.equal(await waiting(), false, field);
+    delete room.members[0][field];
+  }
+  room.state = 'paused';
+  assert.equal(await waiting(), false);
+  room.state = 'running';
+  room.maxRounds = 4;
+  assert.equal(await waiting(), false);
+  await engine.close();
+});
+
 test('讨论室展示 Codex 实际轮次的审批，续发重新核验且不写入派发参数', async () => {
   const { room, engine, adapters, finish } = discussionAtRound(4);
   const [host, lead] = room.members;

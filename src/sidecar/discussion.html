@@ -548,7 +548,7 @@ const nativePanel = window.codexCommandCenter;
 const $ = id => document.getElementById(id);
 const roleNames = { host: '主持人', lead: '主力', participant: '参与方', owner: '老板' };
 const roomStates = { running: '讨论中', paused: '已暂停', closing: '正在收尾', finished: '已结束', failed: '收尾失败' };
-const memberStates = { thinking: '思考中', replied: '已回复', waiting: '待 @', failed: '失败', queued: '排队中',
+const memberStates = { thinking: '思考中', replied: '已回复', not_spoken: '本轮未发言', waiting: '待 @', failed: '失败', queued: '排队中',
   ready: '已就绪', unanswered: '未回应', offline: '会话离线', pending_start: '等待开始', not_joined: '未加入' };
 const labels = { 'win-codex': '约翰', '101-codex': '马克', 'win-dsh': '大肥鱼', '101-dsh': '小肥鱼',
   'cage-claude': '克小姐', 'win-antigravity': '吉米尼' };
@@ -635,12 +635,16 @@ function readableError(error) {
 }
 
 function chip(text, cls = 'chip') { return node('span', text, cls); }
+function roomLabel(value) {
+  if (value.waitingForInput) return '等待新发言';
+  return roomStates[value.state] ?? '待确认';
+}
 function memberBadge(member) {
   if (member.status === 'waiting_approval') return chip('待审批', 'state-badge warn');
   if (member.joining && member.status === 'ready') return chip('待确认加入', 'state-badge warn');
   const kind = member.error === 'cage_receipt_unavailable' ? 'warn'
     : member.error ? 'error' : ['ready', 'replied'].includes(member.status) ? 'ok'
-      : ['queued', 'thinking'].includes(member.status) ? 'info' : '';
+      : ['queued', 'thinking', 'pending_start'].includes(member.status) ? 'info' : '';
   return chip(readableError(member.error) || memberStates[member.status] || '待确认', 'state-badge ' + kind);
 }
 function avatar(name, target) {
@@ -1230,7 +1234,9 @@ function renderRoom(value, action) {
       const member = data?.members.find(item => item.id === menu.dataset.member);
       return JSON.stringify([member?.question, member?.readGrants]);
     };
-    if (!sameRoom || permissions(room) !== permissions(value)) menu.hidePopover();
+    const current = value?.members.find(member => member.id === menu.dataset.member);
+    if (!sameRoom || !current || permissions(room) !== permissions(value)) menu.hidePopover();
+    else menu.querySelector('.state-badge')?.replaceWith(memberBadge(current));
   }
   room = value;
   if (!sameRoom) joinDrafts.clear();
@@ -1268,12 +1274,12 @@ function renderRoom(value, action) {
     return;
   }
   const isReadiness = ['check', 'review', 'approve'].includes(value.phase);
-  const state = value.state === 'running' && isReadiness ? '就绪确认中' : roomStates[value.state] ?? '待确认';
+  const state = value.state === 'running' && isReadiness ? '就绪确认中' : roomLabel(value);
   const progress = node('progress');
   progress.max = value.maxRounds;
   progress.value = value.round;
   progress.setAttribute('aria-label', '讨论轮次');
-  const badge = chip('● ' + state, 'state-badge ' + (isReadiness ? 'warn' : value.state === 'running' ? 'ok' : 'info'));
+  const badge = chip('● ' + state, 'state-badge ' + (isReadiness ? 'warn' : value.state === 'running' && !value.waitingForInput ? 'ok' : 'info'));
   toolbar.append(badge, progress, node('span', '第 ' + value.round + ' / ' + value.maxRounds + ' 轮'),
     node('span', '消息 ' + value.messages.length + ' / ' + value.maxMessages),
     node('span', value.members.length + ' 位成员', 'member-count'), ...viewControls(value));
@@ -1393,7 +1399,7 @@ function renderRoomList(rooms, current) {
       }, item.id === current);
       control.className = 'room-list-button';
       control.title = item.title;
-      control.append(node('strong', item.title), node('small', roomStates[item.state] ?? '待确认', item.state),
+      control.append(node('strong', item.title), node('small', roomLabel(item), item.waitingForInput ? 'muted' : item.state),
         node('small', shortTime(item.updatedAt)));
       list.append(control);
     }

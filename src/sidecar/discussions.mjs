@@ -48,6 +48,14 @@ function canRecheck(room, member) {
   return ['check', 'review', 'approve'].includes(room.phase) && !room.members.some(row => row.job && !row.joining);
 }
 
+// 房间仍可接收消息。首轮、达到上限和交接等情况会由下一次 tick 继续推进。
+function waitingForInput(room) {
+  return room.state === 'running' && room.phase === 'discussion' && room.round > 1
+    && room.messages.length < room.maxMessages && !(room.sentRound === room.round && room.round >= room.maxRounds)
+    && room.backgroundStatus !== 'pending'
+    && !room.members.some(m => m.job || m.trigger || m.handoff || m.lostJob || m.joining || m.error);
+}
+
 function publicRoom(room, viewer, full = false, approvalFor, agy) {
   const owner = !viewer || sameSource(room.owner ?? {}, viewer);
   const member = viewer && room.members.find(row => sameSource(row, viewer));
@@ -56,11 +64,20 @@ function publicRoom(room, viewer, full = false, approvalFor, agy) {
   const visible = !member || owner ? messages : messages.filter(message =>
     message.author === member.id || (message.round !== 1 || room.round > 1)
       && (full || member.role !== 'participant' || message.to.includes(member.id)));
+  // 只修正看板展示，保留调度记录和 MCP 成员原有的可见范围。
+  const speakers = !viewer && room.phase === 'discussion'
+    ? new Set(messages.filter(row => row.round === room.round && !row.kind).map(row => row.author)) : null;
   return { id: rest.id, title: rest.title, updatedAt: rest.updatedAt, topic: rest.topic, state: rest.state, round: rest.round,
+    waitingForInput: waitingForInput(room),
     settingsVersion: room.settingsVersion ?? 0, maxRounds: rest.maxRounds, maxMessages: rest.maxMessages, phase: room.phase, summary: room.summary, summaryPath: room.summaryPath,
     summaryError: room.summaryError, backgroundStatus: room.backgroundStatus, hostNote: room.hostNote, attachments: room.attachments, conclusionDirectory: room.conclusionDirectory,
     members: members.map(member => {
-      const { id, name, role, target, model, thinking, approvalMode, workspacePath, sessionId, status, error, existing, ready } = member;
+      const { id, name, role, target, model, thinking, approvalMode, workspacePath, sessionId, error, existing, ready } = member;
+      let status = member.status;
+      if (speakers && !member.joining && !member.job && !member.lostJob && !error) {
+        if (room.state === 'running' && (member.trigger || member.handoff)) status = 'pending_start';
+        else if (['replied', 'ready', 'waiting'].includes(status)) status = speakers.has(id) ? 'replied' : 'not_spoken';
+      }
       const question = !viewer && approvalFor?.(room, member);
       const readGrants = !viewer && target === 'win-antigravity' && sessionId && agy?.readGrants?.(sessionId, workspacePath);
       return { id, name, nickname: members.some(other => other !== member && other.target === target) ? name : nicknames[target], role, target, model, thinking, approvalMode, workspacePath, ...(owner && { sessionId }), status, error, existing, ready,
@@ -830,7 +847,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       if (stopped) throw conflict('讨论室正在停止');
       if (body.action === 'list') {
         return { rooms: rooms.map(room => publicRoom(room, viewer)).filter(Boolean)
-          .map(({ id, title, state, round, updatedAt }) => ({ id, title, state, round, updatedAt })).reverse() };
+          .map(({ id, title, state, round, updatedAt, waitingForInput }) => ({ id, title, state, round, updatedAt, waitingForInput })).reverse() };
       }
       if (body.action === 'create') {
         const prior = body.requestId && rooms.find(room => room.requestId === body.requestId && canManage(room, viewer));
