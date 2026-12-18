@@ -758,8 +758,11 @@ export async function startSidecar({
         if (roomCount) return { ...row, roomCount };
         const entry = discussionIndex.get(target + ':' + row.sessionId);
         if (!entry || entry.workspace !== workspaceKey(target, row.workspacePath)) return row;
-        const { id, title, archived, attention } = entry;
-        return { ...row, discussion: { id, title, archived, attention } };
+        const { id, title, archived, attention, grouped, turnId } = entry;
+        const inUse = grouped && archived && (row.state === 'active' || row.state === 'waiting_approval'
+          || (turnId && row.latestTurn?.id && row.latestTurn.id !== turnId)
+          || preference(target + ':' + row.sessionId).mainSession);
+        return { ...row, discussion: { id, title, archived, attention: attention || Boolean(inUse), ...(grouped && { grouped }) } };
       };
       if (info.sessions) info.sessions = info.sessions.map(describe);
       if (info.catalog?.sessions) info.catalog = { ...info.catalog, sessions: info.catalog.sessions.map(describe) };

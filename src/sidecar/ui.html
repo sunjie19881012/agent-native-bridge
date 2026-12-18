@@ -1398,7 +1398,7 @@
       }
       else if (row.discussion && !filtering && !onlyCurrent) {
         const code = cardState(row, info.reachable !== false, monitored.has(row.sessionId));
-        if (pref(row).returnError || discussionAlert(row, code)) visible.push(row);
+        if (pref(row).starred || pref(row).returnError || activeDiscussion(row) || discussionAlert(row, code)) visible.push(row);
         else discussions.push(row);
       }
       else if (filtering || isCurrent(row) || row.state === 'waiting_approval') visible.push(row);
@@ -1410,6 +1410,10 @@
   function temporaryLabel(row) {
     if (row.temporary.deliveryIssue) return '临时 · 首条消息未确认送达';
     return row.temporary.archived ? '临时 · 已归档' : '临时会话';
+  }
+
+  function activeDiscussion(row) {
+    return row.discussion?.grouped && !row.discussion.archived;
   }
 
   function discussionAlert(row, code) {
@@ -1766,7 +1770,16 @@
       const full = row => card(row, info.reachable, prefs.sessions, monitored.has(row.sessionId));
       const compact = row => isCli && !info.readOnly ? full(row)
         : compactSession(row, info.reachable, prefs.sessions, monitored.has(row.sessionId), info.readOnly);
-      visible.forEach(row => group.append((info.readOnly ? compact : full)(row)));
+      const activeRooms = narrowed ? [] : visible.filter(activeDiscussion);
+      if (activeRooms.length) {
+        group.append(el('h3', 'catalog-scope', '讨论室 · ' + activeRooms.length));
+        for (const row of activeRooms) {
+          const alert = discussionAlert(row, cardState(row, info.reachable, monitored.has(row.sessionId)));
+          group.append(alert && !info.readOnly ? full(row) : compact(row));
+        }
+        if (recent.length || visible.length > activeRooms.length) group.append(el('h3', 'catalog-scope', '日常会话'));
+      }
+      visible.filter(row => narrowed || !activeDiscussion(row)).forEach(row => group.append((info.readOnly ? compact : full)(row)));
       if (!total) group.append(el('p', 'empty', info.error?.message || '暂无会话'));
       else if (narrowed && !matched) group.append(el('p', 'empty', '未找到匹配会话'));
       recent.slice(0, 8).forEach(row => group.append(compact(row)));

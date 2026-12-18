@@ -44,6 +44,7 @@ function defineTools(targetNames, autoWake, cageOriginStdin, hostId) {
     ...(cageOriginStdin ? [
       toolDefinition('bridge_discussion_create', '新建讨论室。membersJson 是成员数组，每项含 name、target、role、workspacePath，新会话可选 model、thinking。role 为 host、lead 或 participant。默认给主持人也开独立会话，收尾后自动将结论送回当前发起会话。仅在明确要求沿用现有主持会话时传 existingSessionId，沿用其模型与思考强度。传 self 时使用当前已认证的 Cage 会话主持，不重复回传。', {
         title: text(120), topic: text(24_000), membersJson: text(64_000), requestId: text(120),
+        sessionMode: { type: 'string', enum: ['grouped', 'hidden'], description: '默认 grouped，讨论期间分组显示。hidden 全程隐藏专用会话，DSH 原生列表除外。' },
         maxRounds: number(40, 6), maxMessages: number(300, 60)
       }, ['title', 'topic', 'membersJson', 'requestId'], false),
       toolDefinition('bridge_discussion_read', '读取当前发起会话或成员可以查看的讨论。省略 roomId 列出可见讨论，首轮结束后可传 full=true 读取全文。', { roomId: text(80), full: { type: 'boolean' } }, [], true),

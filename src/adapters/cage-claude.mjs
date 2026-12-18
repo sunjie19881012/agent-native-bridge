@@ -80,7 +80,7 @@ function allowedRoute(method, route) {
   if (!route.startsWith(sessions + '/')) return false;
   const [id, action, extra] = route.slice(sessions.length + 1).split('/');
   return extra === undefined && uuid4.test(id)
-    && (method === 'GET' && action === undefined || method === 'POST' && ['messages', 'stop', 'open', 'show-discussion'].includes(action));
+    && (method === 'GET' && action === undefined || method === 'POST' && ['messages', 'stop', 'open', 'show-discussion', 'archive-discussion'].includes(action));
 }
 
 function requestId(id, operationId) {
@@ -425,6 +425,19 @@ export class CageClaude {
 
   createDiscussion(args) { return this.create(args, { isDiscussion: true }); }
 
+  async archiveDiscussion({ sessionId, workspacePath, turnId }, stillDedicated) {
+    this.workspace(workspacePath);
+    if (!turnId || !stillDedicated()) return false;
+    await this.checkSwitch();
+    const state = await this.detail(sessionId, workspacePath);
+    const last = state.turns?.at(-1);
+    if (!state.discussion || !state.discussion_title || state.discussion_visible || state.pinned || state.custom_title
+        || state.active || last?.id !== turnId || last.status !== 'completed' || last.approval || !stillDedicated()) return false;
+    const view = this.verify(await this.request('POST', sessionPath(sessionId) + '/archive-discussion',
+      { turn_id: turnId }, workspacePath), sessionId, workspacePath);
+    return view.discussion === true && !view.discussion_title && !view.discussion_visible;
+  }
+
   async showDiscussion({ sessionId, workspacePath }) {
     this.workspace(workspacePath);
     await this.checkSwitch();
@@ -504,7 +517,7 @@ export class CageClaude {
     }
   }
 
-  async create({ workspacePath, title, prompt, model, thinking, operationId = randomUUID() }, { isDiscussion = false } = {}) {
+  async create({ workspacePath, title, prompt, model, thinking, discussionTitle, operationId = randomUUID() }, { isDiscussion = false } = {}) {
     this.workspace(workspacePath);
     if (model !== undefined && !/^[a-z0-9][a-z0-9._:@/-]{0,127}$/i.test(model)
         || thinking !== undefined && !['low', 'medium', 'high', 'xhigh', 'max'].includes(thinking)) return notSent('model_unsupported');
@@ -515,13 +528,17 @@ export class CageClaude {
     try {
       view = this.verify(await this.request('POST', sessions,
         { id, workspace: workspacePath, provider: 'claude', ...(isDiscussion && { discussion: true }),
+          ...(isDiscussion && discussionTitle && { discussion_title: discussionTitle }),
           ...(model && { model }), ...(thinking && { effort: thinking }) }, workspacePath), id, workspacePath);
     } catch (error) {
       if (['CAGE_LOCKED', 'CAGE_FORBIDDEN', 'CAGE_AUTH_FAILED'].includes(error.code)) throw error;
       return { ...unknown(operationId, id), reason: 'creation_receipt_unavailable' };
     }
     const result = createdSession(target, id, workspacePath, view.title || title);
-    if (isDiscussion) result.sidebar = view.discussion && !view.discussion_visible ? 'cage-hidden' : 'cage-visible';
+    if (isDiscussion) {
+      result.sidebar = view.discussion && !view.discussion_visible
+        ? (view.discussion_title ? 'cage-grouped' : 'cage-hidden') : 'cage-visible';
+    }
     if (model && view.launch_model !== model || thinking && view.launch_effort !== thinking) {
       return { ...result, promptDelivery: notSent('cage_launch_settings_unavailable') };
     }

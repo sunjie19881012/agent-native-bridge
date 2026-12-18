@@ -322,7 +322,8 @@ function renderSessions(configured, currentId, onlyCurrent) {
   const rows = sessionRows(configured, currentId, onlyCurrent);
   const available = rows.filter(item => !item.pref.hidden);
   const includeDiscussions = onlyCurrent || Boolean(searchQuery.trim());
-  const visible = available.filter(i => (!i.row.discussion && !i.row.temporary) || includeDiscussions || i.queued || i.pref.returnError || discussionAlert(i.row, i.code));
+  const visible = available.filter(i => (!i.row.discussion && !i.row.temporary) || includeDiscussions
+    || activeDiscussion(i.row) || (i.row.discussion && i.pref.starred) || i.queued || i.pref.returnError || discussionAlert(i.row, i.code));
   const filters = [
     ['all', '全部会话', 'grid', visible],
     ['approval', '等你确认', 'help', visible.filter(i => i.code === 'waiting_approval')],
@@ -361,7 +362,16 @@ function renderSessions(configured, currentId, onlyCurrent) {
   renderUsage(shownTarget);
   const selected = results.find(i => i.key === reader?.key && !isOwnSession(i.row));
   byId('board').classList.toggle('reading', Boolean(selected));
-  for (const item of results) list.append(sessionButton(item, item === selected));
+  const groupRooms = activeView === 'all' && !includeDiscussions;
+  const discussions = groupRooms ? results.filter(i => activeDiscussion(i.row)) : [];
+  if (discussions.length) {
+    list.append(el('h3', 'catalog-scope', '讨论室 · ' + discussions.length));
+    for (const item of discussions) list.append(sessionButton(item, item === selected));
+    if (results.length > discussions.length) list.append(el('h3', 'catalog-scope', '日常会话'));
+  }
+  for (const item of results) {
+    if (!groupRooms || !activeDiscussion(item.row)) list.append(sessionButton(item, item === selected));
+  }
   if (!results.length) {
     const empty = el('div', 'empty-scope');
     empty.append(el('p', 'muted', state.targets[shownTarget]?.error?.message ||

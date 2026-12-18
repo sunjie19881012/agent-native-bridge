@@ -502,6 +502,13 @@ mark { background: var(--soft); color: var(--blue); border-radius: 4px; padding:
       <label>纪要目录 <input name="conclusionDirectory" placeholder="留空使用指挥中心默认目录"></label>
       <label>最多轮数 <input name="maxRounds" type="number" required min="1" max="40" value="6"></label>
       <label>消息上限 <input name="maxMessages" type="number" required min="1" max="300" value="60"></label>
+      <label class="full">讨论专用会话
+        <select name="sessionMode">
+          <option value="grouped">讨论时分组显示，结束后自动归档</option>
+          <option value="hidden">全程隐藏，按需在讨论室查看</option>
+        </select>
+        <small class="muted">仅影响新建的专用会话。AGY 使用后台 CLI，DSH 仅在指挥中心分组。置顶或接管的会话会保留。</small>
+      </label>
       <label class="full">原始议题 <textarea name="topic" required maxlength="24000"></textarea></label>
     </div>
     <div class="recipient" id="create-recipient"></div>
@@ -832,8 +839,8 @@ function memberActions(member, value) {
   menu.append(heading);
   const sidebar = { 'codex-hidden': 'Codex 后台讨论 · 不显示在桌面列表' + (member.readOnly ? ' · 只读' : ''),
     'cage-hidden': 'Cage 讨论专用 · 已从日常列表隐藏', 'cage-visible': 'Cage 原生列表可见',
-    grouped: 'Codex 侧栏 · 讨论室', unchanged: 'Codex 未确认分组，保留原位置',
-    archived: 'Codex 会话已归档', kept: 'Codex 会话保留在原客户端' }[member.sidebar];
+    'cage-grouped': 'Cage · 讨论室', grouped: 'Codex 侧栏 · 讨论室', unchanged: 'Codex 未确认分组，保留原位置',
+    archived: member.target === 'cage-claude' ? 'Cage 讨论会话已收起' : 'Codex 会话已归档', kept: '原客户端已保留会话' }[member.sidebar];
   if (sidebar) menu.append(node('p', sidebar, 'muted'));
   const notice = member.sidebar === 'codex-hidden'
     ? (member.turnApproval === 'codex-unknown' ? '' : approvalLabel(member.turnApproval) + ' · 需要确认时在讨论室审批')
@@ -864,7 +871,9 @@ function memberActions(member, value) {
   };
   const actions = node('div', undefined, 'row');
   const reveal = fields => act('show-session', { expectedSessionId: member.sessionId, ...fields });
-  if (member.sidebar === 'cage-hidden') actions.append(button('在 Cage 显示原会话', () => reveal({})));
+  if (member.target === 'cage-claude' && ['cage-hidden', 'cage-grouped', 'archived', 'kept'].includes(member.sidebar)) {
+    actions.append(button('保留到 Cage 日常会话', () => reveal({})));
+  }
   if (member.sidebar === 'codex-hidden') {
     if (member.continuation) {
       const text = ['unknown', 'pending'].includes(member.continuation)
@@ -1847,8 +1856,7 @@ function addMember(role = 'participant', initialTarget, initialSession, containe
     showCapability(target.value, exclude);
   }
   function showCapability(chosen, exclude) {
-    const launch = { 'win-codex': 'Codex 后台讨论，默认不出现在桌面列表。',
-      'cage-claude': 'Cage 讨论专用会话默认隐藏，使用 Auto 审批。' }[chosen] || '';
+    const launch = chosen === 'cage-claude' ? 'Cage 讨论专用会话使用 Auto 审批。' : '';
     const passive = chosen !== 'cage-claude' ? ' 此端可以在回复中用 @，主动发言工具仅在已认证的 Cage 会话提供。' : '';
     hint.textContent = mode.value === 'existing' ? (exclude ? '已排除结论接收方。' : '')
       + '模型和思考强度沿用所选会话。主持会话忙时进入队列。' + passive
@@ -2081,6 +2089,7 @@ async function openCreate(prefill, prior) {
     if (prior) {
       const form = $('create').elements;
       form.title.value = prior.title.slice(0, 117) + '（续）';
+      form.sessionMode.value = prior.sessionMode ?? 'grouped';
       form.maxRounds.value = prior.maxRounds;
       form.maxMessages.value = prior.maxMessages;
       form.conclusionDirectory.value = prior.conclusionDirectory ?? '';
@@ -2115,7 +2124,7 @@ $('create').addEventListener('submit', async event => {
   try {
     const members = readMembers($('members-form'));
     const form = new FormData(event.currentTarget);
-    const { room: created } = await discuss({ action: 'create', requestId: createId, title: form.get('title'),
+    const { room: created } = await discuss({ action: 'create', requestId: createId, sessionMode: form.get('sessionMode'), title: form.get('title'),
       topic: form.get('topic'), conclusionDirectory: form.get('conclusionDirectory'), maxRounds: Number(form.get('maxRounds')),
       maxMessages: Number(form.get('maxMessages')), members, recipient: createRecipient.read(members), continuedFrom: continuationId,
       attachments: await createFiles.value() });

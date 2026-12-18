@@ -368,6 +368,87 @@ test('发起人、跨房间复用和手动拉入的会话优先保留，重邀�
   assert.equal(index.get('win-codex:error').attention, true);
 });
 
+test('新讨论默认分组，Cage 收到分组标题，隐藏模式不加入分组', async () => {
+  for (const mode of ['grouped', 'hidden']) {
+    const { adapters } = fixture();
+    const cage = adapters['cage-claude'];
+    let launch, saved;
+    cage.createDiscussion = async input => {
+      launch = input;
+      return { ...await cage.create(input), sidebar: input.discussionTitle ? 'cage-grouped' : 'cage-hidden' };
+    };
+    const engine = createDiscussions({ adapters, directory: tmpdir(), save: async data => { saved = data; } });
+    await assert.rejects(engine.action({ ...initial, sessionMode: 'typo' }), /显示方式/);
+    const { room } = await engine.action({ ...initial, ...(mode === 'hidden' && { sessionMode: mode }) });
+    assert.equal(room.sessionMode, mode);
+    await engine.tick();
+    assert.equal(launch.discussionTitle, mode === 'grouped' ? room.title : undefined);
+    if (mode === 'hidden') {
+      assert.equal(saved.rooms[0].members[1].sessionId, undefined);
+      assert.match(saved.rooms[0].members[1].error, /未创建桌面会话/);
+    }
+    const index = discussionSessionIndex(saved.rooms);
+    assert.equal(index.size, mode === 'grouped' ? 3 : 2);
+    for (const entry of index.values()) assert.equal(Boolean(entry.grouped), mode === 'grouped');
+    await engine.close();
+  }
+});
+
+test('Cage 讨论收尾只收起本房间专用会话，接管后留在日常列表', async () => {
+  for (const takeOver of [true, false]) {
+    const { room, adapters, options } = discussionAtRound(3);
+    room.sessionMode = 'grouped';
+    room.conclusionDirectory = await mkdtemp(path.join(tmpdir(), 'e8-cage-'));
+    const host = room.members[0];
+    host.sidebar = 'cage-grouped';
+    host.discussionTurnId = 'summary-turn';
+    const archived = [];
+    adapters['cage-claude'].showDiscussion = async () => true;
+    adapters['cage-claude'].archiveDiscussion = async (args, verify) => {
+      archived.push([args.turnId, verify()]);
+      return true;
+    };
+    const engine = createDiscussions({ ...options, previous: { rooms: [room] } });
+    const show = () => engine.action({ action: 'show-session', roomId: room.id,
+      memberId: host.id, expectedSessionId: host.sessionId });
+    if (takeOver) await show();
+    room.state = 'closing';
+    room.summary = '结论';
+    await engine.tick();
+    assert.deepEqual(archived, takeOver ? [] : [['summary-turn', true]]);
+    if (!takeOver) await show();
+    assert.equal(host.sidebar, 'cage-visible');
+    assert.equal(discussionSessionIndex([room]).has('cage-claude:' + host.sessionId), false);
+    await engine.close();
+  }
+});
+
+test('用户在讨论轮次之间发过消息，最后一轮由讨论室发送也不能自动归档', async () => {
+  const { room, options, adapters, finish } = discussionAtRound(3);
+  room.sessionMode = 'grouped';
+  room.conclusionDirectory = await mkdtemp(path.join(tmpdir(), 'e8-group-'));
+  const member = room.members[1];
+  member.sectionId = 'section';
+  member.discussionTurnId = 'prior';
+  member.job = { kind: 'followup', stage: 'ready', round: 3, operationId: 'next', prompt: '补充', through: 9 };
+  const dispatch = options.dispatch;
+  let attempts = 0;
+  adapters['win-codex'].archiveDiscussion = async () => { attempts++; return true; };
+  const engine = createDiscussions({ ...options, previous: { rooms: [room] },
+    dispatch: async (...args) => ({ ...await dispatch(...args), beforeTurnId: 'manual-turn' }) });
+  await engine.tick();
+  finish('win-codex', '已确认');
+  await engine.tick();
+  assert.equal(member.discussionTurnId, 'turn-next');
+  room.state = 'closing';
+  room.summary = '确认';
+  await engine.tick();
+  assert.equal(room.state, 'finished');
+  assert.equal(attempts, 0);
+  assert.equal(discussionSessionIndex([room]).get('win-codex:' + member.sessionId).attention, true);
+  await engine.close();
+});
+
 test('讨论室专用会话创建时分组，重启后先保存纪要，仅归档未被接手的会话', async () => {
   for (const keep of [false, true]) {
     const { room, options, finish, adapters } = discussionAtRound(3);
@@ -378,6 +459,8 @@ test('讨论室专用会话创建时分组，重启后先保存纪要，仅归�
     let saved;
     options.save = async state => { saved = structuredClone(state); };
     const grouped = [], archived = [];
+    room.sessionMode = 'grouped';
+    adapters['win-codex'].backgroundDiscussion = { begin() { throw Error('不应创建后台会话'); }, close() {} };
     adapters['win-codex'].groupDiscussion = async input => { grouped.push(input); return 'section'; };
     adapters['win-codex'].archiveDiscussion = async (input, check) => {
       archived.push({ ...input, eligible: check(), state: saved.rooms[0].state });

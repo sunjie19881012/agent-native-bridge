@@ -33,15 +33,16 @@ export function discussionSessionIndex(rooms) {
     for (const member of [...room.members, ...(room.replacedSessions ?? [])]) {
       if (!member.sessionId) continue;
       const key = sessionKey(member);
-      if (member.existing || index.has(key)) {
+      if (member.existing || (room.state === 'finished' && member.sidebar === 'cage-visible') || index.has(key)) {
         protectedKeys.add(key);
         continue;
       }
       const workspace = workspaceKey(member.target, member.workspacePath);
       if (!workspace) continue;
       index.set(key, { workspace, id: room.id, title: room.title, archived: room.state === 'finished',
-        attention: room.state === 'failed' || (room.state !== 'finished'
-          && Boolean(member.error || member.lostJob || member.job?.nativeApproval || member.status === 'waiting_approval')) });
+        ...(room.sessionMode === 'grouped' && { grouped: true, turnId: member.discussionTurnId }),
+        attention: room.state === 'failed' || Boolean(member.error || member.lostJob || member.job?.nativeApproval
+          || member.status === 'waiting_approval' || member.takenOver || member.sidebar === 'kept') });
     }
   }
   for (const key of protectedKeys) index.delete(key);
@@ -94,7 +95,7 @@ function publicRoom(room, viewer, full = false, approvalFor, agy) {
   const speakers = !viewer && room.phase === 'discussion'
     ? new Set(messages.filter(row => row.round === room.round && !row.kind).map(row => row.author)) : null;
   return { id: rest.id, title: rest.title, updatedAt: rest.updatedAt, topic: rest.topic, state: rest.state, round: rest.round,
-    waitingForInput: waitingForInput(room),
+    sessionMode: room.sessionMode ?? 'hidden', waitingForInput: waitingForInput(room),
     ...(!viewer && { recipient: room.recipient, delivery: room.delivery, hidden: room.hidden === true,
       continuedFrom: room.continuedFrom }),
     settingsVersion: room.settingsVersion ?? 0, maxRounds: rest.maxRounds, maxMessages: rest.maxMessages, phase: room.phase, summary: room.summary, summaryPath: room.summaryPath,
@@ -148,7 +149,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
   const canManage = (room, viewer) => !viewer || sameSource(room.owner ?? {}, viewer);
   const pending = room => room.members.some(member => member.job && !member.joining);
   function dedicated(room, member) {
-    return !member.existing && !keepNative(member)
+    return !member.existing && !member.takenOver && !keepNative(member)
       && discussionSessionIndex(rooms).get(sessionKey(member))?.id === room.id;
   }
 
@@ -290,7 +291,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     member.lostJob = null;
     if (room.completedOperations?.includes(job.operationId)) return;
     (room.completedOperations ??= []).push(job.operationId);
-    if (member.sectionId) member.discussionTurnId = job.turnId;
+    if (room.sessionMode === 'grouped' || member.sectionId) member.discussionTurnId = job.turnId;
     if (job.kind === 'ready') {
       let report = {};
       try { report = JSON.parse(/^\s*READY\s+(\{[^\r\n]+\})\s*$/i.exec(text)?.[1]); } catch { /* Report the available native metadata. */ }
@@ -533,7 +534,13 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     const adapter = adapters[member.target];
     active.add(member);
     try {
-      if (member.background || !member.sessionId && !member.existing && adapter.backgroundDiscussion) {
+      const creating = !member.sessionId && !member.existing;
+      if (creating && room.sessionMode === 'hidden' && member.target === 'win-codex' && !adapter.backgroundDiscussion) {
+        fail(member, '当前端不支持后台讨论，未创建桌面会话');
+        await persist();
+        return;
+      }
+      if (member.background || (creating && room.sessionMode !== 'grouped' && adapter.backgroundDiscussion)) {
         return await runBackground(room, member, job, adapter.backgroundDiscussion);
       }
       if (job.stage === 'ready' && !member.sessionId) {
@@ -542,6 +549,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         await persist();
         const create = adapter.createDiscussion ?? adapter.create;
         const result = await create.call(adapter, { workspacePath: member.workspacePath, title: room.title + ' · ' + member.name,
+          ...(member.target === 'cage-claude' && room.sessionMode === 'grouped' && { discussionTitle: room.title }),
           model: member.model, thinking: member.thinking, ...(member.approvalMode && { approvalMode: member.approvalMode }), operationId: job.operationId,
           prompt: '[AGY_BRIDGE_OP:' + job.operationId + ']\n' + job.prompt });
         if (member.job !== job) return;
@@ -591,6 +599,10 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         } else {
           job.stage = 'observe';
           job.turnId = result.turnId;
+          // 即使最后一条又是讨论消息，也不能收起中途被手动接管的会话。
+          if (member.discussionTurnId && result.beforeTurnId && result.beforeTurnId !== member.discussionTurnId) {
+            member.takenOver = true;
+          }
           job.beforeTurnId = result.beforeTurnId;
           job.opMarker = job.operationId;
         }
@@ -865,13 +877,14 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     // 先保存纪要再整理侧栏。只归档本次已分组、最后一轮仍属于本房间的空闲会话。
     for (const member of room.members) {
       const adapter = adapters[member.target];
-      if (!member.sectionId || !member.discussionTurnId || member.error || member.lostJob
+      if ((!member.sectionId && member.sidebar !== 'cage-grouped') || !member.discussionTurnId
+          || member.error || member.lostJob || member.status === 'waiting_approval'
           || member.job || !adapter?.archiveDiscussion || !dedicated(room, member)) continue;
       const archived = await adapter.archiveDiscussion({
         sessionId: member.sessionId, workspacePath: member.workspacePath,
         sectionId: member.sectionId, turnId: member.discussionTurnId
       }, () => dedicated(room, member)).catch(() => false);
-      member.sidebar = archived ? 'archived' : 'kept';
+      if (member.sidebar !== 'cage-visible') member.sidebar = archived ? 'archived' : 'kept';
       await persist();
     }
   }
@@ -1045,6 +1058,8 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         if (prior) return { room: publicRoom(prior, viewer) };
         const title = clean(body.title, 120);
         const topic = clean(body.topic, 24_000);
+        const sessionMode = body.sessionMode ?? 'grouped';
+        if (!['grouped', 'hidden'].includes(sessionMode)) throw bad('请选择讨论专用会话的显示方式');
         const maxRounds = integer(body.maxRounds, 6, 40);
         const maxMessages = integer(body.maxMessages, 60, 300);
         if (!title || !topic || !maxRounds || !maxMessages || !Array.isArray(body.members)
@@ -1067,7 +1082,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         const specified = clean(body.conclusionDirectory, 4096);
         if (body.conclusionDirectory && (viewer || !specified || !path.isAbsolute(specified))) throw bad('纪要目录须由老板在看板配置为本机绝对路径');
         const conclusionDirectory = specified || config.conclusionDirectory || path.join(directory, 'discussion-minutes');
-        const room = { id: randomUUID(), title, topic, state: 'running', round: 1, sequence: 0, eventSequence: 0, members,
+        const room = { id: randomUUID(), title, topic, sessionMode, state: 'running', round: 1, sequence: 0, eventSequence: 0, members,
           messages: [], phase: 'check', owner: viewer ?? null, maxRounds, maxMessages, conclusionDirectory, updatedAt: clock(),
           requestId: clean(body.requestId, 120), recipient, continuedFrom: body.continuedFrom || undefined };
         room.attachments = await upload(room, body.attachments, [...new Set(members.map(member => member.target))], viewer);
@@ -1091,7 +1106,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         const member = room.members.find(item => item.id === body.memberId);
         if (!member?.sessionId || member.existing || member.sessionId !== body.expectedSessionId) throw conflict('请重新选择讨论专用会话');
         const adapter = adapters[member.target];
-        if (member.sidebar === 'cage-hidden' && adapter?.showDiscussion) {
+        if (member.target === 'cage-claude' && ['cage-hidden', 'cage-grouped', 'archived', 'kept'].includes(member.sidebar) && adapter?.showDiscussion) {
           if (!await adapter.showDiscussion(member)) throw conflict('Cage 未确认显示会话');
           member.sidebar = 'cage-visible';
         } else if (member.background && !member.continuation && body.confirmCreate === true && !member.job) {
@@ -1179,6 +1194,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         delete member.sidebar;
         delete member.sectionId;
         delete member.discussionTurnId;
+        delete member.takenOver;
         member.existing = false;
         member.lostJob = null;
         member.error = null;

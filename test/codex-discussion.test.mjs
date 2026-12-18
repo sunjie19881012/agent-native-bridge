@@ -76,7 +76,7 @@ test('后台主持不用桌面派单，讨论室能审批，接续需本人确�
   } };
   let saved;
   const engine = createDiscussions({ adapters, directory: project, save: async data => { saved = data; } });
-  const { room } = await engine.action({ action: 'create', requestId: 'hidden-test', title: '后台验证', topic: '测试', members: [member, other] });
+  const { room } = await engine.action({ action: 'create', requestId: 'hidden-test', sessionMode: 'hidden', title: '后台验证', topic: '测试', members: [member, other] });
   await engine.tick();
   const read = async () => (await engine.action({ action: 'read', roomId: room.id })).room;
   const [john, cage] = (await read()).members;

@@ -125,6 +125,30 @@ test('Cage 无法保存长讨论原文时不会仅发送片段或登记已送达
   assert.ok(f.calls.every(call => call.method === 'GET'));
 });
 
+test('Cage 归组后只在最后一轮仍属本次讨论时收起，会话已接管、置顶和审批中均保留', async t => {
+  let state;
+  const f = await fixture(t, ({ method, route, body }) => {
+    if (route === api) return detail(body.id, { discussion: true, discussion_title: body.discussion_title });
+    const id = route.split('/').at(method === 'GET' ? -1 : -2);
+    if (method === 'GET') return detail(id, { discussion: true, discussion_title: '评审',
+      turns: [{ id: turn, status: 'completed' }], ...state });
+    assert.ok(route.endsWith('/archive-discussion'));
+    assert.equal(body.turn_id, turn);
+    return row(id, { discussion: true });
+  });
+  const cage = f.make();
+  const created = await cage.createDiscussion({ workspacePath: workspace, discussionTitle: '评审', operationId: 'grouped' });
+  assert.equal(created.sidebar, 'cage-grouped');
+  const archive = () => cage.archiveDiscussion({ ...created, turnId: turn }, () => true);
+  for (state of [{ active: true }, { pinned: true }, { discussion_visible: true }, { custom_title: '接手' },
+    { turns: [{ id: other, status: 'completed' }] }, { turns: [{ id: turn, status: 'completed', approval: {} }] }]) {
+    assert.equal(await archive(), false);
+  }
+  state = {};
+  assert.equal(await archive(), true);
+  assert.equal(f.calls.filter(call => call.route.endsWith('/archive-discussion')).length, 1);
+});
+
 test('Cage 仅给讨论专用会话传标记，恢复显示原会话时不发消息', async t => {
   const f = await fixture(t, ({ route, body }) => {
     if (route === api) return detail(body.id, { discussion: body.discussion });

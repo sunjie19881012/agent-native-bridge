@@ -277,6 +277,26 @@ test('排队后主会话工作区变化，拒绝投递，原房间保留失败�
   assert.equal(sent, 0);
 });
 
+test('分组讨论保留暂停、异常和被接管的会话，只有结束且空闲的会话正常收起', async t => {
+  const target = 'win-codex';
+  const rows = ['paused', 'failed', 'changed', 'idle', 'waiting'].map(sessionId =>
+    ({ target, sessionId, workspacePath: 'C:/demo', state: sessionId === 'waiting' ? 'waiting_approval' : 'idle',
+      latestTurn: { id: sessionId === 'changed' ? 'another' : 'original', status: 'completed' } }));
+  const rooms = rows.map(row => ({ id: row.sessionId, sessionMode: 'grouped', title: '评审', messages: [],
+    state: ['paused', 'failed'].includes(row.sessionId) ? row.sessionId : 'finished',
+    members: [{ ...row, discussionTurnId: 'original' }] }));
+  const f = await fixture(t, { 'discussions.json': { rooms } });
+  f.extraSessions.push(...rows);
+  const result = await f.request('POST', '/api/refresh?reason=manual', {});
+  const catalog = result.body.targets[target].catalog.sessions;
+  const discussion = id => catalog.find(row => row.sessionId === id).discussion;
+  assert.equal(discussion('paused').grouped, true);
+  assert.equal(discussion('paused').archived, false);
+  for (const id of ['failed', 'changed', 'waiting']) assert.equal(discussion(id).attention, true);
+  assert.equal(discussion('idle').archived, true);
+  assert.equal(discussion('idle').attention, false);
+});
+
 test('看板只标记讨论室专用会话，保留同名、跨工作区和手动拉入的会话', async t => {
   const target = 'win-codex';
   const workspacePath = 'C:/demo';
