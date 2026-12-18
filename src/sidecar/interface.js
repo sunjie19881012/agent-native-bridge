@@ -25,12 +25,24 @@ function versionControl(page, capture) {
     if (typeof state === 'string') { note.textContent = state; return; }
     const saved = { ...state, page, from: panelBuild, expires: Date.now() + 300000 };
     reload.disabled = true;
-    try {
-      if (native) {
+    if (native) {
+      const screen = get('screen');
+      if (screen) screen.inert = true;
+      note.textContent = '正在加载新版面板…';
+      try {
         const receipt = await native.request('/panel/resume', saved);
         if (!receipt?.saved) throw new Error();
-        note.textContent = '已暂存 5 分钟。如果仍显示旧版，请在当前对话重新打开指挥中心。';
-      } else window.sessionStorage.setItem(key, JSON.stringify(saved));
+        await native.update(installed, saved);
+      } catch {
+        reload.disabled = false;
+        note.textContent = '未能加载新版，已保留当前页面。请先保存草稿，再在本对话重新打开指挥中心。';
+      } finally {
+        if (screen) screen.inert = false;
+      }
+      return;
+    }
+    try {
+      window.sessionStorage.setItem(key, JSON.stringify(saved));
     } catch {
       reload.disabled = false;
       note.textContent = '无法暂存当前页面，已取消更新。请先保存草稿。';

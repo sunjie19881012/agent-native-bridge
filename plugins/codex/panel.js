@@ -4,6 +4,26 @@ let sequence = 0;
 let currentPage;
 let instance;
 const notice = document.getElementById('connection');
+const screenRoot = document.getElementById('screen');
+let views = document.getElementById('cc-views').views;
+
+// A Codex tab is a host-created document. Keep its handshake and panel binding
+// alive, and stage just the two views from this plugin's fixed local resource.
+function readViews(html, expected) {
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  const source = doc.getElementById('cc-views');
+  if (source?.tagName !== 'SCRIPT' || !source.textContent.includes("const panelBuild = '" + expected + "'")
+      || !doc.querySelector('template#dashboard') || !doc.querySelector('template#discussion')) {
+    throw new Error('安装的面板版本已变化');
+  }
+  const script = document.createElement('script');
+  script.textContent = source.textContent;
+  try {
+    document.head.append(script);
+    if (script.views?.build !== expected) throw new Error('新版面板未就绪');
+    return { ...script.views, templates: doc };
+  } finally { script.remove(); }
+}
 
 function call(method, params) {
   const id = ++sequence;
@@ -11,22 +31,28 @@ function call(method, params) {
     const timeout = setTimeout(() => {
       pending.delete(id);
       reject(new Error('Codex 插件请求超时，请先核对操作结果'));
-    }, 55000);
+    }, params?.arguments?.path?.startsWith('/panel/') ? 8000 : 55000);
     pending.set(id, { resolve, reject, timeout });
     window.parent.postMessage({ jsonrpc: '2.0', id, method, params }, '*');
   });
 }
 
-async function navigate(page, query = new URLSearchParams(), resume) {
-  currentPage?.abort();
+async function navigate(page, query = new URLSearchParams(), resume, next = views) {
+  const owner = instance;
+  const previous = currentPage, binding = window.codexCommandCenter;
+  const replacing = next !== views;
+  if (!replacing) previous?.abort();
+  const view = (next.templates ?? document).getElementById(page);
+  const content = document.importNode(view.content, true);
+  const old = replacing && Array.from(screenRoot.childNodes);
   const controller = currentPage = new AbortController();
   const { signal } = controller;
-  const view = document.getElementById(page);
-  document.getElementById('screen').replaceChildren(view.content.cloneNode(true));
+  screenRoot.replaceChildren(content);
+  notice.hidden = true;
   const request = async (path, body) => {
     signal.throwIfAborted();
     const result = await call('tools/call', { name: 'panel_request',
-      arguments: { panel: instance.panel, path, ...(body !== undefined && { body }) } });
+      arguments: { panel: owner.panel, path, ...(body !== undefined && { body }) } });
     signal.throwIfAborted();
     if (result.isError) throw new Error(result.content?.[0]?.text || '本机指挥中心无响应');
     const { data, status } = result._meta;
@@ -34,7 +60,21 @@ async function navigate(page, query = new URLSearchParams(), resume) {
       { status, code: data.error });
     return data;
   };
-  window.codexCommandCenter = { threadId: instance.threadId, target: instance.target, query, request, navigate, resume, listenerOptions: { signal } };
+  const update = async (expected, saved) => {
+    const { html } = await request('/panel/update');
+    const bundle = readViews(html, expected);
+    if (currentPage !== controller || instance !== owner || saved.expires <= Date.now()) throw new Error('更新请求已过期');
+    const restored = await request('/panel/resume');
+    if (currentPage !== controller || instance !== owner || restored?.from !== saved.from || restored?.expires !== saved.expires) {
+      throw new Error('更新请求已过期');
+    }
+    try { await navigate(page, new URLSearchParams(), restored, bundle); }
+    catch (error) {
+      if (currentPage === controller && instance === owner) await request('/panel/resume', saved);
+      throw error;
+    }
+  };
+  window.codexCommandCenter = { threadId: instance.threadId, target: instance.target, query, request, navigate, update, resume, listenerOptions: { signal } };
   const poll = (fn, ms) => {
     if (signal.aborted) return;
     const timer = window.setInterval(() => {
@@ -43,9 +83,19 @@ async function navigate(page, query = new URLSearchParams(), resume) {
     signal.addEventListener('abort', () => clearInterval(timer), { once: true });
   };
   try {
-    await (page === 'dashboard' ? dashboardView : discussionView)(poll);
+    await next[page](poll);
+    previous?.abort();
+    if (currentPage === controller) views = next;
   } catch (error) {
     if (signal.aborted) return;
+    if (replacing && currentPage === controller) {
+      controller.abort();
+      currentPage = previous;
+      window.codexCommandCenter = binding;
+      screenRoot.replaceChildren(...old);
+      throw error;
+    }
+    previous?.abort();
     notice.textContent = error.message;
     notice.hidden = false;
   }
@@ -56,8 +106,10 @@ window.addEventListener('message', ({ source, data }) => {
   if (data.method === 'ui/notifications/tool-result') {
     const next = data.params?._meta;
     if (!next?.panel || instance?.panel === next.panel) return;
+    currentPage?.abort();
     instance = next;
-    notice.hidden = true;
+    notice.textContent = '正在打开指挥中心…';
+    notice.hidden = false;
     const owner = instance;
     const restore = owner.threadId ? call('tools/call', { name: 'panel_request',
       arguments: { panel: owner.panel, path: '/panel/resume' } }).then(reply => reply._meta?.data).catch(() => null) : null;

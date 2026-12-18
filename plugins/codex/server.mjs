@@ -90,6 +90,10 @@ export function createPanelServer({ port = 17788, request = fetch, html, target 
     const owner = panels.get(panel);
     if (!owner || (threadId !== undefined && threadId !== owner.threadId)) throw new Error('对话已变化，请重新打开指挥中心');
     const route = typeof path === 'string' && path.split('?')[0];
+    // Only the locally installed app bundle, never a dashboard response or a caller-supplied URL.
+    if (path === '/panel/update' && body === undefined && owner.threadId && threadId === owner.threadId) {
+      return { status: 200, data: { html: readPanel() } };
+    }
     if (path === '/panel/resume' && owner.threadId && threadId === owner.threadId) {
       const entry = resumes.get(threadId);
       resumes.delete(threadId);

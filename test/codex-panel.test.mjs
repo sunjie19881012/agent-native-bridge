@@ -7,6 +7,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { createPanelServer } from '../plugins/codex/server.mjs';
 import { buildMarketplace } from '../scripts/build-codex-panel.mjs';
+import { runInNewContext } from 'node:vm';
 import { EventEmitter } from 'node:events';
 import { startRemotePanel } from '../src/sidecar/remote-panel.mjs';
 
@@ -38,6 +39,47 @@ test('面板更新只允许同一线程恢复一次，101 根据实际安装的�
   assert.equal((await f.send(panel, owner, '/panel/resume'))._meta.data, null);
 });
 
+test('Codex 更新只能由绑定线程读取本插件的固定页面，不接受其他来源或路径', async () => {
+  const f = await fixture(assert.fail, 'installed');
+  const thread = randomUUID(), panel = await f.open(thread);
+  assert.equal((await f.send(panel, thread, '/panel/update'))._meta.data.html, 'installed');
+  assert.equal((await f.send(panel, randomUUID(), '/panel/update')).isError, true);
+  assert.equal((await f.send(panel, undefined, '/panel/update')).isError, true);
+  assert.equal((await f.send(panel, thread, '/panel/update?file=x')).isError, true);
+  assert.equal((await f.send(panel, thread, '/panel/update', {})).isError, true);
+});
+
+test('Codex 更新保留面板，失败可重试，看板及讨论室均不刷新宿主文档', async () => {
+  const source = await readFile(new URL('../src/sidecar/interface.js', import.meta.url), 'utf8');
+  for (const page of ['dashboard', 'discussion']) {
+    const elements = {};
+    const document = { getElementById: id => elements[id] ??= { dataset: {}, setAttribute() {} } };
+    const draft = { message: '待发送的草稿' };
+    let reloads = 0, attempts = 0, saved;
+    const window = {
+      location: { reload() { reloads++; } },
+      codexCommandCenter: {
+        async request(path, body) { if (path === '/panel/resume') saved = body; return { saved: true }; },
+        async update(version, data) {
+          if (version === 'bbbbbbbbbbbb' && data === saved && ++attempts === 1) throw new Error('加载失败');
+        }
+      }
+    };
+    const controls = runInNewContext(source + '\nversionControl', { window, document, panelBuild: 'aaaaaaaaaaaa' });
+    controls(page, () => draft).update({ installed: 'bbbbbbbbbbbb' });
+    const button = elements['cc-reload'];
+    await button.onclick();
+    assert.match(elements['cc-update-note'].textContent, /已保留当前页面/);
+    assert.equal(button.disabled, false);
+    assert.equal(elements.screen.inert, false);
+    await button.onclick();
+    assert.equal(saved.message, draft.message);
+    assert.equal(saved.page, page);
+    assert.equal(attempts, 2);
+    assert.equal(reloads, 0);
+  }
+});
+
 test('Codex 本地市场包含线程入口、内置看板和讨论室，面板请求工具不向模型开放', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'codex-market-'));
   await buildMarketplace(root);
@@ -57,6 +99,12 @@ test('Codex 本地市场包含线程入口、内置看板和讨论室，面板�
   assert.equal(resource.mimeType, 'text/html;profile=mcp-app');
   assert.match(resource.text, /function dashboardView/);
   assert.match(resource.text, /function discussionView/);
+  const script = resource.text.match(/<script id="cc-views">([\s\S]*?)<\/script>/)[1];
+  const currentScript = {};
+  runInNewContext(script, { document: { currentScript } });
+  assert.match(currentScript.views.build, /^[0-9a-f]{12}$/);
+  assert.equal(typeof currentScript.views.dashboard, 'function');
+  assert.equal(typeof currentScript.views.discussion, 'function');
   assert.equal(resource.text.match(/function renderMarkdown\(text\)/g)?.length, 2);
   assert.doesNotMatch(resource.text, /INCLUDE (shared Markdown|interface|sessions)/);
   assert.equal(resource.text.match(/data:image\/webp;base64,/g)?.length, 16);

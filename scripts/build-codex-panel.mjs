@@ -19,11 +19,13 @@ export async function panelHtml() {
     templates.push('<template id="' + page + '">' + style + body[1] + '</template>');
     scripts.push('async function ' + page + 'View(setInterval) {\n' + body[2] + '\n}');
   }
-  scripts.push(await readFile(new URL('panel.js', source), 'utf8'));
+  const host = await readFile(new URL('panel.js', source), 'utf8');
   return '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
     + '<title>Agent 指挥中心</title><body><div id="connection" role="status">正在连接 Codex 对话…</div>'
     + '<div id="screen" style="display:contents"></div>' + templates.join('\n')
-    + '<script type="module">\n' + scripts.join('\n') + '\n</script></body></html>';
+    + '<script id="cc-views">\n(() => {\n"use strict";\n' + scripts.join('\n')
+    + '\ndocument.currentScript.views = { build: panelBuild, dashboard: dashboardView, discussion: discussionView };\n})();\n</script>'
+    + '<script type="module">\n' + host + '\n</script></body></html>';
 }
 
 export async function buildMarketplace(root, remoteHome) {
