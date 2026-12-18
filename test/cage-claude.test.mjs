@@ -581,6 +581,113 @@ test('Cage 审批超时只提醒一次，停止详情高频轮询与自动读取
   assert.equal(prefs.returnHistory.length, 1);
 });
 
+const backgroundPrompt = '<task-notification>\n<task-id>job1</task-id>\n<status>completed</status>\n'
+  + '<summary>Background command completed (exit code 0)</summary>\n</task-notification>';
+const dnsError = "API Error: Can't reach the API server (EAI_AGAIN)";
+
+async function cageSamples(t, prior, turns) {
+  const view = { turns, active: false, revision: 1 };
+  const f = await fixture(t, ({ route }) => route === api
+    ? { sessions: [row(session, { active: view.active, revision: view.revision })] }
+    : view.unavailable ? refusal('service_unavailable', 503) : detail(session, view));
+  const adapter = f.make();
+  let state = initialSnapshot(undefined, [target]);
+  state.targets[target].sessions = [row(session, { sessionId: session, target, state: 'idle', ...prior })];
+  return { view, calls: f.calls, adapter, async tick() {
+    const sample = await adapter.heartbeat({ previousSessions: state.targets[target].sessions });
+    const result = applySamples(state, [[target, sample]], now + f.calls.length);
+    state = result.state;
+    return { live: state.targets[target].sessions[0], events: result.transitions };
+  } };
+}
+
+test('讨论回复完成后，后台通知的 DNS 错误只保留提示，不产生失败或新回复', async t => {
+  const work = { id: turn, status: 'completed', prompt: '评审', text: '评审结论' };
+  const notification = { id: other, prompt: backgroundPrompt, status: 'failed', text: dnsError };
+  const prior = { outcome: 'failed', unread: { kind: 'failed', turnId: other, at: now }, outcomeAt: now };
+  const f = await cageSamples(t, prior, [work, notification]);
+  for (let i = 0; i < 2; i++) {
+    const { live, events } = await f.tick();
+    assert.equal(live.state, 'idle');
+    assert.equal(live.latestTurn.id, turn);
+    assert.equal(live.outcome, 'completed');
+    assert.equal(live.backgroundIssue, 'dns');
+    assert.equal(live.unread, null);
+    assert.deepEqual(events, []);
+  }
+  assert.equal(f.calls.filter(c => c.route !== api).length, 1);
+  f.view.active = true;
+  notification.status = 'running';
+  assert.equal((await f.tick()).live.activeTurnId, other);
+  f.view.active = false;
+  notification.status = 'failed';
+  const { live, events } = await f.tick();
+  assert.equal(live.outcome, 'completed');
+  assert.equal(live.backgroundIssue, 'dns');
+  assert.deepEqual(events, []);
+  f.view.revision++;
+  f.view.turns.push({ ...work, id: 'later' });
+  assert.equal((await f.tick()).live.backgroundIssue, undefined);
+});
+
+test('历史失败仅在发现后续有效回答时消除，本地命令和读取失败不能替代回复', async t => {
+  const failed = { id: turn, status: 'completed', text: dnsError };
+  const command = { id: 'mcp', status: 'completed', prompt: '<local-command-stdout>Reconnected</local-command-stdout>', text: '' };
+  const f = await cageSamples(t, { outcome: 'failed', outcomeAt: now - 6 * 86400000 }, [failed, command]);
+  f.view.unavailable = true;
+  assert.equal((await f.tick()).live.outcome, 'failed');
+  f.view.unavailable = false;
+  assert.equal((await f.tick()).live.outcome, 'failed');
+  f.view.turns.splice(1, 0, { id: other, status: 'completed', prompt: '核对', text: '已收到' });
+  f.view.revision++;
+  const { live, events } = await f.tick();
+  assert.equal(live.outcome, 'completed');
+  assert.equal(live.outcomeTurnId, other);
+  assert.equal(live.outcomeAt, null);
+  assert.equal(live.unread, null);
+  assert.deepEqual(events, []);
+});
+
+test('派单与通知同时到达时按派单编号回执，真实失败不能被通知覆盖', async t => {
+  for (const status of ['completed', 'failed']) {
+    const f = await cageSamples(t, { tracking: { turnId: turn, acceptedAt: now },
+      pendingReturns: [{ turnId: turn, source: { operationId: 'real' }, acceptedAt: now }] }, [
+      { id: turn, prompt: '请核对 ' + backgroundPrompt, status, text: status === 'completed' ? '成功' : dnsError },
+      { id: other, prompt: backgroundPrompt, status: 'failed', text: dnsError }
+    ]);
+    const { live, events } = await f.tick();
+    assert.equal(live.outcome, status);
+    assert.equal(live.tracking, null);
+    assert.equal(live.unread.turnId, turn);
+    assert.deepEqual(events.map(event => [event.turnId, event.kind]), [[turn, status], [turn, status]]);
+    assert.equal(events[1].source.operationId, 'real');
+    assert.equal((await f.tick()).live.outcome, status);
+  }
+});
+
+test('后台通知仍可审批，只有通知的会话不伪造成已完成的正式任务', async t => {
+  const notification = { id: other, prompt: backgroundPrompt, status: 'running', approval: { tool: 'Read' } };
+  const f = await cageSamples(t, {}, [notification]);
+  f.view.active = true;
+  const waiting = await f.tick();
+  assert.equal(waiting.live.state, 'waiting_approval');
+  assert.equal(waiting.live.activeTurnId, other);
+  f.view.active = false;
+  delete notification.approval;
+  notification.status = 'failed';
+  const { live, events } = await f.tick();
+  assert.equal(live.outcome, null);
+  assert.equal(live.receipt, null);
+  assert.equal(live.unread, null);
+  assert.equal(live.backgroundIssue, 'failed');
+  assert.deepEqual(events, []);
+  const legacy = await cageSamples(t, { outcome: 'failed', unread: { kind: 'failed', turnId: other, at: now } }, [notification]);
+  const refreshed = await legacy.tick();
+  assert.equal(refreshed.live.outcome, null);
+  assert.equal(refreshed.live.unread, null);
+  assert.deepEqual(refreshed.events, []);
+});
+
 test('空闲的活终端只读摘要，派单后摘要滞后时仍跟踪该轮直到结束', async t => {
   let nativeTurn = 'queued';
   const f = await fixture(t, ({ route }) => route === api

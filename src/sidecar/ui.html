@@ -937,6 +937,7 @@
     if (row.desktop) meta.append(el('span', 'pair-badge', desktopLabel(row)));
     if (row.temporary) meta.append(el('span', 'pair-badge', temporaryLabel(row)));
     if (row.discussion) meta.append(el('span', 'pair-badge', discussionLabel(row)));
+    if (row.backgroundIssue) meta.append(el('span', 'pair-badge', backgroundWarning(row)));
     const owner = mainSessionLabel(pref.mainSession);
     if (owner) {
       const chip = el('span', 'pair-badge' + (current ? ' current' : ''), '主会话：' + owner);
@@ -958,6 +959,11 @@
     appendReturnStatus(node, row, key, pref);
     if (summaries.has(key)) node.append(summaryContent(summaries.get(key)));
     return node;
+  }
+
+  function backgroundWarning(row) {
+    if (!row.backgroundIssue) return '';
+    return row.backgroundIssue === 'dns' ? '后台通知处理失败 · DNS 解析异常' : '后台通知处理失败';
   }
 
   function sessionBadge(row, code, reachable) {
@@ -1540,7 +1546,7 @@
       month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit'
     }) : code === 'active' ? labels.active : hasNewReply(row, code) ? '新回复' : '';
     if (directory || status || row.desktop || row.cli || row.discussion) {
-      const subtitle = el('span', 'compact-sub', [row.temporary && temporaryLabel(row), row.discussion && discussionLabel(row, true), desktopLabel(row), row.cli && '后台 CLI', directory, status].filter(Boolean).join(' · '));
+      const subtitle = el('span', 'compact-sub', [backgroundWarning(row), row.temporary && temporaryLabel(row), row.discussion && discussionLabel(row, true), desktopLabel(row), row.cli && '后台 CLI', directory, status].filter(Boolean).join(' · '));
       if (workspacePath) subtitle.title = workspacePath;
       main.append(subtitle);
     }

@@ -69,7 +69,7 @@ function expireReturns(session, now) {
 
 const terminal = new Set(['completed', 'failed', 'interrupted']);
 
-function mergeSession(prior, { dispatchMatches, recentTurns, ...current }, now, transitions) {
+function mergeSession(prior, { dispatchMatches, recentTurns, failureCorrection, ...current }, now, transitions) {
   const latest = current.latestTurn;
   const track = prior?.tracking;
   const isBusy = busy(current.state);
@@ -77,11 +77,17 @@ function mergeSession(prior, { dispatchMatches, recentTurns, ...current }, now, 
   const tracked = track && latest && (track.turnId ? latest.id === track.turnId : latest.id !== track.beforeTurnId);
   const finished = !isBusy && !prior?.approvalTimedOut && terminal.has(latest?.status)
     && (tracked || (!current.cli?.runEvidence && busy(prior?.state) && (!priorTurn || priorTurn === latest.id)));
-  const outcome = finished ? latest.status : isBusy ? null : prior?.outcome ?? null;
-  const next = { ...current, outcome, outcomeAt: finished ? now : isBusy ? null : prior?.outcomeAt ?? null,
-    unread: prior?.unread ?? null,
-    ...(current.target === 'cage-claude' && { receipt: current.receipt
-      ?? (prior?.approvalTimedOut && current.state === 'idle' ? null : prior?.receipt ?? null) }),
+  // Reconcile a stale Cage badge silently. Replaying a historical completion would
+  // generate a false unread message and could trigger a second delivery.
+  const cage = current.target === 'cage-claude';
+  const correction = cage && !finished && !isBusy && prior?.outcome === 'failed' && failureCorrection;
+  const reset = isBusy && !(cage && current.backgroundTurn);
+  const outcome = finished ? latest.status : correction ? correction.outcome : reset ? null : prior?.outcome ?? null;
+  const next = { ...current, outcome, outcomeAt: finished ? now : reset || correction ? null : prior?.outcomeAt ?? null,
+    ...(cage && outcome && { outcomeTurnId: finished ? latest.id : correction?.turnId ?? prior?.outcomeTurnId }),
+    unread: correction ? null : prior?.unread ?? null,
+    ...(cage && { receipt: current.receipt
+      ?? ((prior?.approvalTimedOut || current.backgroundTurn) && current.state === 'idle' ? null : prior?.receipt ?? null) }),
     tracking: track && !finished && !current.approvalTimedOut && now - track.acceptedAt < originTrackingMs ? track : null,
     ...expireReturns(prior, now)
   };
@@ -100,7 +106,8 @@ function mergeSession(prior, { dispatchMatches, recentTurns, ...current }, now, 
     const turnId = latest?.id ?? current.activeTurnId;
     next.unread = { kind, at: now, turnId };
     transitions.push({ ...identity, turnId, kind, workspacePath: current.workspacePath, ...(finished && latest.reason && { reason: latest.reason }) });
-  } else if (isBusy ? current.state !== 'waiting_approval' : prior?.approvalTimedOut || !isUnreadFresh(next.unread, now)) {
+  } else if (isBusy ? current.state !== 'waiting_approval' : prior?.approvalTimedOut
+      || (cage && prior?.backgroundTurn && next.unread?.kind === 'waiting_approval') || !isUnreadFresh(next.unread, now)) {
     next.unread = null;
   }
 

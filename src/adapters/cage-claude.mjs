@@ -155,6 +155,29 @@ function normalizeTurns(rawTurns) {
   return result;
 }
 
+// Claude Code writes background command notifications as user turns with their own UUID.
+// Keep the raw transcript, but do not attribute a failed notification to the preceding request.
+function isTaskNotification(turn) {
+  const prompt = typeof turn?.prompt === 'string' ? turn.prompt.trim() : '';
+  return prompt?.startsWith('<task-notification>') && prompt.endsWith('</task-notification>')
+    && /<task-id>[^<]+<\/task-id>/.test(prompt) && /<status>[^<]+<\/status>/.test(prompt);
+}
+
+function reconcileFailure(turns, prior) {
+  const work = turns.findLast(turn => !isTaskNotification(turn)
+    && !/^\s*<(?:command-name|local-command-stdout|local-command-stderr)>/.test(turn.prompt ?? ''));
+  const failedId = prior.outcomeTurnId ?? prior.unread?.turnId;
+  const failure = failedId ? turns.find(turn => turn.id === failedId)
+    : turns.findLast(turn => turn.status === 'failed' || /^\s*API Error:/i.test(turn.text));
+  // Legacy snapshots can lack a turn ID. Require evidence of a subsequent reply,
+  // except when the failed turn was itself just a background notification.
+  if (!failure) return;
+  if (!work && isTaskNotification(failure)) return { outcome: null };
+  if (!work?.id || work.status !== 'completed' || !work.text?.trim() || /^\s*API Error:/i.test(work.text)) return;
+  if (!isTaskNotification(failure) && turns.indexOf(failure) >= turns.indexOf(work)) return;
+  return { outcome: 'completed', turnId: work.id };
+}
+
 function window(row, minutes) {
   if (!Number.isFinite(row?.used_percentage)) return null;
   const observed = new Date(row.observed_at < 1e12 ? row.observed_at * 1000 : row.observed_at);
@@ -253,16 +276,21 @@ export class CageClaude {
 
   summary(row, detailed = false) {
     const turns = detailed ? normalizeTurns(row.turns) : row.turns;
-    const latest = turns?.at(-1);
+    const last = turns?.at(-1);
     const pending = turns?.findLast(turn => turn.approval)?.approval;
-    const active = row.active === true || (detailed && ['queued', 'stopping'].includes(latest?.status));
+    const active = row.active === true || (detailed && ['queued', 'stopping'].includes(last?.status));
     const state = pending ? 'waiting_approval' : active ? 'active' : 'idle';
+    const notification = detailed && isTaskNotification(last);
+    const latest = notification && state === 'idle' ? turns.findLast(turn => !isTaskNotification(turn)) : last;
     return {
       target, sessionId: row.id, workspacePath: row.workspace,
       title: redact(String(row.custom_title || row.title || 'Claude Code')).slice(0, 200),
       state, updatedAt: row.updated_at ?? null,
       activeTurnId: state !== 'idle' ? latest?.id ?? null : null,
       activeFlags: pending ? ['waiting_approval'] : [],
+      ...(notification && { backgroundTurn: true }),
+      ...(notification && state === 'idle' && (last.status === 'failed' || /^\s*API Error:/i.test(last.text))
+        && { backgroundIssue: last.text?.includes('EAI_AGAIN') ? 'dns' : 'failed' }),
       latestTurn: latest ? { id: latest.id, status: turnStatus(latest.status) } : null,
       ...(detailed && { canSend: row.bridge_ready === true && row.can_send !== false,
         ...(phase(latest) && { receipt: phase(latest) }) }),
@@ -308,12 +336,29 @@ export class CageClaude {
       }
       // An admitted or previously active turn also gets one final detail read
       // when the catalog goes idle, so a completed receipt can be observed.
-      if (!inFlight && !overlapping.has(row.id) && (!prior || prior.approvalTimedOut
-          || (!prior.tracking && !prior.pendingReturns?.length && !['active', 'waiting_approval'].includes(prior.state)))) {
-        return this.summary(row);
+      const idle = !inFlight && !overlapping.has(row.id) && (!prior || prior.approvalTimedOut
+        || (!prior.tracking && !prior.pendingReturns?.length && !['active', 'waiting_approval'].includes(prior.state)));
+      const verifyFailure = prior?.outcome === 'failed' || prior?.backgroundIssue;
+      const revision = row.revision ?? row.updated_at;
+      if (idle && (!verifyFailure || prior.approvalTimedOut || (revision != null && prior.cageChecked === revision))) {
+        const summary = this.summary(row);
+        if (!verifyFailure) return summary;
+        return { ...summary, cageChecked: prior.cageChecked, backgroundIssue: prior.backgroundIssue, latestTurn: prior.latestTurn };
       }
-      const detail = await this.detail(row.id, row.workspace);
+      let detail;
+      try { detail = await this.detail(row.id, row.workspace); }
+      catch (error) {
+        // An optional history check must not take the whole target offline.
+        if (!idle) throw error;
+        return { ...this.summary(row), backgroundIssue: prior.backgroundIssue };
+      }
       const current = this.summary(detail, true);
+      if (current.state === 'idle') {
+        if (current.backgroundIssue || current.latestTurn?.status === 'failed' || verifyFailure) current.cageChecked = revision;
+        if (prior?.outcome === 'failed' && !prior.tracking && !prior.approvalTimedOut) {
+          current.failureCorrection = reconcileFailure(normalizeTurns(detail.turns), prior);
+        }
+      }
       if (overlapping.has(row.id)) current.recentTurns = normalizeTurns(detail.turns).slice(-24)
         .map(turn => ({ id: turn.id, status: turnStatus(turn.status) }));
       if (current.state === 'waiting_approval') {

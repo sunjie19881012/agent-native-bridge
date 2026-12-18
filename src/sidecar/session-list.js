@@ -113,7 +113,7 @@ function sessionButton(item, selected) {
   if (own) return control;
   const reply = summaries.get(key)?.messages?.findLast(m => m.role === 'assistant')?.text;
   const preview = row.question?.summary || pref.returnError || (queued && '回推排队中 · 第 ' + queued.position + ' 位')
-    || pref.returnNotice || reply || (pref.mainSession && '主会话：' + mainSessionLabel(pref.mainSession))
+    || pref.returnNotice || backgroundWarning(row) || reply || (pref.mainSession && '主会话：' + mainSessionLabel(pref.mainSession))
     || [row.runtime?.model, row.runtime?.thinking, (!notice || mode === 'codex-auto') && approvalLabel(mode), row.runtime?.stage].filter(Boolean).join(' · ') || row.workspacePath;
   if (preview) control.append(el('span', 'session-preview', preview));
   return control;
@@ -199,6 +199,7 @@ function sessionDetail(item) {
   title.title = title.textContent;
   const meta = el('div', 'reader-meta');
   meta.append(sessionBadge(row, code, info.reachable));
+  if (row.backgroundIssue) meta.append(el('span', 'pair-badge', backgroundWarning(row)));
   if (row.desktop) meta.append(el('span', 'pair-badge', desktopLabel(row)));
   if (row.temporary) meta.append(el('span', 'pair-badge', temporaryLabel(row)));
   if (row.discussion) meta.append(el('span', 'pair-badge', discussionLabel(row)));
