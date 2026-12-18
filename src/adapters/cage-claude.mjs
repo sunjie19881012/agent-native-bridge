@@ -80,7 +80,7 @@ function allowedRoute(method, route) {
   if (!route.startsWith(sessions + '/')) return false;
   const [id, action, extra] = route.slice(sessions.length + 1).split('/');
   return extra === undefined && uuid4.test(id)
-    && (method === 'GET' && action === undefined || method === 'POST' && ['messages', 'stop', 'open'].includes(action));
+    && (method === 'GET' && action === undefined || method === 'POST' && ['messages', 'stop', 'open', 'show-discussion'].includes(action));
 }
 
 function requestId(id, operationId) {
@@ -425,6 +425,13 @@ export class CageClaude {
 
   createDiscussion(args) { return this.create(args, { isDiscussion: true }); }
 
+  async showDiscussion({ sessionId, workspacePath }) {
+    this.workspace(workspacePath);
+    await this.checkSwitch();
+    const view = this.verify(await this.request('POST', sessionPath(sessionId) + '/show-discussion', {}, workspacePath), sessionId, workspacePath);
+    return view.discussion === true && view.discussion_visible === true;
+  }
+
   async send({ sessionId, expectedWorkspace, prompt, mode = 'queue', operationId = randomUUID(), model, thinking },
     { isReturn = false, isDiscussion = false } = {}) {
     this.workspace(expectedWorkspace);
@@ -507,12 +514,14 @@ export class CageClaude {
     let view;
     try {
       view = this.verify(await this.request('POST', sessions,
-        { id, workspace: workspacePath, provider: 'claude', ...(model && { model }), ...(thinking && { effort: thinking }) }, workspacePath), id, workspacePath);
+        { id, workspace: workspacePath, provider: 'claude', ...(isDiscussion && { discussion: true }),
+          ...(model && { model }), ...(thinking && { effort: thinking }) }, workspacePath), id, workspacePath);
     } catch (error) {
       if (['CAGE_LOCKED', 'CAGE_FORBIDDEN', 'CAGE_AUTH_FAILED'].includes(error.code)) throw error;
       return { ...unknown(operationId, id), reason: 'creation_receipt_unavailable' };
     }
     const result = createdSession(target, id, workspacePath, view.title || title);
+    if (isDiscussion) result.sidebar = view.discussion && !view.discussion_visible ? 'cage-hidden' : 'cage-visible';
     if (model && view.launch_model !== model || thinking && view.launch_effort !== thinking) {
       return { ...result, promptDelivery: notSent('cage_launch_settings_unavailable') };
     }

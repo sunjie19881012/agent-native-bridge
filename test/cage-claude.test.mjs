@@ -125,6 +125,20 @@ test('Cage 无法保存长讨论原文时不会仅发送片段或登记已送达
   assert.ok(f.calls.every(call => call.method === 'GET'));
 });
 
+test('Cage 仅给讨论专用会话传标记，恢复显示原会话时不发消息', async t => {
+  const f = await fixture(t, ({ route, body }) => {
+    if (route === api) return detail(body.id, { discussion: body.discussion });
+    assert.ok(route.endsWith('/show-discussion'));
+    return row(route.split('/').at(-2), { discussion: true, discussion_visible: true });
+  });
+  const cage = f.make();
+  const created = await cage.createDiscussion({ workspacePath: workspace, operationId: 'hidden' });
+  assert.equal(created.sidebar, 'cage-hidden');
+  assert.equal(await cage.showDiscussion(created), true);
+  await cage.create({ workspacePath: workspace, operationId: 'normal' });
+  assert.deepEqual(f.calls.filter(item => item.route === api).map(item => item.body.discussion), [true, undefined]);
+});
+
 test('讨论室的 Cage 建会话和超过十条消息都不占已满的主动派单限额', async t => {
   const posts = [];
   const f = await fixture(t, ({ method, route, body }) => {

@@ -8,6 +8,7 @@ import { stateDirectory } from '../shared/config.mjs';
 import { BridgeError } from '../shared/errors.mjs';
 import { pipePattern, sessionView, uuidPattern } from '../shared/state.mjs';
 import { DesktopCodex } from './desktop-codex.mjs';
+import { CodexDiscussion } from './codex-discussion.mjs';
 
 const rolloutName = /^rollout-.+-([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\.jsonl$/i;
 const retryPipeCodes = new Set(['PIPE_UNAVAILABLE', 'NATIVE_DISCONNECTED', 'NATIVE_TIMEOUT']);
@@ -125,6 +126,7 @@ export class WinCodex extends DesktopCodex {
       rollout: rollout ?? createRolloutReader(config.win.sessionsRoot)
     });
     this.hasExplicitBinding = Boolean(binding);
+    this.backgroundDiscussion = new CodexDiscussion(this);
     this.checkApprovals = createApprovalCheck('win-codex', config);
     this.discovery = { config, env, io, platform, createSocket };
     this.clock = clock;

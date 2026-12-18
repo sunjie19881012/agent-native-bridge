@@ -1283,7 +1283,8 @@ export async function startSidecar({
             return answer(403, { error: 'human_answer_required' });
           }
         }
-        if (!await adapter.answerQuestion?.(sessionId, questionId, optionId)) {
+        const responder = inRoom && target === 'win-codex' ? adapter.backgroundDiscussion : adapter;
+        if (!await responder?.answerQuestion?.(sessionId, questionId, optionId)) {
           return answer(409, { error: 'question_already_changed' });
         }
         heartbeat.nudge(target);
