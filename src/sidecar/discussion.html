@@ -245,8 +245,11 @@ body > .status { grid-row: 2; }
 .room-groups .date-heading { display: block; }
 .scope-check { display: flex; align-items: center; gap: 6px; font-size: 13px; margin: 6px 0; }
 .scope-check input { width: auto; margin: 0; }
-.recipient { min-width: 0; margin-block: 12px; }
-.recipient select { width: 100%; min-width: 0; text-overflow: ellipsis; }
+.recipient { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; margin-block: 12px; }
+.recipient input, .recipient select { width: 100%; min-width: 0; text-overflow: ellipsis; }
+.session-selection { display: block; overflow-wrap: anywhere; font-size: 14px; color: var(--accent); }
+.session-selection:empty { display: none; }
+.host-results + .session-selection { margin-top: 6px; }
 .recipient-note { overflow-wrap: anywhere; font-size: 13px; color: var(--muted); }
 #room-menu { width: min(390px, 94vw); }
 #room-menu input[type=search] { width: 100%; min-width: 0; }
@@ -1729,6 +1732,18 @@ function field(tag, name, label) {
   return [wrap, input];
 }
 
+let createRecipient;
+const hostPickers = new Map();
+function refreshHostChoices() {
+  for (const picker of hostPickers.values()) picker.renderPicker();
+}
+function syncHost(row, picker) {
+  if (picker) hostPickers.set(row, picker);
+  else if (!hostPickers.delete(row)) return;
+  createRecipient.exclude([...hostPickers.values()].map(item => item.selection).filter(Boolean));
+  refreshHostChoices();
+}
+
 function addMember(role = 'participant', initialTarget, initialSession, container = $('members-form'), seed) {
   const inviting = container === $('invite-list');
   const row = node('div', undefined, 'member-row grid');
@@ -1749,7 +1764,7 @@ function addMember(role = 'participant', initialTarget, initialSession, containe
   roleSelect.value = role;
   target.replaceChildren(...localDiscussionTargets.map(value => option(value, value)));
   if (initialTarget) target.value = initialTarget;
-  const remove = button('移除', () => row.remove());
+  const remove = button('移除', () => { row.remove(); syncHost(row); });
   row.append(nameLabel, roleLabel, targetLabel, projectLabel, modelLabel, thinkingLabel, projects, remove);
   container.append(row);
   let request = 0;
@@ -1786,19 +1801,26 @@ function addMember(role = 'participant', initialTarget, initialSession, containe
   search.placeholder = '搜索标题、工作区或端';
   search.setAttribute('aria-label', '搜索主持会话');
   const list = node('div', undefined, 'host-results');
+  const selectedHost = node('strong', undefined, 'session-selection');
+  selectedHost.setAttribute('role', 'status');
   const hint = node('small', undefined, 'muted full');
   hint.setAttribute('role', 'status');
-  picker.append(filters, search, list);
+  picker.append(filters, search, list, selectedHost);
   row.append(modeLabel, picker, hint);
   let selection = initialSession;
   let filter = initialSession?.target ?? '';
   function renderPicker() {
-    renderChoices({ filters, search, list, filter, selection, allowed: localDiscussionTargets, chooseFilter: value => { filter = value; renderPicker(); },
+    const exclude = createRecipient.excludedHost();
+    renderChoices({ filters, search, list, filter, selection, exclude, allowed: localDiscussionTargets, chooseFilter: value => { filter = value; renderPicker(); },
       chooseSession: value => { selection = value; updateExisting(); } });
+    selectedHost.textContent = selection ? '主持 · ' + sessionLabel(selection)
+      + (createRecipient.suppressedBy(selection) ? ' · 已自动切换为不回传' : '') : '';
+    showCapability(target.value, exclude);
   }
-  function showCapability(chosen) {
+  function showCapability(chosen, exclude) {
     const passive = chosen !== 'cage-claude' ? ' 此端可以在回复中用 @，主动发言工具仅在已认证的 Cage 会话提供。' : '';
-    hint.textContent = mode.value === 'existing' ? '模型和思考强度沿用当前会话。主持会话忙时进入队列。' + passive
+    hint.textContent = mode.value === 'existing' ? (exclude ? '已排除结论接收方。' : '')
+      + '模型和思考强度沿用所选会话。主持会话忙时进入队列。' + passive
       : passive;
   }
   function updateExisting() {
@@ -1810,8 +1832,7 @@ function addMember(role = 'participant', initialTarget, initialSession, containe
     request++;
     modelPicker(model, thinking, target.value, null, selection?.runtime, '沿用原会话设置');
     row.dataset.existingSession = selection?.sessionId ?? '';
-    renderPicker();
-    showCapability(target.value);
+    syncHost(row, { selection, renderPicker });
   }
   function updateMode() {
     modeLabel.hidden = roleSelect.value !== 'host';
@@ -1820,10 +1841,12 @@ function addMember(role = 'participant', initialTarget, initialSession, containe
     picker.hidden = !existing;
     target.disabled = project.disabled = existing;
     if (existing) {
+      if (selection && matchesPanelSource(selection, createRecipient.excludedHost())) selection = null;
       model.disabled = thinking.disabled = true;
       updateExisting();
     } else {
       delete row.dataset.existingSession;
+      syncHost(row);
       showCapability(target.value);
       void loadDefaults();
     }
@@ -1855,51 +1878,68 @@ function readMembers(container) {
 function recipientName(row) {
   return (targetNames[row.target] || row.target) + ' · ' + (row.title || row.sessionId);
 }
-function recipientPicker(id, initial) {
+function sessionLabel(row) {
+  return recipientName(row) + ' · ' + row.sessionId.slice(-8);
+}
+function recipientPicker(id, initial, members = [], onChange) {
   const root = $(id);
   const label = node('label', '结论接收方');
   const select = node('select');
+  label.htmlFor = select.id = id + '-select';
   select.setAttribute('aria-label', '结论接收方');
+  const selected = node('strong', undefined, 'session-selection');
+  selected.setAttribute('role', 'status');
   const note = node('small', undefined, 'recipient-note');
   const candidates = sessions().filter(row => !row.discussion && (row.canSend !== false || ['active','waiting_approval'].includes(row.state)));
-  const selected = initial;
-  const options = selected ? [selected, ...candidates.filter(row => !matchesPanelSource(row, selected))] : candidates;
-  select.append(option('', '不回传，仅保存纪要'));
+  const options = initial ? [initial, ...candidates.filter(row => !matchesPanelSource(row, initial))] : candidates;
+  // 主持人临时占用接收会话时保留原选择，手动另选后以新选择为准。
+  let preferred = initial;
+  const excluded = row => members.some(member => matchesPanelSource(row, member));
   const search = node('input');
   search.type = 'search';
-  search.placeholder = '搜索接收方的标题、端、工作区或 ID';
+  search.placeholder = '搜索标题、端、工作区或 ID';
   search.setAttribute('aria-label', '搜索结论接收方');
   function filter() {
     const term = search.value.trim().toLowerCase();
-    const keep = select.value;
-    select.replaceChildren(select.firstElementChild);
+    select.replaceChildren(option('', '不回传，仅保存纪要'));
     options.forEach((row, i) => {
+      if (excluded(row)) return;
       const title = recipientName(row) + ' / ' + row.workspacePath;
-      if (String(i) !== keep && term && ![title, row.target, row.sessionId].join(' ').toLowerCase().includes(term)) return;
+      if (row !== preferred && term && ![title, row.target, row.sessionId].join(' ').toLowerCase().includes(term)) return;
       select.append(option(String(i), (matchesPanelSource(row, dispatchSource) ? '当前 · ' : '') + title + ' · ' + row.sessionId.slice(-8)));
+      if (row === preferred) select.value = String(i);
     });
-    select.value = keep;
+    const row = options[select.value];
+    selected.textContent = row ? '接收 · ' + sessionLabel(row) : preferred ? '已自动切换为不回传' : '';
+    note.textContent = row ? '只回传最终摘要，主会话忙时排队。' + row.workspacePath
+      : preferred ? '原接收方已参与讨论。可另选接收方，或仅保存纪要。' : '结束后可在已归档的讨论室查看纪要。';
   }
   search.oninput = filter;
-  filter();
-  select.value = selected ? '0' : '';
-  const current = () => options[select.value];
   select.onchange = () => {
-    const row = current();
-    note.textContent = row ? '只回传最终摘要，主会话忙时排队。' + row.workspacePath + ' · ' + row.sessionId.slice(-8)
-      : '结束后可在已归档的讨论室查看纪要。';
+    preferred = options[select.value];
+    filter();
+    onChange?.();
   };
-  select.onchange();
-  label.append(select);
-  root.replaceChildren(label, note);
-  if (options.length > 8) root.prepend(search);
-  return () => {
-    if (!current()) return null;
-    const { target, sessionId, workspacePath, title } = current();
-    return { target, sessionId, workspacePath, title };
+  filter();
+  root.replaceChildren(label, ...(options.length > 8 ? [search] : []), select, selected, note);
+  return {
+    exclude(rows) { members = rows; filter(); },
+    suppressedBy(row) { return matchesPanelSource(row, preferred) && excluded(row); },
+    excludedHost() {
+      const row = options[select.value];
+      return row && !matchesPanelSource(row, dispatchSource) ? row : null;
+    },
+    read(draft = []) {
+      const row = options[select.value];
+      if (!row) return null;
+      const { target, sessionId, workspacePath, title } = row;
+      if (excluded(row) || draft.some(member => member.target === target && member.existingSessionId === sessionId)) {
+        throw new Error('主持会话不能接收自己的结论，请另选接收方或选择不回传');
+      }
+      return { target, sessionId, workspacePath, title };
+    }
   };
 }
-let getRecipient;
 async function openSettings(value) {
   const form = $('room-settings');
   const current = value.members.find(row => row.role === 'host');
@@ -1985,7 +2025,7 @@ async function openSettings(value) {
   const submitSettings = form.onsubmit;
   try {
     await refreshTargets();
-    if (form.onsubmit === submitSettings) selectedRecipient = recipientPicker('settings-recipient', value.recipient);
+    if (form.onsubmit === submitSettings) selectedRecipient = recipientPicker('settings-recipient', value.recipient, value.members).read;
   } catch {
     if (form.onsubmit === submitSettings) $('settings-recipient').textContent = '无法读取可选会话，保留原接收方。';
   } finally {
@@ -2000,12 +2040,13 @@ async function openCreate(prefill, prior) {
     $('create').reset();
     createFiles.clear();
     $('members-form').replaceChildren();
+    hostPickers.clear();
     status('', 'create-status');
     createId = crypto.randomUUID();
     continuationId = prior?.id;
     const configured = localDiscussionTargets;
     const current = sessions().find(row => !row.discussion && matchesPanelSource(row, selectedMain || dispatchSource));
-    getRecipient = recipientPicker('create-recipient', prior ? prior.recipient : current);
+    createRecipient = recipientPicker('create-recipient', prior ? prior.recipient : current, [], refreshHostChoices);
     if (prior) {
       const form = $('create').elements;
       form.title.value = prior.title.slice(0, 117) + '（续）';
@@ -2045,7 +2086,7 @@ $('create').addEventListener('submit', async event => {
     const form = new FormData(event.currentTarget);
     const { room: created } = await discuss({ action: 'create', requestId: createId, title: form.get('title'),
       topic: form.get('topic'), conclusionDirectory: form.get('conclusionDirectory'), maxRounds: Number(form.get('maxRounds')),
-      maxMessages: Number(form.get('maxMessages')), members, recipient: getRecipient(), continuedFrom: continuationId,
+      maxMessages: Number(form.get('maxMessages')), members, recipient: createRecipient.read(members), continuedFrom: continuationId,
       attachments: await createFiles.value() });
     activeRoom = created.id;
     if (!inRoomScope(created)) { selectedMain = null; onlyMain = false; }
@@ -2066,15 +2107,16 @@ function sessions() {
       .map(row => ({ ...row, target }));
   });
 }
-function renderChoices({ filters, search, list, filter, selection, chooseFilter, chooseSession, allowed = configuredTargets(), dispatch = false }) {
-  const choices = sessions().filter(row => allowed.includes(row.target) && !(dispatch && matchesPanelSource(row, dispatchSource)));
+function renderChoices({ filters, search, list, filter, selection, chooseFilter, chooseSession, allowed = configuredTargets(), dispatch = false, exclude }) {
+  const choices = sessions().filter(row => allowed.includes(row.target) && !matchesPanelSource(row, dispatch ? dispatchSource : exclude));
+  if (!dispatch) choices.sort((a, b) => Number(matchesPanelSource(b, dispatchSource)) - Number(matchesPanelSource(a, dispatchSource)));
   filters.replaceChildren(...['', ...allowed].map(target =>
     button((target || '全部') + ' ' + choices.filter(row => !target || row.target === target).length,
       () => chooseFilter(target), filter === target)));
   const terms = search.value.toLowerCase().split(/\s+/).filter(Boolean);
   const filtered = choices.filter(row => (!filter || row.target === filter)
     && terms.every(term => [row.target, row.title, row.workspacePath].join(' ').toLowerCase().includes(term)));
-  list.replaceChildren(...filtered.map(row => button((row.title || row.sessionId) + ' · ' + row.workspacePath
+  list.replaceChildren(...filtered.map(row => button((matchesPanelSource(row, dispatchSource) ? '当前会话 · ' : '') + (row.title || row.sessionId) + ' · ' + row.workspacePath
     + ' · ' + ({ active: '运行中', idle: '空闲', waiting_approval: '待审批' }[row.state] ?? row.state ?? '状态未知'), () => chooseSession(row),
     row.target === selection?.target && row.sessionId === selection.sessionId)));
   if (!filtered.length) list.append(node('small', '没有匹配的会话'));
