@@ -13,6 +13,7 @@ import { windowsTarget } from '../src/shared/targets.mjs';
 import { createAutoRead } from '../src/sidecar/auto-read.mjs';
 import { checkMainNotification, deliverMainNotification, mainNotificationJob } from '../src/sidecar/main-notification.mjs';
 import { createDispatchQueue } from '../src/sidecar/dispatch-queue.mjs';
+import { createDiscussions } from '../src/sidecar/discussions.mjs';
 import { heartbeatMs } from '../src/sidecar/heartbeat.mjs';
 import { applySamples, initialSnapshot, recordDispatch, watchIds } from '../src/sidecar/snapshot.mjs';
 
@@ -70,6 +71,102 @@ async function fixture(t, reply, settings = {}) {
 }
 
 const returnArgs = (operationId, sessionId = session) => ({ sessionId, expectedWorkspace: workspace, operationId, prompt: '回执' });
+
+async function cageRecallFixture(t) {
+  const turns = [];
+  const { make, directory } = await fixture(t, ({ method, body }) => {
+    if (method === 'POST') turns.push({ id: body.request_id, prompt: body.text, status: 'running' });
+    return detail(session, { turns });
+  });
+  const adapter = make();
+  const prompt = '回应 #18，评审新版';
+  const original = { operationId: 'e8-original', prompt, sessionId: session, expectedWorkspace: workspace };
+  const queue = createDispatchQueue({ save: async () => {}, accepted: async () => {},
+    deliver: job => adapter.sendDiscussion({ ...job.input, resumeAfter: job.notice.resumeAfter }) });
+  const roomId = 'cage-recall';
+  const first = await queue.enqueue({ target, input: original, notice: { roomId } });
+  const fail = () => Object.assign(turns.at(-1), { status: 'failed', text: 'API Error: DNS (EAI_AGAIN)' });
+  fail();
+  const participant = { id: 'part', role: 'participant', name: '克小姐', target, sessionId: session, workspacePath: workspace,
+    job: { kind: 'followup', role: 'participant', stage: 'observe', round: 6, through: 18, mentions: [18],
+      operationId: original.operationId, opMarker: original.operationId, turnId: first.turnId, prompt } };
+  let saved = { rooms: [{ id: roomId, title: '评审', state: 'running', phase: 'discussion', round: 6, maxRounds: 10,
+    sequence: 18, eventSequence: 18, messages: [], maxMessages: 100, members: [
+      { id: 'host', role: 'host', name: '约翰', target: 'win-codex', sessionId: 'host-session' }, participant
+    ] }] };
+  const start = () => createDiscussions({ directory, adapters: { [target]: adapter }, previous: structuredClone(saved),
+    save: async data => { saved = data; },
+    dispatch: (member, job) => queue.enqueue({ target, input: { ...original, operationId: job.operationId,
+      prompt: job.prompt, sessionId: member.sessionId }, notice: { roomId, resumeAfter: job.resumeAfter }, recallAttempt: job.recallAttempt }) });
+  return { start, turns, first, original, roomId, fail, member: () => saved.rooms[0].members[1],
+    answers: () => saved.rooms[0].messages.filter(row => row.author === 'part').map(row => [row.round, row.content]) };
+}
+
+test('Cage 讨论召回已失败的派发，用新编号发送原问题，重启和重复点击不重复投递', async t => {
+  const { start, turns, first, original, roomId, fail, member, answers } = await cageRecallFixture(t);
+  let engine = start();
+  await engine.tick();
+  await engine.tick(); // 自动召回先核对旧轮次
+  const retry = member().job.operationId;
+  assert.notEqual(retry, original.operationId);
+  assert.equal(member().job.resumeAfter, first.turnId);
+  assert.equal(member().job.turnId, undefined);
+  assert.equal(member().error, null);
+  await engine.close();
+  engine = start();
+  await engine.tick();
+  assert.equal(turns.length, 2);
+  assert.notEqual(turns[1].id, first.turnId);
+  assert.equal(turns[1].prompt, turns[0].prompt);
+  fail();
+  await engine.tick();
+  await engine.tick();
+  assert.equal(member().status, 'unanswered');
+  assert.match(member().error, /DNS/);
+  assert.equal(turns.length, 2);
+  const manual = { action: 'recall', roomId, memberId: 'part' };
+  await engine.action(manual);
+  await assert.rejects(engine.action(manual), /没有可召回/);
+  await engine.tick();
+  await engine.tick();
+  assert.equal(new Set(turns.map(row => row.id)).size, 3);
+  assert.equal(turns[2].prompt, turns[0].prompt);
+  Object.assign(turns[2], { status: 'completed', text: '新版意见' });
+  await engine.tick();
+  await engine.tick();
+  assert.equal(turns.length, 3);
+  assert.equal(member().lostJob, null);
+  assert.deepEqual(answers(), [[6, '新版意见']]);
+  await engine.close();
+});
+
+test('Cage 召回投递前原任务已完成，只收录迟到回复', async t => {
+  const { start, turns, member, answers } = await cageRecallFixture(t);
+  const engine = start();
+  await engine.tick();
+  await engine.tick();
+  assert.equal(member().job.stage, 'ready');
+  Object.assign(turns[0], { status: 'completed', text: '原任务的迟到回复' });
+  await engine.tick();
+  await engine.tick();
+  assert.equal(turns.length, 1);
+  assert.equal(member().lostJob, null);
+  assert.deepEqual(answers(), [[6, '原任务的迟到回复']]);
+  await engine.close();
+});
+
+test('Cage 召回遇到其他任务，不重发，不把旧 API 错误当作回复', async t => {
+  const { start, turns, member, answers } = await cageRecallFixture(t);
+  const engine = start();
+  await engine.tick();
+  turns.push({ id: turn, prompt: '另一条提问', status: 'completed', text: '其他答复' });
+  await engine.tick();
+  await engine.tick();
+  assert.equal(turns.length, 2);
+  assert.match(member().error, /未重发/);
+  assert.deepEqual(answers(), []);
+  await engine.close();
+});
 
 test('Cage 只在新建时查询模型，同一批请求复用只读结果', async t => {
   const catalog = { models: [{ id: 'opus', label: 'Opus', efforts: ['high', 'xhigh'] }] };

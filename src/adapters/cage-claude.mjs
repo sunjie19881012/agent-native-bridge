@@ -490,7 +490,7 @@ export class CageClaude {
     return view.discussion === true && view.discussion_visible === true;
   }
 
-  async send({ sessionId, expectedWorkspace, prompt, mode = 'queue', operationId = randomUUID(), model, thinking },
+  async send({ sessionId, expectedWorkspace, prompt, mode = 'queue', operationId = randomUUID(), model, thinking, resumeAfter },
     { isReturn = false, isDiscussion = false } = {}) {
     this.workspace(expectedWorkspace);
     if (model !== undefined || thinking !== undefined) return notSent('model_unsupported');
@@ -523,6 +523,9 @@ export class CageClaude {
     }
     if (state.state === 'waiting_approval') return notSent('waiting_approval');
     if (state.state === 'active') return notSent('queue_waiting_for_idle');
+    if (isDiscussion && resumeAfter && (state.latestTurn?.id !== resumeAfter || state.latestTurn.status !== 'failed')) {
+      return notSent('target_execution_changed');
+    }
     if (!state.canSend) return notSent('bridge_not_ready');
     if (oversized) {
       try { text = await discussionExcerpt(this.directory, text); }

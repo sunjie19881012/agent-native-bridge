@@ -363,7 +363,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     member.job = { ...job, verifyOnly, stage: member.sessionId ? 'recover' : 'ready', deadline: clock() + resultDeadlineMs, missingAnswer: 0, offline: 0, readFailures: 0,
       recallAttempt: (job.recallAttempt ?? 0) + 1 };
     member.status = 'thinking';
-    if (!verifyOnly && member.target === 'win-antigravity') member.error = null;
+    if (!verifyOnly && ['win-antigravity', 'cage-claude'].includes(member.target)) member.error = null;
     return true;
   }
 
@@ -592,7 +592,13 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
           return;
         }
         member.status = 'thinking';
-        if (result.result !== 'accepted') {
+        if (member.target === 'cage-claude' && job.resumeAfter && result.result === 'not_sent' && result.reason === 'target_execution_changed') {
+          // 排队期间原会话有变化，只取原任务的迟到回复。
+          job.stage = 'recover';
+          job.verifyOnly = true;
+          job.turnId = job.resumeAfter;
+          if (member.lostJob?.turnId === job.turnId) job.operationId = member.lostJob.operationId;
+        } else if (result.result !== 'accepted') {
           job.confirmedNotSent = result.result === 'not_sent';
           fail(member, result.reason === 'antigravity_models_unavailable'
             ? '暂时读不到模型列表，未发送。网络恢复后请召回' : result.reason ?? '发送回执未知');
@@ -672,26 +678,33 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       const answers = turn ? page.messages.filter(msg => msg.turnId === turn && msg.role === 'assistant' && msg.phase !== 'commentary') : [];
       const answer = answers.map(msg => msg.text).join('\n\n').trim();
       if (turn && turn === latest?.id && !doneStates.includes(latestStatus)) return;
-      if (answer && (turn !== latest?.id || latestStatus === 'completed')) {
+      const cage = member.target === 'cage-claude';
+      const apiError = cage && /^API Error:/i.test(answer);
+      if (answer && !apiError && (turn !== latest?.id || latestStatus === 'completed')) {
         storeTurn(room, member, job, answer, turn === latest?.id ? session.runtime : undefined);
       } else if (job.stage === 'recover' && job.verifyOnly) {
-        fail(member, member.error, job);
+        fail(member, member.error ?? '原会话已变化，未重发，请先核对', job);
       } else if (job.stage === 'recover') {
-        if (member.target === 'win-antigravity') {
-          if (!job.confirmedNotSent && (!turn || turn !== latest?.id || !doneStates.includes(latestStatus))) {
-            fail(member, '原会话执行状态待核实，请先核对再召回', job);
+        if (member.target === 'win-antigravity' || (cage && !job.confirmedNotSent)) {
+          const confirmed = turn && turn === latest?.id && (cage
+            ? latestStatus === 'failed' && session.state === 'idle' : doneStates.includes(latestStatus));
+          if (!job.confirmedNotSent && !confirmed) {
+            if (cage) job.verifyOnly = true;
+            fail(member, cage ? '原任务未确认失败，未重发，请核对原会话' : '原会话执行状态待核实，请先核对再召回', job);
             await persist();
             return;
           }
-          // A repeated marker would match the failed turn's old tool steps.
+          // 旧编号会命中 Cage 的历史回执或 AGY 的旧工具记录。
           job.resumeAfter = turn;
           job.operationId = op();
           delete job.opMarker;
           delete job.turnId;
-          restoreAgyTask(room, member, job);
+          if (!cage) restoreAgyTask(room, member, job);
         }
         job.stage = 'ready';
         job.retryDelivery = true;
+      } else if (cage && (apiError || latestStatus === 'failed')) {
+        fail(member, apiError && answer.includes('EAI_AGAIN') ? 'DNS 解析失败' : 'Cage 本轮请求失败', job);
       } else if ((job.missingAnswer = (job.missingAnswer ?? 0) + 1) >= 3 || doneStates.includes(latestStatus) && latestStatus !== 'completed') {
         fail(member, '本轮结束，未取得公开答复', job);
       }
@@ -766,7 +779,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
           const lost = member.lostJob;
           if (!lost || member.job || member.role === 'host' || !member.sessionId) continue;
           if (!lost.recallAttempt && !lost.reported && recall(member)) {
-            const notice = member.target === 'win-antigravity' ? ' 暂未回应，正在核对原会话。' : ' 暂未回应，已自动召回一次。';
+            const notice = ['win-antigravity', 'cage-claude'].includes(member.target) ? ' 暂未回应，正在核对原会话。' : ' 暂未回应，已自动召回一次。';
             if (!member.job.verifyOnly) append(room, 'system', '@' + member.name + notice, [],
               { event: false, round: lost.round, kind: 'recall' });
             await persist();
