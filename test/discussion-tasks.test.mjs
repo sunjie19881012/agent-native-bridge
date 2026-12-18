@@ -34,6 +34,30 @@ test('成员浮层选定 xhigh 后，邀请卡确认携带修改；恢复原值�
   assert.equal(notices.length, 1);
 });
 
+test('派单候选仅排除指定会话，讨论室可搜索并选中置顶的当前会话，长路径和状态分开显示', async () => {
+  const controls = await readFile(new URL('../src/sidecar/interface.js', import.meta.url), 'utf8');
+  const source = page.slice(page.indexOf('const choiceStates'), page.indexOf('let drafts ='));
+  const current = { target: 'win-codex', sessionId: 'main', title: '制作汇报', state: 'unknown', workspacePath: 'E:/' + 'work/'.repeat(50) };
+  const rows = [{ ...current, sessionId: 'other', title: '复核' }, current];
+  const button = (text, click, pressed) => ({ click, pressed, append(...parts) { this.parts = parts; } });
+  const render = new Function('sessions', 'button', 'dispatchSource', controls
+    + '\nconst targetNames = {}, node = (tag, text, cls) => ({ text, cls });\n' + source + '\nreturn renderChoices;')(() => rows, button, current);
+  let chosen, options;
+  const args = { filters: { replaceChildren() {} }, search: { value: '' }, allowed: ['win-codex'],
+    list: { replaceChildren(...values) { options = values; } }, chooseSession: row => { chosen = row; } };
+  render({ ...args, exclude: current });
+  assert.equal(options.length, 1);
+  assert.equal(options[0].parts[0].text, '复核');
+  render(args);
+  assert.deepEqual(options[0].parts.map(part => part.text), ['当前会话 · 制作汇报', '待确认', 'win-codex · ' + current.workspacePath]);
+  assert.ok(options[0].title.includes(current.workspacePath));
+  args.search.value = '制作';
+  render(args);
+  assert.equal(options.length, 1);
+  options[0].click();
+  assert.equal(chosen, current);
+});
+
 test('批量派单途中切换到下一单的目标会话，跳过该单并允许改派', async () => {
   const controls = await readFile(new URL('../src/sidecar/interface.js', import.meta.url), 'utf8');
   const submitCode = page.slice(page.indexOf('async function submitDrafts'), page.indexOf("$('dispatch-dialog').oncancel"));
@@ -47,12 +71,23 @@ test('批量派单途中切换到下一单的目标会话，跳过该单并允�
     return { result: 'accepted' };
   };
   const submit = new Function('drafts', 'discuss', 'dispatchSource', controls
-    + '\nlet sending = false, currentDraft = drafts[0]; const $ = () => ({querySelector:()=>({})}),'
+    + '\nlet sending = false, currentDraft = drafts[0]; const $ = () => ({querySelector:()=>({}), close() {}}), status = ()=>{},'
     + 'refreshDrafts = ()=>{}, chooseDraft = ()=>{}, readableError = s=>s;\n' + submitCode + '\nreturn submitDrafts;')(drafts, send, dispatchSource);
   await submit(true);
   assert.deepEqual(calls, ['one']);
   assert.equal(drafts[1].locked, false);
   assert.match(drafts[1].notice, /当前会话/);
+  // 只允许讨论室内明确选中的当前会话，独立派单和仅有讨论室 ID 的草稿仍拦截。
+  drafts[1].selectedCurrent = true;
+  await submit(true);
+  assert.deepEqual(calls, ['one']);
+  drafts[1].request = () => ({ target: 'cage-claude', sessionId: 'two', roomId: 'room' });
+  drafts[1].selectedCurrent = false;
+  await submit(true);
+  assert.deepEqual(calls, ['one']);
+  drafts[1].selectedCurrent = true;
+  await submit(true);
+  assert.deepEqual(calls, ['one', 'two']);
 });
 
 test('讨论中的主持人发言只从明确的已确认任务段落生成草稿', () => {
