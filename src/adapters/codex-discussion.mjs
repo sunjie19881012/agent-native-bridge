@@ -152,7 +152,7 @@ class BackgroundThread {
       input: [{ type: 'text', text, text_elements: [] }], ...(model && { model }), ...(effort && { effort }) });
     if (!turn?.id || this.closed) throw Error('Codex 未返回可追踪的轮次，请核对后召回');
     this.runtime = { ...this.runtime, ...(model && { model }), ...(effort && { thinking: effort }) };
-    this.turn = { id: turn.id, text: '', runtime: this.runtime };
+    this.turn = { id: turn.id, text: '', runtime: this.runtime, baseline: this.totalTokens ?? 0, activity: 0 };
     const queued = this.starting;
     this.starting = null;
     for (const msg of queued) this.receive(msg);
@@ -161,7 +161,7 @@ class BackgroundThread {
 
   receive({ id, method, params: p, result, error }) {
     if (!method) return this.calls.get(id)?.({ result, error });
-    if (this.starting && p?.threadId === this.threadId && (id != null || ['item/completed', 'turn/completed', 'thread/settings/updated', 'serverRequest/resolved'].includes(method))) {
+    if (this.starting && p?.threadId === this.threadId && (id != null || ['item/completed', 'turn/completed', 'thread/tokenUsage/updated', 'thread/settings/updated', 'serverRequest/resolved'].includes(method))) {
       this.starting.push({ id, method, params: p });
       return;
     }
@@ -181,6 +181,16 @@ class BackgroundThread {
       return this.write({ id, error: { code: -32601, message: 'Unsupported background request' } });
     }
     if (!live) return;
+    if (p.turnId === current.id) {
+      if (method === 'thread/tokenUsage/updated') {
+        const total = p.tokenUsage?.total?.totalTokens;
+        if (Number.isSafeInteger(total) && total >= current.baseline) {
+          this.totalTokens = total;
+          current.tokens = total - current.baseline;
+        }
+      }
+      if (method.startsWith('item/')) current.activity++;
+    }
     if (method === 'thread/settings/updated' && p.threadSettings) {
       const settings = p.threadSettings;
       if (settings.model) current.runtime.model = settings.model;

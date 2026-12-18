@@ -578,6 +578,33 @@ function discussionAtRound(round, roster = members) {
   return { ...native, room, engine: createDiscussions({ ...options, previous: { rooms: [room] } }), options };
 }
 
+test('进度只跟踪本次任务，区分未更新和采样中断，不写入房间或向其他成员转发', async () => {
+  const { room, options, sessions } = discussionAtRound(4);
+  let now = 100;
+  const engine = createDiscussions({ ...options, previous: { rooms: [room] }, clock: () => now });
+  const member = room.members[1];
+  member.status = 'thinking';
+  member.job = { stage: 'observe', kind: 'followup', turnId: 'active', round: 4, operationId: 'running' };
+  const row = sessions.get(member.sessionId);
+  Object.assign(row, { state: 'active', latestTurn: { id: 'active', status: 'inProgress' }, runtime: { tokens: 234 } });
+  const read = async viewer => (await engine.action({ action: 'read', roomId: room.id }, viewer)).room.members[1].progress;
+  await engine.tick();
+  assert.equal((await read()).tokens, 234);
+  assert.equal(await read(room.members[0]), undefined);
+  assert.ok(!JSON.stringify(room).includes('quietSeconds'));
+  now += 31000;
+  assert.equal((await read()).stale, true);
+  await engine.tick();
+  assert.equal((await read()).quietSeconds, 31);
+  assert.equal((await read()).stale, false);
+  row.runtime.tokens++;
+  await engine.tick();
+  assert.equal((await read()).quietSeconds, 0);
+  member.job = { ...member.job, turnId: 'next' };
+  assert.equal(await read(), undefined);
+  await engine.close();
+});
+
 test('成员卡只认本轮发言，未点名的口头收尾保持开放，明确点名后继续讨论', async () => {
   const { room, engine, calls, finish } = discussionAtRound(4, [
     members[0], { ...members[1], role: 'participant' }, members[2]

@@ -298,6 +298,9 @@ progress::-webkit-progress-value { background: var(--blue); border-radius: 4px; 
 .member-card .ok, .member-card .info { background: transparent; }
 .member-card .ok::before { content: '✓ '; }
 .member-card .info::before { content: '● '; }
+.turn-progress { grid-column: 1 / -1; color: var(--sub); font-size: 11px; font-variant-numeric: tabular-nums;
+  line-height: 1.4; overflow-wrap: anywhere; }
+.turn-progress[data-quiet] { color: var(--gold); }
 .wide-minutes { font-size: 13px; }
 .wide-minutes > button { display: block; margin-top: 16px; width: 100%; color: var(--blue); background: var(--soft); }
 .wide-minutes h3 { font-size: 16px; }
@@ -1002,6 +1005,22 @@ function approvalCard(value, member, showName = true) {
   return card;
 }
 
+function updateProgress(line, member) {
+  const progress = member.progress;
+  line.hidden = !progress;
+  if (!progress) return;
+  const { tokens, tools, quietSeconds, stale } = progress;
+  const quiet = stale || quietSeconds >= 30;
+  const time = quietSeconds < 60 ? quietSeconds + '秒' : Math.floor(quietSeconds / 60) + '分' + quietSeconds % 60 + '秒';
+  const usage = tokens ? tokens.toLocaleString('zh-CN') + ' tk' : '';
+  const activity = stale ? '状态待核实' : quiet ? time + '未更新'
+    : tools ? tools + ' 次工具调用' : usage ? '' : '等待用量上报';
+  line.textContent = [usage, activity].filter(Boolean).join(' · ');
+  line.toggleAttribute('data-quiet', quiet);
+  line.title = (usage ? '本轮累计 ' + usage + (member.target === 'cage-claude' ? '（含缓存读写）' : '') : '本轮尚无用量数据')
+    + (stale ? '，暂时读不到最新状态' : '，已连续 ' + time + ' 未观察到新进展。用量可能分批上报。');
+}
+
 function renderMembers(value) {
   const list = node('div', undefined, 'member-list');
   for (const member of value.members) {
@@ -1029,6 +1048,12 @@ function renderMembers(value) {
     ].filter(Boolean).join(' · ')));
     card.title = name + ' · ' + roleNames[member.role] + ' · ' + identity.lastChild.textContent;
     card.append(avatar(name, member.target), identity, memberBadge(member));
+    if (member.status === 'thinking') {
+      const line = node('small', undefined, 'turn-progress');
+      line.dataset.member = member.id;
+      updateProgress(line, member);
+      card.append(line);
+    }
     if (member.turnApproval && member.turnApproval !== 'codex-auto') {
       const warning = node('span', codexWarningLabel(member.turnApproval), 'codex-approval-warning');
       warning.title = codexApprovalNotice(member.turnApproval);
@@ -1322,15 +1347,22 @@ function readingPosition(stream) {
 }
 
 function renderRoom(value, action) {
-  const key = JSON.stringify(value);
+  const key = JSON.stringify(value, (name, field) => name === 'progress' ? undefined : field);
   const sameRoom = room?.id === value?.id;
   const previousRound = room?.round;
-  if (!action && key === renderKey) return;
+  if (!action && key === renderKey) {
+    for (const line of $('details').querySelectorAll('.turn-progress')) {
+      const current = value?.members.find(member => member.id === line.dataset.member);
+      if (current) updateProgress(line, current);
+    }
+    room = value;
+    return;
+  }
   if (!sameRoom) reading = readingDefaults();
   const memberMenu = $('member-menu');
   if (memberMenu.matches(':popover-open')) {
     const permissions = data => {
-      const member = data?.members.find(item => item.id === menu.dataset.member);
+      const member = data?.members.find(item => item.id === memberMenu.dataset.member);
       return JSON.stringify([member?.question, member?.readGrants, member?.sidebar, member?.continuation, member?.backgroundBusy]);
     };
     const current = value?.members.find(member => member.id === memberMenu.dataset.member);

@@ -122,6 +122,33 @@ function publicRoom(room, viewer, full = false, approvalFor, agy) {
 
 export function createDiscussions({ previous, save, directory, config = {}, adapters, dispatch, cancelDispatch, sendSummary, keepNative = () => false, clock = Date.now }) {
   const rooms = Array.isArray(previous?.rooms) ? previous.rooms : [];
+  // 复用任务轮询。进度只供看板查看，不随讨论记录落盘或转发给成员。
+  const samples = new WeakMap();
+  function sample(member, job, runtime = {}, turnId = job.turnId) {
+    if (member.status !== 'thinking' || job.stage !== 'observe' || member.job !== job) return;
+    const previous = samples.get(job);
+    const prior = previous?.turnId === turnId ? previous : undefined;
+    const now = clock();
+    const tokens = Number.isSafeInteger(runtime.tokens) && runtime.tokens > 0 ? runtime.tokens : prior?.tokens;
+    const tools = runtime.toolCount;
+    const signal = JSON.stringify([tokens, tools, runtime.finishedTools, runtime.replyLength, runtime.activity]);
+    samples.set(job, { turnId, tokens, tools, signal, sampledAt: now, changedAt: prior?.signal === signal ? prior.changedAt : now });
+  }
+
+  function showProgress(room, projection) {
+    if (!['running', 'closing'].includes(room.state)) return;
+    const now = clock();
+    for (const member of projection.members) {
+      if (member.status !== 'thinking' || member.error) continue;
+      const job = room.members.find(row => row.id === member.id)?.job;
+      if (job?.stage !== 'observe') continue;
+      const current = samples.get(job);
+      if (!current) continue;
+      const { tokens, tools, sampledAt, changedAt } = current;
+      member.progress = { tokens, tools, quietSeconds: Math.floor((now - changedAt) / 1000),
+        stale: now - sampledAt > 15000 };
+    }
+  }
   for (const room of rooms) {
     for (const member of room.members) {
       if (member.continuation === 'pending') member.continuation = 'unknown';
@@ -505,7 +532,10 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       fail(member, turn.error, { ...job, reported: true });
     } else if (turn.done) {
       storeTurn(room, member, job, turn.text, turn.runtime);
-    } else if (job.persistedTurn === job.turnId) return;
+    } else {
+      sample(member, job, turn);
+      if (job.persistedTurn === job.turnId) return;
+    }
     job.persistedTurn = job.turnId;
     await persist();
   }
@@ -514,6 +544,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     const job = member.job;
     if (!job || active.has(member) || stopped) return;
     if (roomApproval(room, member)) {
+      samples.delete(job);
       if (job.approvalSince == null) {
         job.approvalSince = clock();
         await persist();
@@ -616,7 +647,12 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         return;
       }
       let session;
-      try { session = await adapter.status(member.sessionId); } catch { /* Repeated timeouts mark the member unanswered. */ }
+      // 桌面派单回执可能没有轮次编号。只为展示核对派单标记，不改派单和收录依据。
+      const tracking = job.stage === 'observe' && member.status === 'thinking';
+      const identify = tracking && member.target === 'win-codex' && !job.turnId && !samples.get(job)?.turnId;
+      try {
+        session = await adapter.status(member.sessionId, identify ? { progressOperation: job.opMarker ?? job.operationId } : undefined);
+      } catch { /* Repeated timeouts mark the member unanswered. */ }
       if (member.job !== job) return;
       if (!session || session.state === 'offline' || workspaceKey(member.target, session.workspacePath) !== workspaceKey(member.target, member.workspacePath)) {
         if ((job.offline = (job.offline ?? 0) + 1) >= 3) {
@@ -645,7 +681,15 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         await persist();
         return;
       }
-      if (liveStates.includes(session.state) && (!job.turnId || job.turnId === latest?.id)) return;
+      if (liveStates.includes(session.state) && (!job.turnId || job.turnId === latest?.id)) {
+        if (tracking && ['active', 'running'].includes(session.state) && !doneStates.includes(latestStatus)) {
+          const matched = job.turnId ?? session.progressTurnId ?? samples.get(job)?.turnId;
+          if (matched && matched === latest?.id && matched !== job.beforeTurnId) sample(member, job, session.runtime ?? {}, matched);
+          else sample(member, job, {}, null);
+        } else samples.delete(job);
+        return;
+      }
+      samples.delete(job);
       if (job.stage !== 'recover' && !latest?.id) {
         if ((job.missingAnswer = (job.missingAnswer ?? 0) + 1) >= 3) {
           fail(member, '已派发的回答尚未进入讨论框', job);
@@ -1110,6 +1154,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       const projection = room && publicRoom(room, viewer, body.full === true, roomApproval, adapters['win-antigravity']);
       if (!projection) throw Object.assign(new Error('讨论不存在或当前会话没有权限'), { status: 404 });
       if (body.action === 'read') {
+        if (!viewer) showProgress(room, projection);
         if (!viewer && (room.summary || room.hostNote)) {
           projection.tasks = discussionTasks(room.summary || room.hostNote, projection.members, { confirmedOnly: !room.summary });
         }

@@ -282,6 +282,7 @@ export class CageClaude {
     const state = pending ? 'waiting_approval' : active ? 'active' : 'idle';
     const notification = detailed && isTaskNotification(last);
     const latest = notification && state === 'idle' ? turns.findLast(turn => !isTaskNotification(turn)) : last;
+    const tools = Array.isArray(latest?.tools) ? latest.tools : [];
     return {
       target, sessionId: row.id, workspacePath: row.workspace,
       title: redact(String(row.custom_title || row.title || 'Claude Code')).slice(0, 200),
@@ -292,6 +293,11 @@ export class CageClaude {
       ...(notification && state === 'idle' && (last.status === 'failed' || /^\s*API Error:/i.test(last.text))
         && { backgroundIssue: last.text?.includes('EAI_AGAIN') ? 'dns' : 'failed' }),
       latestTurn: latest ? { id: latest.id, status: turnStatus(latest.status) } : null,
+      ...(detailed && state === 'active' && latest?.status === 'running' && { runtime: {
+        ...(Number.isSafeInteger(latest.tokens) && latest.tokens > 0 && { tokens: latest.tokens }),
+        toolCount: tools.length, finishedTools: tools.filter(tool => tool?.status !== 'called').length,
+        replyLength: latest.text?.length ?? 0
+      } }),
       ...(detailed && { canSend: row.bridge_ready === true && row.can_send !== false,
         ...(phase(latest) && { receipt: phase(latest) }) }),
       ...(pending && { approval: { tool: /^[a-z0-9._:-]{1,128}$/i.test(pending.tool ?? '') ? pending.tool : '工具',

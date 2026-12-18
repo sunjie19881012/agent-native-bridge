@@ -44,6 +44,8 @@ test('独立 Codex 连续两轮复用后台进程，按会话和轮次审批，�
   const row = { ...member, sessionId: 'member' };
   await assert.rejects(backend.begin({ ...row, workspacePath: 'D:\\other' }, '无效'), /项目/);
   const first = await backend.begin(row, '第一轮');
+  notify('thread/tokenUsage/updated', { tokenUsage: { total: { totalTokens: 450 } } });
+  assert.equal(backend.observe('member', first).tokens, 450);
   assert.equal(calls.find(c => c.method === 'thread/start').params.ephemeral, true);
   notify('item/commandExecution/requestApproval', { command: 'echo hello' }, 123);
   assert.equal(backend.pendingQuestion('member', { turnId: 'wrong', workspacePath: project }), undefined);
@@ -56,6 +58,10 @@ test('独立 Codex 连续两轮复用后台进程，按会话和轮次审批，�
   finish('第一轮回复');
   assert.equal(backend.observe('member', first).text, '第一轮回复');
   const second = await backend.begin({ ...row, thinking: 'xhigh' }, '第二轮');
+  notify('thread/tokenUsage/updated', { turnId: first, tokenUsage: { total: { totalTokens: 555 } } });
+  assert.equal(backend.observe('member', second).tokens, undefined);
+  notify('thread/tokenUsage/updated', { tokenUsage: { total: { totalTokens: 600 } } });
+  assert.equal(backend.observe('member', second).tokens, 150);
   assert.equal(calls.at(-1).params.effort, 'xhigh');
   notify('thread/settings/updated', { threadSettings: { effort: 'high', model: 'model-a' } });
   assert.equal(backend.observe('member', second).runtime.thinking, 'high');

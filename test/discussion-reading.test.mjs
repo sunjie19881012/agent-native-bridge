@@ -3,6 +3,26 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 
 const page = await readFile(new URL('../src/sidecar/discussion.html', import.meta.url), 'utf8');
+test('思考中显示实测用量，采样异常和暂未上报分别提示，结束后收起', () => {
+  const update = new Function(page.slice(page.indexOf('function updateProgress('), page.indexOf('function renderMembers('))
+    + '\nreturn updateProgress;')();
+  const line = { toggleAttribute(key, value) { this[key] = value; } };
+  const member = { target: 'cage-claude', progress: { quietSeconds: 4 } };
+  update(line, member);
+  assert.equal(line.textContent, '等待用量上报');
+  Object.assign(member.progress, { tokens: 1234, tools: 3 });
+  update(line, member);
+  assert.equal(line.textContent, '1,234 tk · 3 次工具调用');
+  member.progress.quietSeconds = 33;
+  update(line, member);
+  assert.match(line.textContent, /33秒未更新/);
+  member.progress.stale = true;
+  update(line, member);
+  assert.match(line.textContent, /状态待核实/);
+  update(line, {});
+  assert.equal(line.hidden, true);
+});
+
 test('房间按状态归类，旧讨论自动归档，待审批和回传异常优先于隐藏', () => {
   const group = new Function(page.slice(page.indexOf('function roomGroup('), page.indexOf('function inRoomScope('))
     + 'return roomGroup')();

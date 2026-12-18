@@ -121,7 +121,10 @@ export class AntigravityAcp {
       if (!row?.prompt || row.prompt.finished || !update) return;
       const chunk = ['agent_message_chunk', 'agent_thought_chunk'].includes(update.sessionUpdate)
         && update.content?.type === 'text' && Boolean(update.content.text?.trim());
-      if (chunk || executionUpdates.has(update.sessionUpdate)) this.started(row);
+      if (chunk || executionUpdates.has(update.sessionUpdate)) {
+        this.started(row);
+        row.runtime.activity = (row.runtime.activity ?? 0) + 1;
+      }
       if (update.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
         row.reply = (row.reply + update.content.text).slice(0, 128_000);
       }

@@ -140,9 +140,14 @@ export class DesktopCodex {
   async status(sessionId, options) {
     return this.withPipe(async client => {
       const historyTurnId = options?.historyTurnId;
-      const lookup = historyTurnId ? { ...options, turnLimit: 12, metadata: true } : options;
+      const lookup = historyTurnId ? { ...options, turnLimit: 12, metadata: true }
+        : options?.progressOperation ? { ...options, includeOutputs: true } : options;
       let { thread, turns, page } = await this.snapshot(client, sessionId, lookup);
       const status = withLatest(sessionView(this.target, thread, turns[0]), turns[0]);
+      if (options?.progressOperation && turns[0]?.items?.some(item => item?.type === 'functionCallOutput'
+          && nativeDispatchOperation(item, item.output?.text) === options.progressOperation)) {
+        status.progressTurnId = turns[0].id;
+      }
       if (!historyTurnId || status.latestTurn?.id === historyTurnId) return status;
       const seen = new Set();
       for (let scan = 0; scan < 6; scan++) {

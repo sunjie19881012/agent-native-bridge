@@ -76,7 +76,7 @@ async function cageRecallFixture(t) {
   const turns = [];
   const { make, directory } = await fixture(t, ({ method, body }) => {
     if (method === 'POST') turns.push({ id: body.request_id, prompt: body.text, status: 'running' });
-    return detail(session, { turns });
+    return detail(session, { turns, active: turns.at(-1)?.status === 'running' });
   });
   const adapter = make();
   const prompt = '回应 #18，评审新版';
@@ -87,7 +87,7 @@ async function cageRecallFixture(t) {
   const first = await queue.enqueue({ target, input: original, notice: { roomId } });
   const fail = () => Object.assign(turns.at(-1), { status: 'failed', text: 'API Error: DNS (EAI_AGAIN)' });
   fail();
-  const participant = { id: 'part', role: 'participant', name: '克小姐', target, sessionId: session, workspacePath: workspace,
+  const participant = { id: 'part', role: 'participant', name: '克小姐', target, sessionId: session, workspacePath: workspace, status: 'thinking',
     job: { kind: 'followup', role: 'participant', stage: 'observe', round: 6, through: 18, mentions: [18],
       operationId: original.operationId, opMarker: original.operationId, turnId: first.turnId, prompt } };
   let saved = { rooms: [{ id: roomId, title: '评审', state: 'running', phase: 'discussion', round: 6, maxRounds: 10,
@@ -101,6 +101,29 @@ async function cageRecallFixture(t) {
   return { start, turns, first, original, roomId, fail, member: () => saved.rooms[0].members[1],
     answers: () => saved.rooms[0].messages.filter(row => row.author === 'part').map(row => [row.round, row.content]) };
 }
+
+test('Cage 只展示当前派单上报的用量和工具数量，审批、完成时停止展示', async t => {
+  const { start, turns, roomId } = await cageRecallFixture(t);
+  const engine = start();
+  const read = async () => (await engine.action({ action: 'read', roomId })).room.members[1];
+  Object.assign(turns[0], { status: 'running', text: '', tokens: 378, tools: [{ status: 'called', detail: 'private' }] });
+  await engine.tick();
+  const first = await read();
+  assert.equal(first.progress.tokens, 378);
+  assert.equal(first.progress.tools, 1);
+  assert.ok(!JSON.stringify(first).includes('private'));
+  turns[0].approval = { tool: 'Shell' };
+  await engine.tick();
+  assert.equal((await read()).progress, undefined);
+  delete turns[0].approval;
+  turns[0].tokens = 1987;
+  await engine.tick();
+  assert.equal((await read()).progress.tokens, 1987);
+  Object.assign(turns[0], { status: 'completed', text: '完成' });
+  await engine.tick();
+  assert.equal((await read()).progress, undefined);
+  await engine.close();
+});
 
 test('Cage 讨论召回已失败的派发，用新编号发送原问题，重启和重复点击不重复投递', async t => {
   const { start, turns, first, original, roomId, fail, member, answers } = await cageRecallFixture(t);
@@ -123,6 +146,7 @@ test('Cage 讨论召回已失败的派发，用新编号发送原问题，重启
   await engine.tick();
   assert.equal(member().status, 'unanswered');
   assert.match(member().error, /DNS/);
+  assert.equal((await engine.action({ action: 'read', roomId })).room.members[1].progress, undefined);
   assert.equal(turns.length, 2);
   const manual = { action: 'recall', roomId, memberId: 'part' };
   await engine.action(manual);
