@@ -1217,10 +1217,43 @@
   }
 
   // The standalone dashboard's last initiator is a filter, not a live session.
-  function isOwnSession(row) {
+  function panelSource() {
+    if (desktopMode) return desktopSource;
     const host = hostConversation();
-    if (host) return row.target === 'win-antigravity' && row.sessionId === host;
-    return matchesPanelSource(row, desktopSource ?? { target: 'cage-claude', sessionId: cageConversation });
+    if (host) return { target: 'win-antigravity', sessionId: host };
+    return cageConversation ? { target: 'cage-claude', sessionId: cageConversation } : null;
+  }
+
+  function isOwnSession(row) {
+    return matchesPanelSource(row, panelSource());
+  }
+
+  function renderSourceBanner(main) {
+    const banner = byId('desktop-source');
+    const source = panelSource();
+    banner.replaceChildren();
+    banner.hidden = !source && !desktopMode;
+    banner.title = source?.sessionId || '';
+    if (!source) {
+      if (desktopMode) banner.append(el('span', '', nativePanel
+        ? 'Codex 未提供线程 ID，当前仅可查看' : '尚未关联来源会话，暂不能派单'));
+      return;
+    }
+    const info = state.targets[source.target];
+    const owner = info && mergedSessions(info).get(source.sessionId);
+    const prefix = !desktopMode ? '当前会话' : embeddedDsh ? '当前 DSH 对话' : nativePanel ? '当前 Codex 对话' : '固定 Codex 对话';
+    const label = (source.target.startsWith('101-') ? '101 · ' : '') + prefix + ' · ' + (owner?.title || source.sessionId);
+    const copy = button('复制 ID', () => {
+      if (!isOwnSession(source)) return feedback('当前会话已切换，请重新复制');
+      return copyText(source.sessionId, '已复制会话 ID');
+    });
+    copy.title = '复制会话 ID · ' + source.sessionId;
+    banner.append(el('span', '', label), copy);
+    if ((desktopMode || cageConversation) && main?.dispatchId && main.target !== 'discussion-moderator' && !isOwnSession(main)) {
+      const contact = button('联系主会话', () => openMessage(main, true));
+      contact.title = '发给 ' + mainSessionLabel(main);
+      banner.append(contact);
+    }
   }
 
   function ownSessionBadge() {
@@ -1666,29 +1699,7 @@
     const previousTarget = shownTarget;
     root.replaceChildren();
     const currentId = currentConversation();
-    if (desktopMode) {
-      const banner = byId('desktop-source');
-      const info = state.targets[desktopSource?.target];
-      const owner = info && desktopSource && mergedSessions(info).get(desktopSource.sessionId);
-      banner.hidden = false;
-      banner.textContent = desktopSource
-        ? (desktopSource.target.startsWith('101-') ? '101 · ' : '')
-          + (embeddedDsh ? '当前 DSH 对话' : nativePanel ? '当前 Codex 对话' : '固定 Codex 对话') + ' · ' + (owner?.title || desktopSource.sessionId)
-        : nativePanel ? 'Codex 未提供线程 ID，当前仅可查看' : '尚未关联来源会话，暂不能派单';
-      banner.title = currentId;
-    }
-    const main = prefs.sessions?.[currentId]?.mainSession;
-    if (desktopMode || cageConversation !== undefined) {
-      const banner = byId('desktop-source');
-      if (!desktopMode) banner.hidden = true;
-      if (main?.dispatchId && main.target !== 'discussion-moderator' && messageOwner()?.key && !isOwnSession(main)) {
-        const label = desktopMode ? banner.textContent : '主会话 · ' + mainSessionLabel(main);
-        const contact = button('联系主会话', () => openMessage(main, true));
-        contact.title = '发给 ' + mainSessionLabel(main);
-        banner.replaceChildren(el('span', '', label), contact);
-        banner.hidden = false;
-      }
-    }
+    renderSourceBanner(prefs.sessions?.[currentId]?.mainSession);
     const { pairedVisibleCount, outsideApprovalCount, otherPairedApprovalCount, effectiveOnlyCurrent } =
       conversationScope(state, currentId);
     const scopeButton = byId('current-only');

@@ -1029,6 +1029,7 @@ test('ListConversations 只读查询仅保留运行中的对话，脱敏，并�
 
 function cardFixture(state = {}) {
   const html = readFileSync(new URL('../src/sidecar/ui.html', import.meta.url), 'utf8');
+  const controls = readFileSync(new URL('../src/sidecar/interface.js', import.meta.url), 'utf8');
   const code = html.slice(html.indexOf('  function discussionFromSession('), html.indexOf('  function sessionDrawer('));
   const labelsCode = html.slice(html.indexOf('  const labels ='), html.indexOf('  const byId ='));
   const el = (tag, className, text) => ({
@@ -1037,8 +1038,9 @@ function cardFixture(state = {}) {
   let current = 'antigravity:chat_a';
   const { card, groupSessions } = new Function('el', 'currentConversation', 'button', 'createOption', 'summaries',
     'drawers', 'draftPairs', 'hostConversation', 'state', 'dashboardMode', 'desktopMode', 'desktopSource',
-    labelsCode + code + '\nreturn { card, groupSessions };')(
-    el, () => current, () => el('button'), () => el('option'), new Map(), new Set(), new Map(), () => current, state, () => false, true, null
+    controls + '\n' + labelsCode + code + '\nreturn { card, groupSessions };')(
+    el, () => current, () => el('button'), () => el('option'), new Map(), new Set(), new Map(),
+    () => current.slice('antigravity:'.length), state, () => false, false, null
   );
   return { html, card, groupSessions, current: () => current, switchConversation: id => { current = 'antigravity:' + id; } };
 }
@@ -1463,10 +1465,12 @@ test('六端仅禁用当前会话，其他端同 ID 会话仍可选，分组、�
     const cage = client === 'cage-claude';
     const row = panelRow(client, threadId);
     for (const grouped of [false, true]) {
+      const copied = [];
       const f = await panelFixture({ prefs: { sessions: {} }, targets: {
         [client]: agy ? panelTarget([], [row]) : panelTarget([row]),
         [other]: panelTarget([panelRow(other, threadId)])
       } }, agy ? threadId : '', {
+        clipboard: { writeText: async text => copied.push(text) },
         grouped, parent, webView: cage, dashboardToken: cage || dsh ? 'test' : '',
         locationSearch: dsh ? '?embed=' + (remote ? '101-dsh' : 'dsh') : '',
         native: client.endsWith('codex') && { target: client, threadId }
@@ -1477,6 +1481,13 @@ test('六端仅禁用当前会话，其他端同 ID 会话仍可选，分组、�
       if (dsh) f.events.message({ source: parent, origin: remote ? 'http://127.0.0.1:3081' : 'dsh-app://app',
         data: { kind: 'dsh-conversation', sessionId: threadId } });
       if (cage) f.hostMessage({ kind: 'cage-wsl-conversation', sessionId: threadId.toUpperCase() });
+      const banner = f.get('desktop-source');
+      assert.equal(banner.hidden, false);
+      const beforeCopy = f.requests.length;
+      await banner.children.find(n => n.textContent === '复制 ID').events.click();
+      assert.deepEqual(copied, [threadId]);
+      assert.equal(f.get('feedback').textContent, '已复制会话 ID');
+      assert.equal(f.requests.length, beforeCopy);
       const rows = descendants(f.get('targets'));
       const own = rows.filter(n => n.attributes?.['aria-current'] === 'true');
       assert.equal(own.length, 1, client);
@@ -1490,6 +1501,28 @@ test('六端仅禁用当前会话，其他端同 ID 会话仍可选，分组、�
       assert.equal(f.requests.some(([path]) => path.startsWith('/api/summary')), false);
     }
   }
+});
+
+test('复制只认宿主当前 ID，切换后旧按钮失效，清空后不回退到最近派单来源', async () => {
+  const copied = [];
+  const sessionId = randomUUID();
+  const f = await panelFixture({ mode: 'standalone', currentInitiator: panelRow('win-codex', randomUUID()),
+    targets: {}, prefs: { sessions: {} } }, '', { webView: true, dashboardToken: 'test',
+    clipboard: { writeText: async text => copied.push(text) } });
+  const banner = f.get('desktop-source');
+  const copy = () => banner.children.find(n => n.textContent === '复制 ID');
+  const select = sessionId => f.hostMessage({ kind: 'cage-wsl-conversation', sessionId });
+  assert.equal(copy(), undefined);
+  select(randomUUID());
+  const old = copy();
+  select(sessionId);
+  await old.events.click();
+  assert.deepEqual(copied, []);
+  await copy().events.click();
+  assert.deepEqual(copied, [sessionId]);
+  select(null);
+  assert.equal(banner.hidden, true);
+  assert.equal(copy(), undefined);
 });
 
 test('独立看板最近派单来源仍可打开，切换到同一 Cage 会话立即关闭阅读面板', async () => {
