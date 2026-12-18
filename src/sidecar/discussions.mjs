@@ -213,39 +213,41 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       ...(existing && { existing, sessionId }), status: 'waiting', seen: 0 };
   }
 
-  function append(room, author, content, attachments = [], { event = true, round = room.round, kind, confirmation,
+  function append(room, author, content, attachments = [], { event = true, round = room.round, kind, confirmation, mentions,
     role = room.members.find(member => member.id === author)?.role } = {}) {
     const to = mentionedMembers(content, room.members.filter(member => !member.joining), author);
     const message = { id: randomUUID(), at: clock(), author, role, content, attachments, to, round, kind, sequence: ++room.sequence };
     room.messages.push(message);
     touch(room);
-    if (confirmation) {
-      // 确认计入本轮发言，只通知主持人，不再触发其他成员旁听。
-      message.confirmation = true;
-      const moderator = host(room);
-      if (room.state === 'running' && author !== moderator.id) moderator.trigger = true;
-      return message;
-    }
+    if (confirmation) message.confirmation = true;
     if (event && room.state === 'running') {
-      const hostId = host(room).id;
+      const moderator = host(room);
+      // 按本次实际收到的点名编号收齐答复。主持人中途发言不覆盖已派发的问题。
+      const questions = mentions?.length ? room.messages.filter(row => row.author === moderator.id
+        && mentions.includes(row.sequence) && row.to.includes(author)) : [];
+      const collected = questions.some(row => room.members.every(member =>
+        !row.to.includes(member.id) || member.seen >= row.sequence));
+      if (confirmation) {
+        if (author !== moderator.id && (!questions.length || collected)) moderator.trigger = true;
+        return message;
+      }
       for (const id of to) {
         const member = room.members.find(row => row.id === id);
         if (member.lostJob) {
-          if (author === 'owner' || author === hostId) recall(member);
+          if (author === 'owner' || author === moderator.id) recall(member);
           continue;
         }
         // Explicit mentions bypass observer batching. tick waits for round one and any in-flight reply.
         if (member.sessionId) member.trigger = true;
       }
-      const repliesToHost = room.lastHostMessage > 0
-        && room.messages.find(row => row.sequence === room.lastHostMessage)?.to.includes(author);
-      if (room.round > 1 && (author === 'owner' || to.includes(hostId) || repliesToHost
-          || room.sequence - room.eventSequence >= 3)) observers(room, author);
+      if (room.round > 1 && (author === 'owner' || to.includes(moderator.id)
+          || (!questions.length && room.sequence - room.eventSequence >= 3))) observers(room, author);
+      else if (collected) {
+        room.eventSequence = room.sequence;
+        moderator.trigger = true;
+      }
     }
-    if (author === host(room).id && role === 'host') {
-      room.lastHostMessage = message.sequence;
-      if (room.round > 1 && content) room.hostNote = content;
-    }
+    if (!confirmation && author === host(room).id && role === 'host' && room.round > 1 && content) room.hostNote = content;
     return message;
   }
 
@@ -308,7 +310,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
   function storeTurn(room, member, job, text, runtime) {
     // 旧任务没有保存点名编号，只核对该次投递范围，执行中收到的新点名留到下次。
     const noComment = ['[无需补充]', '无补充', '无需补充'].includes(text.trim());
-    if (noComment && job.kind === 'followup' && !job.mentions) {
+    if (job.kind === 'followup' && !job.mentions) {
       job.mentions = discussionUpdates(room, member, job.through).filter(row => row.to.includes(member.id)).map(row => row.sequence);
     }
     member.job = null;
@@ -357,7 +359,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     if (noComment && (job.kind === 'followup' || job.mentions?.length)) {
       if (job.mentions?.length && room.messages.length < room.maxMessages) {
         append(room, member.id, '无补充（回应 #' + job.mentions.join('、#') + '）', [],
-          { round: job.round, role: job.role, confirmation: true });
+          { round: job.round, role: job.role, confirmation: true, mentions: job.mentions });
       }
       return;
     }
@@ -367,7 +369,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       return;
     }
     if (room.messages.length < room.maxMessages) {
-      append(room, member.id, text, [], { round: job.round, role: job.role });
+      append(room, member.id, text, [], { round: job.round, role: job.role, mentions: job.mentions });
       if (room.state === 'running' && (job.kind === 'join' || job.role === 'host' && member !== host(room))) {
         host(room).trigger = true;
       }
@@ -1010,7 +1012,6 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     room.maxRounds = maxRounds;
     room.maxMessages = maxMessages;
     if (transfer) {
-      room.lastHostMessage = 0;
       delete previous.handoff;
       if (['ready-review', 'background', 'handoff'].includes(previous.lostJob?.kind)) {
         previous.lostJob = null;

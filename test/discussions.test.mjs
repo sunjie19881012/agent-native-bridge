@@ -1022,6 +1022,60 @@ test('没写摘要也照常派发，超长问题和忙时连续点名可逐条�
   assert.doesNotMatch(await readFile(first, 'utf8'), /第二项|第三项/);
 });
 
+test('同一条点名的两位成员先后答复，主持人中途发言、服务重启都不会丢掉最后一条回复', async () => {
+  const { room, engine, calls, finish, options } = discussionAtRound(8, [
+    { ...members[1], role: 'host' }, { target: 'win-antigravity', name: '吉米尼', role: 'participant', workspacePath: local },
+    { ...members[0], role: 'participant' }
+  ]);
+  const [host, gemini, claude] = room.members;
+  room.sequence = room.eventSequence = 25;
+  const post = message => engine.action({ action: 'post', roomId: room.id, message }, host);
+  await post('@吉米尼 @克小姐 请分别复审');
+  await engine.tick();
+  assert.deepEqual(claude.job.mentions, [26]);
+  finish(gemini.target, '第一份复审意见');
+  await engine.tick();
+  await engine.tick();
+  assert.equal(calls.length, 2);
+  await post('等克小姐反馈后再汇总');
+  delete claude.job.mentions; // 旧版在途任务
+  const restored = createDiscussions({ ...options, previous: structuredClone({ rooms: [room] }) });
+  finish(claude.target, '第二份复审意见');
+  await restored.tick();
+  assert.equal((await restored.action({ action: 'read', roomId: room.id })).room.waitingForInput, false);
+  await restored.tick();
+  assert.deepEqual(calls.map(call => call.target), [gemini.target, claude.target, host.target]);
+  assert.match(calls[2].prompt, /第一份复审意见/);
+  assert.match(calls[2].prompt, /第二份复审意见/);
+  finish(host.target, '汇总完毕');
+  await restored.tick();
+  await restored.tick();
+  assert.equal(calls.length, 3);
+  await restored.close();
+});
+
+test('等同批确认时仍能响应老板，迟到的无补充只通知主持人一次', async () => {
+  const { room, engine, calls, finish } = discussionAtRound(8, [members[0], { ...members[1], role: 'participant' }, members[2]]);
+  const [host, one, two] = room.members;
+  await engine.action({ action: 'post', roomId: room.id, message: '@All 请确认' }, host);
+  await engine.tick();
+  finish(one.target, '无补充');
+  await engine.tick();
+  await engine.tick();
+  assert.equal(calls.length, 2);
+  await engine.action({ action: 'post', roomId: room.id, message: '@克小姐 先报进度' });
+  await engine.tick();
+  assert.match(calls[2].prompt, /先报进度/);
+  finish(two.target, '无补充');
+  await engine.tick();
+  finish(host.target, '收到');
+  await engine.tick();
+  await engine.tick();
+  assert.equal(calls.length, 4);
+  assert.match(calls[3].prompt, /小深\n无补充/);
+  await engine.close();
+});
+
 test('第 5 轮主持人点名主力立即触发下一轮，答复回到主持人，未点名的参与方不被唤醒', async () => {
   const { room, engine, calls, finish, adapters } = discussionAtRound(5);
   const [host, lead] = room.members;
