@@ -784,7 +784,7 @@
     }
   }
 
-  async function refresh(reason) {
+  async function refresh(reason = 'action') {
     try {
       const next = await request('/api/refresh?reason=' + reason, {});
       update(next);
@@ -1670,18 +1670,23 @@
         }
         quota.append(placeholder);
       }
-      for (const [period, { remainingPercent, resetsAt }] of periods) {
+      for (const [period, { remainingPercent, resetsAt, stale, observedAt }] of periods) {
         if (!Number.isFinite(remainingPercent)) continue;
         const label = names[id] + ' ' + period + ' ' + Math.round(remainingPercent) + '%';
         const reset = Number.isFinite(resetsAt) ? countdown(resetsAt < 1e12 ? resetsAt * 1000 : resetsAt, now) : '';
+        const sampled = id === 'cage-claude' && stale && Number.isFinite(Date.parse(observedAt))
+          ? '上次 ' + new Date(observedAt).toLocaleString('zh-CN', {
+            month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false
+          }) : '';
+        const detail = (reset ? ' · ' + reset + '重置' : '') + (sampled ? ' · ' + sampled : '');
         const item = el('span', 'quota-pill quota-ring' + (remainingPercent < 15 ? ' low' : ''));
         item.setAttribute('data-percent', Math.round(remainingPercent) + '%');
         item.setAttribute('data-client', id);
-        item.setAttribute('aria-label', label + (reset ? ' · ' + reset + '重置' : ''));
+        item.setAttribute('aria-label', label + detail);
         item.append(el('span', 'quota-label', names[id] + ' ' + period));
-        if (reset) item.append(el('span', 'quota-reset', reset + '重置'));
+        if (sampled || reset) item.append(el('span', 'quota-reset', sampled || reset + '重置'));
         item.style.setProperty('--fill', remainingPercent + '%');
-        item.title = label + ' 剩余' + (reset ? ' · ' + reset + '重置' : '') + (reason ? ' · ' + reason : '');
+        item.title = label + ' 剩余' + detail + (reason ? ' · ' + reason : '');
         quota.append(item);
       }
     }

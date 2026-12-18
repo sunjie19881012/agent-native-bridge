@@ -826,6 +826,77 @@ test('Sidecar 只探测配置的 DSH 端，丢弃未配置目标的残留快照�
   assert.ok(f.files.get('state.json').targets[configuredDsh].sessions[0].tracking);
 });
 
+test('Claude 额度自动查询间隔 310 秒，手动刷新立即查并等待读数，保留未重置的上次读数', async t => {
+  const cage = 'cage-claude';
+  let polls = 0;
+  let value;
+  const f = await fixture(t, {}, cage, { adapterMethods: { [cage]: {
+    async rateLimits() {
+      polls++;
+      if (value instanceof Error) throw value;
+      return value;
+    },
+    heartbeat: async () => ({ sessions: [], catalog: [] })
+  } } });
+  const get = async () => (await f.request('GET', '/api/state')).body.targets[cage];
+  const refresh = async () => (await f.request('POST', '/api/refresh?reason=manual', {})).body.targets[cage];
+  const at = new Date(f.now() - 20 * 60000).toISOString();
+  value = { observedAt: at, rateLimits: {
+    primary: { usedPercent: 28, windowDurationMins: 300, resetsAt: f.now() / 1000 + 350 },
+    secondary: { usedPercent: 46, windowDurationMins: 10080, resetsAt: f.now() + 86400000 }
+  } };
+  const first = await refresh();
+  assert.equal(first.rateLimits.windows['5h'].remainingPercent, 72);
+  assert.equal(first.rateLimits.windows['5h'].stale, true);
+  assert.equal(first.rateLimits.windows['5h'].observedAt, at);
+  f.tick(309999);
+  await get();
+  await f.request('POST', '/api/refresh?reason=action', {});
+  assert.equal(polls, 1);
+  f.tick(1);
+  await get();
+  assert.equal(polls, 2);
+  value = null;
+  const empty = await refresh();
+  assert.equal(empty.rateLimits.windows['5h'].remainingPercent, 72);
+  assert.equal(empty.quotaError, 'Cage 未提供额度');
+  f.tick(40000);
+  value = new Error('timeout');
+  const failed = await refresh();
+  assert.equal(failed.rateLimits.windows['5h'], undefined);
+  assert.equal(failed.rateLimits.windows['7d'].remainingPercent, 54);
+  assert.equal(failed.rateLimits.windows['7d'].stale, true);
+  value = { observedAt: new Date(f.now()).toISOString(), rateLimits: {
+    primary: { usedPercent: 1, windowDurationMins: 300, resetsAt: f.now() / 1000 + 18000 }
+  } };
+  const current = await refresh();
+  assert.equal(current.rateLimits.windows['5h'].remainingPercent, 99);
+  assert.ok(!current.rateLimits.windows['5h'].stale);
+  assert.equal(current.quotaError, null);
+  assert.equal(polls, 5);
+  value = new BridgeError('CAGE_FORBIDDEN', 'denied');
+  assert.equal((await refresh()).rateLimits, null);
+});
+
+test('Claude 额度查询未完成时看板照常读取，手动刷新等待同一次查询', async t => {
+  const cage = 'cage-claude';
+  const pending = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  let polls = 0;
+  const f = await fixture(t, {}, cage, { adapterMethods: { [cage]: {
+    rateLimits() { polls++; return pending.promise; },
+    async heartbeat() { started.resolve(); return { sessions: [], catalog: [] }; }
+  } } });
+  const get = async () => (await f.request('GET', '/api/state')).body.targets[cage];
+  assert.equal((await get()).quotaError, '正在读取 Cage 额度');
+  const manual = f.request('POST', '/api/refresh?reason=manual', {});
+  await started.promise;
+  assert.equal((await get()).rateLimits, null);
+  pending.resolve({ rateLimits: { primary: { usedPercent: 26, windowDurationMins: 300 } } });
+  assert.equal((await manual).body.targets[cage].rateLimits.windows['5h'].remainingPercent, 74);
+  assert.equal(polls, 1);
+});
+
 test('Sidecar 对 Cage 显示待解锁、放行空会话新建并传递上次审批状态', async t => {
   const cage = 'cage-claude';
   const samples = [];
@@ -2119,6 +2190,19 @@ test('顶栏跟随目标显示有效 Codex 窗口和重置时间，DSH 按余额
   f.update({ ...snapshot, targets: { [codex]: panelTarget([]), [dsh]: panelTarget([]) } });
   select(codex);
   assert.deepEqual(quota().map(node => node.textContent), ['Codex —']);
+});
+
+test('Claude 上次读数直接标出采样时间，悬停仍能查看重置时间', async () => {
+  const now = Date.now();
+  const panel = await panelFixture({ prefs: { sessions: {} }, targets: {
+    'cage-claude': { ...panelTarget([]), rateLimits: { windows: {
+      '5h': { remainingPercent: 72, resetsAt: now + 20 * 60000, stale: true, observedAt: new Date(now - 25 * 60000).toISOString() }
+    } } }
+  } }, '', { now: () => now });
+  const item = panel.get('usage').children[0];
+  assert.equal(item.attributes['data-percent'], '72%');
+  assert.match(item.children[1].textContent, /上次.*\d+:\d+/);
+  assert.match(item.title, /重置.*上次/);
 });
 
 test('额度为空时 Claude 和 AGY 格保留独立的悬停原因', async () => {

@@ -34,6 +34,7 @@ import { dashboardUrlFor, defaultDashboardPort, runtimeName, runtimeUrl, validPo
 import { applySamples, initialSnapshot, latestQuota, originTrackingMs, quotaSummary, recordDispatch, returnRoutes, watchIds } from './snapshot.mjs';
 
 const activeConversationMs = 10 * 60_000;
+const cageQuotaPeriodMs = 310_000;
 const matchingRetryMs = 2 * 60_000;
 const originReservationMs = 120_000;
 const historicalCageQuotaNotice = '上次回推因 Cage 限额未发出，请在执行会话查看';
@@ -202,28 +203,38 @@ export async function startSidecar({
       .finally(() => { agyQuotaInFlight = undefined; });
   }
 
-  function refreshCageQuota(now) {
-    if (!cage?.rateLimits || closing || cageQuotaInFlight || now - cageQuotaCheckedAt < quotaPeriodMs) return;
+  function refreshCageQuota(now, force = false) {
+    if (!cage?.rateLimits || closing) return;
+    if (cageQuotaInFlight) return cageQuotaInFlight;
+    if (!force && now - cageQuotaCheckedAt < cageQuotaPeriodMs) return;
     cageQuotaCheckedAt = now;
     cageQuotaInFlight = Promise.resolve().then(() => cage.rateLimits()).then(value => {
-      cageQuota = quotaSummary(value, new Date(now).toISOString());
-      cageQuotaError = cageQuota ? null : 'Cage 未提供额度';
+      const next = quotaSummary(value, new Date(now).toISOString());
+      if (next) cageQuota = next;
+      cageQuotaError = next ? null : 'Cage 未提供额度';
     }).catch(error => {
+      if (['CAGE_LOCKED', 'CAGE_AUTH_FAILED', 'CAGE_FORBIDDEN'].includes(error.code)) cageQuota = null;
       cageQuotaError = error.nativeCode === 'CLI_TIMEOUT' ? 'Cage 读取超时' : error.code === 'CAGE_LOCKED' ? 'Cage 尚未解锁'
         : error.code === 'CAGE_AUTH_FAILED' || error.code === 'CAGE_FORBIDDEN' ? 'Cage 额度凭据无权访问' : 'Cage 额度查询失败';
     }).finally(() => { cageQuotaInFlight = undefined; });
+    return cageQuotaInFlight;
   }
 
   function cageQuotaView(now) {
     const entries = Object.entries(cageQuota?.windows ?? {});
-    const windows = Object.fromEntries(entries.filter(([, window]) => {
-      const sampled = Date.parse(window.observedAt ?? cageQuota.sampledAt);
+    const windows = {};
+    for (const [period, window] of entries) {
+      const observedAt = window.observedAt ?? cageQuota.sampledAt;
+      const sampled = Date.parse(observedAt);
       const reset = window.resetsAt && (window.resetsAt < 1e12 ? window.resetsAt * 1000 : window.resetsAt);
-      return sampled <= now && now - sampled <= 15 * 60_000 && (!reset || reset > now);
-    }));
-    return { rateLimits: Object.keys(windows).length ? { ...cageQuota, windows } : null,
-      quotaError: cageQuotaError ?? (Object.keys(windows).length < entries.length ? 'Cage 额度快照已过期'
-        : cageQuotaInFlight && !entries.length ? '正在读取 Cage 额度' : !entries.length ? 'Cage 未提供额度' : null) };
+      if (!Number.isFinite(sampled) || sampled > now || (reset && reset <= now)) continue;
+      const old = now - sampled > 15 * 60_000;
+      if (old && !reset) continue;
+      windows[period] = old || cageQuotaError ? { ...window, stale: true, observedAt } : window;
+    }
+    const rateLimits = Object.keys(windows).length ? { ...cageQuota, windows } : null;
+    return { rateLimits, quotaError: cageQuotaError ?? (rateLimits ? null : cageQuotaInFlight
+      ? '正在读取 Cage 额度' : entries.length ? 'Cage 额度快照已过期' : 'Cage 未提供额度') };
   }
 
   function save(name, value) {
@@ -1394,9 +1405,13 @@ export async function startSidecar({
           uiConversationId, answer, relayed, fromDashboard);
       }
       if (url.pathname === '/api/refresh') {
-        const reason = url.searchParams.get('reason') === 'focus' ? 'focus' : 'manual';
+        const requested = url.searchParams.get('reason');
+        const reason = requested === 'focus' ? 'focus' : 'manual';
         refreshDshUsage(reason === 'manual');
-        const result = await heartbeat.refresh(reason);
+        const [result] = await Promise.all([
+          heartbeat.refresh(reason),
+          requested === 'manual' ? refreshCageQuota(clock(), true) : undefined
+        ]);
         if (cage && reason === 'manual') {
           const { events } = await recoverCageReturns();
           autoRead.offer(events, true);
