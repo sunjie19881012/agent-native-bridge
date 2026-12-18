@@ -2192,6 +2192,60 @@ test('顶栏跟随目标显示有效 Codex 窗口和重置时间，DSH 按余额
   assert.deepEqual(quota().map(node => node.textContent), ['Codex —']);
 });
 
+test('全部会话按周期合并同账号 Codex 额度，显示最新读数来源，单端仍显示各自读数', async () => {
+  const now = Date.now();
+  const at = seconds => new Date(now - seconds * 1000).toISOString();
+  const snapshot = { prefs: { sessions: {} }, targets: {
+    'win-codex': { ...panelTarget([]), rateLimits: { sampledAt: at(60), windows: {
+      '5h': { remainingPercent: 76, resetsAt: now / 1000 + 3600 },
+      '7d': { remainingPercent: 55, resetsAt: now + 86400000 }
+    } } },
+    '101-codex': { ...panelTarget([]), rateLimits: { sampledAt: at(10), windows: {
+      '5h': { remainingPercent: 78, observedAt: at(120) },
+      '7d': { remainingPercent: 54, resetsAt: now / 1000 + 86400 }
+    } } }
+  } };
+  const f = await panelFixture(snapshot, '', { now: () => now });
+  const cards = () => f.get('usage').children;
+  const select = name => f.get('target-tabs').children.find(node => node.textContent === name).events.click();
+  assert.deepEqual(cards().map(node => node.attributes['data-percent']), ['76%', '54%']);
+  assert.match(cards()[0].title, /Codex 5h.*重置.*本机.*\d+:\d+/);
+  assert.match(cards()[1].title, /Codex 7d.*重置.*101.*\d+:\d+/);
+  select('101-codex');
+  assert.deepEqual(cards().map(node => node.attributes['data-percent']), ['78%', '54%']);
+  assert.equal(cards()[1].children[0].textContent, '101 7d');
+  select('win-codex');
+  assert.deepEqual(cards().map(node => node.attributes['data-percent']), ['76%', '55%']);
+});
+
+test('会话看板两端额度互补，跳过已重置的读数，同一时间优先本机，均缺失只显示一格', async () => {
+  const now = Date.now();
+  const sample = (remainingPercent, resetsAt) => ({ ...panelTarget([]), rateLimits: {
+    sampledAt: new Date(now).toISOString(), windows: { '7d': { remainingPercent, resetsAt } }
+  } });
+  const snapshot = (local, remote) => ({ prefs: { sessions: {} }, targets: {
+    'cage-claude': panelTarget([]), 'win-codex': local, '101-codex': remote, 'win-antigravity': panelTarget([])
+  } });
+  const local = sample(53);
+  const remote = sample(54);
+  const f = await panelFixture(snapshot(local, remote), '', { grouped: false, now: () => now });
+  const cards = () => f.get('usage').children;
+  assert.equal(cards().length, 3);
+  assert.match(cards()[1].title, /Codex 7d 53%.*本机/);
+  f.update(snapshot({ ...local, reachable: false }, remote));
+  assert.match(cards()[1].title, /Codex 7d 54%.*101/);
+  f.update(snapshot({ ...local, reachable: false }, panelTarget([])));
+  assert.match(cards()[1].title, /本机离线缓存/);
+  f.update(snapshot(sample(53, now / 1000), remote));
+  assert.match(cards()[1].title, /Codex 7d 54%.*101/);
+  f.update(snapshot(panelTarget([]), remote));
+  assert.match(cards()[1].title, /Codex 7d 54%.*101/);
+  f.update(snapshot(local, panelTarget([])));
+  assert.match(cards()[1].title, /Codex 7d 53%.*本机/);
+  f.update(snapshot(panelTarget([]), panelTarget([])));
+  assert.deepEqual(cards().map(node => node.textContent), ['Claude —', 'Codex —', 'AGY —']);
+});
+
 test('Claude 上次读数直接标出采样时间，悬停仍能查看重置时间', async () => {
   const now = Date.now();
   const panel = await panelFixture({ prefs: { sessions: {} }, targets: {

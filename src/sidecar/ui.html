@@ -1627,6 +1627,36 @@
     return '约 ' + text + ' 后';
   }
 
+  function quotaResetMs(value) {
+    return Number.isFinite(value) ? (value < 1e12 ? value * 1000 : value) : null;
+  }
+
+  // 本机和 101 共用 Codex 账号。只合并总览，各端的原始读数留给单端视图。
+  function sharedCodexPeriods(now) {
+    const periods = [];
+    for (const period of ['5h', '7d']) {
+      let best;
+      for (const id of ['win-codex', '101-codex']) {
+        const { rateLimits: limits, reachable } = state.targets[id];
+        const reading = limits?.windows?.[period];
+        if (!Number.isFinite(reading?.remainingPercent)) continue;
+        const reset = quotaResetMs(reading.resetsAt);
+        if (reset !== null && reset <= now) continue;
+        const at = Date.parse(reading.observedAt ?? limits.sampledAt);
+        if (!Number.isFinite(at) || at > now) continue;
+        const offline = reachable === false;
+        if (best && !best.offline && offline) continue;
+        if (best?.offline === offline && best.at >= at) continue;
+        best = { reading, at, offline, source: id === 'win-codex' ? '本机' : '101' };
+      }
+      if (best) {
+        const time = new Date(best.at).toLocaleTimeString('zh-CN', { hour12: false });
+        periods.push([period, best.reading, best.source + (best.offline ? '离线缓存' : '') + ' · 采样于 ' + time]);
+      }
+    }
+    return periods;
+  }
+
   function renderUsage(target) {
     const quota = byId('usage');
     quota.replaceChildren();
@@ -1656,11 +1686,13 @@
       return;
     }
     quota.setAttribute('aria-label', '剩余额度');
+    const combineCodex = target === 'all' && Boolean(state.targets['win-codex'] && state.targets['101-codex']);
     const endpoints = target === 'all' ? ['cage-claude', 'win-codex', '101-codex', 'win-antigravity'] : [target];
     const names = { 'cage-claude': 'Claude', 'win-codex': 'Codex', '101-codex': '101', 'win-antigravity': 'AGY' };
     for (const id of endpoints) {
-      if (!state.targets[id]) continue;
-      const periods = Object.entries(state.targets[id].rateLimits?.windows ?? {});
+      if (!state.targets[id] || (combineCodex && id === '101-codex')) continue;
+      const periods = combineCodex && id === 'win-codex'
+        ? sharedCodexPeriods(now) : Object.entries(state.targets[id].rateLimits?.windows ?? {});
       const reason = state.targets[id].quotaError;
       if (!periods.length) {
         const placeholder = el('span', 'quota-pill', names[id] + ' —');
@@ -1670,15 +1702,15 @@
         }
         quota.append(placeholder);
       }
-      for (const [period, { remainingPercent, resetsAt, stale, observedAt }] of periods) {
+      for (const [period, { remainingPercent, resetsAt, stale, observedAt }, source] of periods) {
         if (!Number.isFinite(remainingPercent)) continue;
         const label = names[id] + ' ' + period + ' ' + Math.round(remainingPercent) + '%';
-        const reset = Number.isFinite(resetsAt) ? countdown(resetsAt < 1e12 ? resetsAt * 1000 : resetsAt, now) : '';
+        const reset = Number.isFinite(resetsAt) ? countdown(quotaResetMs(resetsAt), now) : '';
         const sampled = id === 'cage-claude' && stale && Number.isFinite(Date.parse(observedAt))
           ? '上次 ' + new Date(observedAt).toLocaleString('zh-CN', {
             month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false
           }) : '';
-        const detail = (reset ? ' · ' + reset + '重置' : '') + (sampled ? ' · ' + sampled : '');
+        const detail = (reset ? ' · ' + reset + '重置' : '') + (sampled ? ' · ' + sampled : '') + (source ? ' · ' + source : '');
         const item = el('span', 'quota-pill quota-ring' + (remainingPercent < 15 ? ' low' : ''));
         item.setAttribute('data-percent', Math.round(remainingPercent) + '%');
         item.setAttribute('data-client', id);
