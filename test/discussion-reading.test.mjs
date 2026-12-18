@@ -10,9 +10,15 @@ test('思考中显示实测用量，采样异常和暂未上报分别提示，�
   const member = { target: 'cage-claude', progress: { quietSeconds: 4 } };
   update(line, member);
   assert.equal(line.textContent, '等待用量上报');
+  for (const [tokens, label] of [[999, '999'], [1000, '1.0k'], [1150, '1.2k'], [12386, '12.4k']]) {
+    member.progress.tokens = tokens;
+    update(line, member);
+    assert.equal(line.textContent, label);
+    assert.ok(line.title.startsWith('本轮累计 ' + label + '（含缓存读写）'));
+  }
   Object.assign(member.progress, { tokens: 1234, tools: 3 });
   update(line, member);
-  assert.equal(line.textContent, '1,234 tk · 3 次工具调用');
+  assert.equal(line.textContent, '1.2k · 3 次工具调用');
   member.progress.quietSeconds = 33;
   update(line, member);
   assert.match(line.textContent, /33秒未更新/);

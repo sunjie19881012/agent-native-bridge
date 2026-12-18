@@ -1012,7 +1012,7 @@ function updateProgress(line, member) {
   const { tokens, tools, quietSeconds, stale } = progress;
   const quiet = stale || quietSeconds >= 30;
   const time = quietSeconds < 60 ? quietSeconds + '秒' : Math.floor(quietSeconds / 60) + '分' + quietSeconds % 60 + '秒';
-  const usage = tokens ? tokens.toLocaleString('zh-CN') + ' tk' : '';
+  const usage = tokens >= 1000 ? (Math.round(tokens / 100) / 10).toFixed(1) + 'k' : String(tokens ?? '');
   const activity = stale ? '状态待核实' : quiet ? time + '未更新'
     : tools ? tools + ' 次工具调用' : usage ? '' : '等待用量上报';
   line.textContent = [usage, activity].filter(Boolean).join(' · ');
