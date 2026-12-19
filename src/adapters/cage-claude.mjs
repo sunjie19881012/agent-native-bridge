@@ -213,6 +213,16 @@ export class CageClaude {
     ], requestTimeoutMs, method === 'POST' ? JSON.stringify(data ?? {}) : undefined);
     let packet;
     try { packet = JSON.parse(stdout); } catch { throw responseError(null, method, null, error); }
+    // Cage rejects an unknown JSON field before mobileNewSession can persist a record.
+    // The CLI version alone says nothing about the running Cage backend.
+    if (method === 'POST' && route === sessions && data?.discussion && !error?.killed
+        && packet?.protocol === 1 && packet.status === 'error'
+        && packet.error?.code === 'request_rejected' && packet.error.http_status === 400) {
+      if (/(?:^|\s)请求格式无效\s*$/.test(packet.error.message ?? '')) {
+        throw new BridgeError('CAGE_CREATE_FORMAT', 'Cage 不支持此会话创建格式。');
+      }
+      throw new BridgeError('CAGE_CREATE_INPUT', 'Cage 拒绝了会话创建参数。');
+    }
     if (error || packet?.error || packet?.status === 'error') throw responseError(packet?.error?.code, method, packet?.error, error);
     const value = packet?.data;
     if (packet?.protocol !== 1 || packet.status !== 'completed' || !(value?.http_status >= 200 && value?.http_status < 300)
@@ -578,20 +588,40 @@ export class CageClaude {
     await this.checkSwitch();
     if (!isDiscussion && !await this.ledger.available(this.clock(), this.config.maxSendsPer5h)) return notSent('cage_rate_limit_exceeded');
     const id = requestId('create:' + workspacePath, operationId);
+    const input = { id, workspace: workspacePath, provider: 'claude', ...(isDiscussion && { discussion: true }),
+      ...(model && { model }), ...(thinking && { effort: thinking }) };
+    const createSession = async () => {
+      if (isDiscussion && discussionTitle) {
+        try {
+          return await this.request('POST', sessions, { ...input, discussion_title: discussionTitle }, workspacePath);
+        } catch (error) {
+          if (error.code !== 'CAGE_CREATE_FORMAT') throw error;
+          // Older Cage supports hidden discussions. Keep the ID and discussion:true.
+          await this.checkSwitch();
+        }
+      }
+      return this.request('POST', sessions, input, workspacePath);
+    };
     let view;
     try {
-      view = this.verify(await this.request('POST', sessions,
-        { id, workspace: workspacePath, provider: 'claude', ...(isDiscussion && { discussion: true }),
-          ...(isDiscussion && discussionTitle && { discussion_title: discussionTitle }),
-          ...(model && { model }), ...(thinking && { effort: thinking }) }, workspacePath), id, workspacePath);
+      view = this.verify(await createSession(), id, workspacePath);
     } catch (error) {
-      if (['CAGE_LOCKED', 'CAGE_FORBIDDEN', 'CAGE_AUTH_FAILED'].includes(error.code)) throw error;
+      if (['CAGE_LOCKED', 'CAGE_FORBIDDEN', 'CAGE_AUTH_FAILED', 'CAGE_KILL_SWITCH_ACTIVE', 'CAGE_KILL_SWITCH_UNAVAILABLE'].includes(error.code)) throw error;
+      if (isDiscussion) {
+        if (error.code === 'CAGE_CREATE_FORMAT') return notSent('cage_discussion_unsupported', error.code);
+        if (error.code === 'CAGE_CREATE_INPUT') return notSent('cage_creation_rejected', error.code);
+        if (error.code === 'CAGE_UNAVAILABLE') return { ...unknown(operationId, id), reason: 'cage_creation_unavailable' };
+        if (error.nativeCode === 'CLI_TIMEOUT') return { ...unknown(operationId, id), reason: 'cage_creation_timeout' };
+      }
       return { ...unknown(operationId, id), reason: 'creation_receipt_unavailable' };
     }
     const result = createdSession(target, id, workspacePath, view.title || title);
     if (isDiscussion) {
       result.sidebar = view.discussion && !view.discussion_visible
         ? (view.discussion_title ? 'cage-grouped' : 'cage-hidden') : 'cage-visible';
+      if (discussionTitle && !view.discussion) {
+        return { ...result, promptDelivery: notSent('cage_discussion_unverified') };
+      }
     }
     if (model && view.launch_model !== model || thinking && view.launch_effort !== thinking) {
       return { ...result, promptDelivery: notSent('cage_launch_settings_unavailable') };

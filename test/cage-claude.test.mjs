@@ -30,7 +30,7 @@ const row = (id = session, fields = {}) => ({
 });
 const detail = (id = session, fields = {}) => row(id, { turns: [], bridge_ready: true, can_send: true, terminal_available: true, ...fields });
 const envelope = body => ({ protocol: 1, version: '0.1.35', status: 'completed', data: { http_status: 200, body } });
-const refusal = (code, http_status) => ({ packet: { protocol: 1, status: 'error', error: { code, http_status, message: 'token: hidden-secret' } },
+const refusal = (code, http_status, message = 'token: hidden-secret') => ({ packet: { protocol: 1, status: 'error', error: { code, http_status, message } },
   error: { code: 1 } });
 
 async function fixture(t, reply, settings = {}) {
@@ -268,6 +268,75 @@ test('Cage 归组后只在最后一轮仍属本次讨论时收起，会话已接
   state = {};
   assert.equal(await archive(), true);
   assert.equal(f.calls.filter(call => call.route.endsWith('/archive-discussion')).length, 1);
+});
+
+const formatRefusal = () => refusal('request_rejected', 400,
+  'Super Cage rejected the operation. Check the input and run doctor. 请求格式无效');
+const groupedArgs = { workspacePath: workspace, discussionTitle: '全书大纲审稿', operationId: 'e8-host-ready' };
+
+test('Cage 旧后端拒绝分组字段时沿用编号和启动设置，隐藏会话只收到一次就绪请求', async t => {
+  let upgraded = false;
+  const f = await fixture(t, ({ method, route, body }) => {
+    if (route === api) {
+      if (!upgraded && body.discussion_title) return formatRefusal();
+      return detail(body.id, { discussion: body.discussion, discussion_title: body.discussion_title,
+        launch_model: body.model, launch_effort: body.effort });
+    }
+    if (method === 'GET') return detail(route.split('/').at(-1));
+    return detail(route.split('/').at(-2), { acknowledged_request_id: body.request_id });
+  });
+  const cage = f.make();
+  const result = await cage.createDiscussion({ ...groupedArgs, model: 'opus', thinking: 'high', prompt: '请确认就绪' });
+  assert.equal(result.sidebar, 'cage-hidden');
+  assert.equal(result.promptDelivery.result, 'accepted');
+  const base = { id: result.sessionId, workspace, provider: 'claude', discussion: true, model: 'opus', effort: 'high' };
+  assert.deepEqual(f.calls.filter(c => c.route === api).map(c => c.body),
+    [{ ...base, discussion_title: groupedArgs.discussionTitle }, base]);
+  assert.equal(f.calls.filter(c => c.route.endsWith('/messages')).length, 1);
+  upgraded = true;
+  const next = await cage.createDiscussion({ ...groupedArgs, operationId: 'e8-next-room' });
+  assert.equal(next.sidebar, 'cage-grouped');
+  assert.equal(f.calls.filter(c => c.route === api).length, 3);
+});
+
+test('Cage 不支持讨论标记时提示更新，禁止继续降级为普通会话', async t => {
+  const f = await fixture(t, formatRefusal);
+  const result = await f.make().createDiscussion(groupedArgs);
+  assert.equal(result.result, 'not_sent');
+  assert.equal(result.reason, 'cage_discussion_unsupported');
+  assert.deepEqual(f.calls.map(c => c.body.discussion), [true, true]);
+  assert.equal(f.calls[0].body.id, f.calls[1].body.id);
+});
+
+test('Cage 旧格式回执缺少讨论标记时保留会话编号，不发送就绪请求', async t => {
+  const f = await fixture(t, ({ body }) => body.discussion_title ? formatRefusal() : detail(body.id));
+  const result = await f.make().createDiscussion({ ...groupedArgs, prompt: '请确认就绪' });
+  assert.equal(result.sessionId, f.calls[0].body.id);
+  assert.equal(result.promptDelivery.reason, 'cage_discussion_unverified');
+  assert.equal(f.calls.length, 2);
+});
+
+test('Cage 创建遇到参数错误、超时、服务异常、未知回执或权限不足均不降级重发', async t => {
+  for (const [reply, expected, reason] of [
+    [refusal('request_rejected', 400, 'Claude 模型或思考强度无效'), 'not_sent', 'cage_creation_rejected'],
+    [{ error: { killed: true } }, 'unknown', 'cage_creation_timeout'],
+    [refusal('service_busy', 503), 'unknown', 'cage_creation_unavailable'],
+    [refusal('outcome_unknown', 400, '请求格式无效'), 'unknown', 'creation_receipt_unavailable'],
+    [refusal('request_rejected', 500, '请求格式无效'), 'unknown', 'creation_receipt_unavailable'],
+    [refusal('bridge_forbidden', 403), 'CAGE_FORBIDDEN'],
+    [refusal('account_locked', 423), 'CAGE_LOCKED'],
+    [refusal('bridge_credential_invalid', 401), 'CAGE_AUTH_FAILED']
+  ]) {
+    const f = await fixture(t, () => reply);
+    const request = f.make().createDiscussion(groupedArgs);
+    if (!reason) await assert.rejects(request, { code: expected });
+    else {
+      const result = await request;
+      assert.equal(result.result, expected);
+      assert.equal(result.reason, reason);
+    }
+    assert.equal(f.calls.length, 1);
+  }
 });
 
 test('Cage 仅给讨论专用会话传标记，恢复显示原会话时不发消息', async t => {

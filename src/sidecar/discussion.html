@@ -656,6 +656,16 @@ const friendlyErrors = {
   cage_receipt_unavailable: '已发出，未确认送达',
   native_response_lost: '回复未收录',
   creation_receipt_unavailable: '未确认新会话已创建',
+  cage_discussion_unsupported: 'Cage 不支持讨论会话，请更新并重启后端',
+  cage_discussion_unverified: 'Cage 未确认讨论专用会话，未发消息',
+  cage_creation_rejected: 'Cage 拒绝创建，请核对标题和模型设置',
+  cage_creation_unavailable: 'Cage 服务不可用，创建结果待核实',
+  cage_creation_timeout: 'Cage 创建超时，请先核对会话',
+  CAGE_LOCKED: '请先在 Cage 解锁',
+  CAGE_FORBIDDEN: '请核对 Cage 项目和会话权限',
+  CAGE_AUTH_FAILED: 'Cage 桥接凭据失效或无法读取',
+  CAGE_KILL_SWITCH_ACTIVE: 'Cage 派单已停用',
+  CAGE_KILL_SWITCH_UNAVAILABLE: '无法确认 Cage 派单开关状态',
   antigravity_creation_unconfirmed: '未确认 Antigravity 会话已创建',
   antigravity_acp_unavailable: 'Antigravity 暂不可派单',
   antigravity_session_load_failed: '无法接续 Antigravity 原会话',
@@ -841,7 +851,8 @@ function memberActions(member, value) {
   heading.append(node('strong', displayName(member), 'grow'), chip(roleNames[member.role]), memberBadge(member));
   menu.append(heading);
   const sidebar = { 'codex-hidden': 'Codex 后台讨论 · 不显示在桌面列表' + (member.readOnly ? ' · 只读' : ''),
-    'cage-hidden': 'Cage 讨论专用 · 已从日常列表隐藏', 'cage-visible': 'Cage 原生列表可见',
+    'cage-hidden': value.sessionMode === 'grouped' ? 'Cage 未分组，已使用隐藏的讨论会话' : 'Cage 讨论专用 · 已从日常列表隐藏',
+    'cage-visible': 'Cage 原生列表可见',
     'cage-grouped': 'Cage · 讨论室', grouped: 'Codex 侧栏 · 讨论室', unchanged: 'Codex 未确认分组，保留原位置',
     archived: member.target === 'cage-claude' ? 'Cage 讨论会话已收起' : 'Codex 会话已归档', kept: '原客户端已保留会话' }[member.sidebar];
   if (sidebar) menu.append(node('p', sidebar, 'muted'));
@@ -1128,6 +1139,9 @@ function phaseCard(value) {
     const row = rows.insertRow();
     const person = row.insertCell();
     person.append(node('span', undefined, 'dot role-' + member.role), document.createTextNode(displayName(member) + ' · ' + roleNames[member.role]));
+    if (value.sessionMode === 'grouped' && member.sidebar === 'cage-hidden') {
+      person.append(node('div', '兼容模式 · 会话已隐藏', 'muted'));
+    }
     const model = row.insertCell();
     model.textContent = [member.ready?.model ?? member.model ?? '沿用默认', member.ready?.thinking ?? member.thinking,
       approvalLabel(member.turnApproval ?? member.ready?.approvalMode)].filter(Boolean).join(' · ');
