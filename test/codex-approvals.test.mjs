@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, writeFile, appendFile } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { createApprovalCheck } from '../src/adapters/codex-approvals.mjs';
 import { applySamples, initialSnapshot, recordDispatch } from '../src/sidecar/snapshot.mjs';
 
@@ -14,6 +15,58 @@ const turn = (id, reviewer, sandbox = 'workspace-write', policy = 'on-request') 
   type: 'turn_context', payload: { cwd, turn_id: id, approvals_reviewer: reviewer,
     approval_policy: policy, sandbox_policy: { type: sandbox } }
 }) + '\n';
+
+async function splitRollout() {
+  const home = await mkdtemp(path.join(tmpdir(), 'codex-split-'));
+  const sessionsRoot = path.join(home, 'sessions');
+  const original = path.join(sessionsRoot, '2026', '12', '15', 'rollout-fixture-' + sessionId + '.jsonl');
+  const file = path.join(sessionsRoot, '2026', '12', '26', 'rollout-fixture-' + sessionId + '_' + randomUUID() + '.jsonl');
+  for (const name of [original, file]) await mkdir(path.dirname(name), { recursive: true });
+  const db = new DatabaseSync(path.join(home, 'state_5.sqlite'));
+  try {
+    db.exec('CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)');
+    db.prepare('INSERT INTO threads VALUES (?, ?)').run(sessionId, path.toNamespacedPath(file));
+  } finally { db.close(); }
+  const row = { sessionId, workspacePath: cwd, latestTurn: { id: randomUUID() } };
+  const check = createApprovalCheck(target, { win: { sessionsRoot } });
+  const meta = JSON.stringify({ type: 'session_meta', payload: { id: sessionId, cwd } }) + '\n';
+  return { home, original, file, row, meta, verify: async mode => {
+    await check([row]);
+    assert.equal(row.runtime.approvalMode, 'codex-' + mode);
+  } };
+}
+
+test('按索引读取跨日期分卷，原卷已压缩且当前轮次距文件尾超过 8 MiB', async () => {
+  const { original, file, row, meta, verify } = await splitRollout();
+  await writeFile(original + '.zst', 'compressed');
+  await writeFile(file, meta + turn(row.latestTurn.id, 'auto_review')
+    + JSON.stringify({ type: 'response_item', payload: 'x'.repeat(9 * 1024 * 1024) }) + '\n');
+  await verify('auto');
+  row.latestTurn.id = randomUUID();
+  await verify('unknown');
+  await appendFile(file, turn(row.latestTurn.id, 'user'));
+  await verify('user');
+});
+
+test('分卷缺失、身份不符或越出会话目录时保持未知，不借用原卷', async () => {
+  const { original, file, row, meta, home, verify } = await splitRollout();
+  const record = turn(row.latestTurn.id, 'auto_review');
+  await writeFile(original, meta + record);
+  await verify('unknown');
+  await writeFile(file, meta.replace(sessionId, randomUUID()) + record);
+  await verify('unknown');
+  await writeFile(file, meta + record);
+  row.workspacePath = cwd + '-other';
+  await verify('unknown');
+  row.workspacePath = cwd;
+  const outside = path.join(home, 'other', '2026', '12', '26', path.basename(file));
+  await mkdir(path.dirname(outside), { recursive: true });
+  await writeFile(outside, meta + record);
+  const db = new DatabaseSync(path.join(home, 'state_5.sqlite'));
+  try { db.prepare('UPDATE threads SET rollout_path = ? WHERE id = ?').run(outside, sessionId); }
+  finally { db.close(); }
+  await verify('unknown');
+});
 
 test('Windows 按会话、工作区和轮次核验启动审批，不能借用上一轮设置', async () => {
   const sessionsRoot = await mkdtemp(path.join(tmpdir(), 'codex-approval-'));
