@@ -323,7 +323,8 @@
   }
   @media (max-width:680px) {
     #view-title { font-size: 17px; }
-    #usage:not([hidden]):not(:empty) { grid-template-columns: repeat(2,minmax(0,1fr)); max-height: 154px; overflow: auto; }
+    #usage:not([hidden]):not(:empty) { grid-template-columns: repeat(2,minmax(0,1fr)); }
+    #usage:has(> :nth-child(7)) { max-height: 160px; overflow: auto; }
     .quota-pill { padding: 6px; }
     .quota-ring { grid-template-columns: 34px minmax(0,1fr); column-gap: 6px; }
     .quota-ring::before, .quota-ring::after { width: 34px; height: 34px; font-size: 10px; }
@@ -1695,7 +1696,8 @@
         ? sharedCodexPeriods(now) : Object.entries(state.targets[id].rateLimits?.windows ?? {});
       const reason = state.targets[id].quotaError;
       if (!periods.length) {
-        const placeholder = el('span', 'quota-pill', names[id] + ' —');
+        const expired = id === 'cage-claude' && reason === 'Cage 额度快照已过期';
+        const placeholder = el('span', 'quota-pill', names[id] + (expired ? ' · 读数已过期' : ' —'));
         if (reason) {
           placeholder.title = reason;
           placeholder.setAttribute('aria-label', names[id] + ' · ' + reason);

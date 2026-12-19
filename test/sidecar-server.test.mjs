@@ -2259,14 +2259,14 @@ test('Claude 上次读数直接标出采样时间，悬停仍能查看重置时�
   assert.match(item.title, /重置.*上次/);
 });
 
-test('额度为空时 Claude 和 AGY 格保留独立的悬停原因', async () => {
+test('Claude 读数过期时直接显示原因，和 AGY 各自保留悬停说明', async () => {
   const snapshot = { prefs: { sessions: {} }, targets: {
     'cage-claude': { ...panelTarget([]), quotaError: 'Cage 额度快照已过期' },
     'win-antigravity': { ...panelTarget([]), quotaError: 'agy 读取超时' }
   } };
   const panel = await panelFixture(snapshot);
   assert.deepEqual(panel.get('usage').children.map(({ textContent, title }) => [textContent, title]), [
-    ['Claude —', 'Cage 额度快照已过期'], ['AGY —', 'agy 读取超时']
+    ['Claude · 读数已过期', 'Cage 额度快照已过期'], ['AGY —', 'agy 读取超时']
   ]);
 });
 
