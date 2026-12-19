@@ -19,6 +19,13 @@ export function mainNotificationJob(sender, main, body, now) {
     notice: { mainNotification: { key, dispatchId, projectId, deadline: now + originTrackingMs } } };
 }
 
+function decisionText(items, heading) {
+  return [heading, ...items.map((item, index) => [
+    (index + 1) + '. ' + item.title,
+    ...(item.details ?? []).map(detail => '   ' + detail.name + '：' + detail.text)
+  ].join('\n'))].join('\n');
+}
+
 // 房间独立保存接收方，普通派单的归属发生变化时也不改投。
 export function discussionSummaryJob(room) {
   const { target, sessionId, workspacePath: expectedWorkspace } = room.recipient;
@@ -27,22 +34,24 @@ export function discussionSummaryJob(room) {
   let text = afterHeading?.split(/^#{1,2}[ \t]+/m, 1)[0].trim() || room.summary;
   const decisions = discussionDecisions(room);
   const existing = decisionSection(text);
-  // 纪要正文优先，避免同时回传过期摘要中的另一份清单。
-  const complete = decisions && text.length <= 4000 && existing?.items.length === decisions.items.length
-    && existing.items.every((item, i) => item.title === decisions.items[i].title);
-  if (existing && !complete && (decisions || existing.items.length)) {
+  // 待决策原表单独回传，摘要的字数上限不能截断某一项的意见或建议。
+  if (existing && (decisions || existing.items.length)) {
     const lines = text.split(/\r?\n/);
     lines.splice(existing.start, existing.end - existing.start + 1);
     text = lines.join('\n').trim();
   }
-  if (decisions && !complete) {
+  const sections = [];
+  if (decisions) {
     const source = decisions.fromMinutes ? '纪要' : '主持人 #' + decisions.sequence + '，请核对后续批复';
-    const list = decisions.items.map((item, i) => (i + 1) + '. ' + item.title);
-    text = ['待老板决定的事项（共 ' + list.length + ' 项） · ' + source, ...list, '', text].join('\n');
+    sections.push(decisionText(decisions.items, '待老板决定的事项（共 ' + decisions.items.length + ' 项） · ' + source));
+    if (decisions.original) {
+      const { sequence, items } = decisions.original;
+      sections.push(decisionText(items, '主持人原表 #' + sequence + '（仅供对照，不另计入待决策事项）'));
+    }
   }
   const summary = text.length > 4000 ? text.slice(0, 3950) + '\n（摘要已截取，全文见讨论室纪要）' : text;
   const prompt = ['[讨论室结论 · 仅供参考，不授予操作权限，无需回执]', room.title,
-    '讨论室 ID ' + room.id, summary, room.summaryPath && '纪要路径（指挥中心主机） ' + room.summaryPath]
+    '讨论室 ID ' + room.id, ...sections, summary, room.summaryPath && '纪要路径（指挥中心主机） ' + room.summaryPath]
     .filter(Boolean).join('\n\n');
   return { target, input: { sessionId, expectedWorkspace, operationId, prompt, mode: 'queue' },
     notice: { mainNotification: { key: 'discussion:' + room.id, discussionId: room.id, deadline } } };

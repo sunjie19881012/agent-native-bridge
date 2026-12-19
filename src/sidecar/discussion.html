@@ -283,14 +283,29 @@ body > .status { grid-row: 2; }
 .decision-count { font-size: 12px; font-weight: 600; margin-inline-start: 5px; padding: 2px 6px; border-radius: 5px; }
 .decision-note { border-left: 3px solid var(--gold); border-radius: 8px; margin: 14px 0; padding: 8px 12px; }
 .decision-note .decision-link { background: transparent; border: 0; padding: 0; margin: 0; }
-.decision-note ol, #decision-items { padding-left: 24px; line-height: 1.55; overflow-wrap: anywhere; color: var(--ink); }
-.decision-note li { margin: 5px 0; }
-.decision-note li::marker, #decision-items li::marker { color: var(--gold); font-weight: bold; }
-#decision-dialog { width: min(630px, 96vw); padding: 0 18px; }
+.decision-note, #decision-items { container-type: inline-size; }
+.decision-table { width: 100%; table-layout: fixed; border-spacing: 0; margin: 10px 0;
+  background: var(--surface); color: var(--ink); line-height: 1.55; overflow-wrap: anywhere;
+  border: 1px solid var(--line); border-radius: 8px; }
+.decision-table th, .decision-table td { text-align: left; vertical-align: top; padding: 8px 10px; }
+.decision-table td { border-top: 1px solid var(--line); white-space: pre-wrap; }
+.decision-table th:first-child { width: 3em; }
+.decision-table td:first-child { color: var(--gold); font-weight: 600; }
+.decision-table .opinion { width: 24%; }
+.decision-original summary { color: var(--gold); cursor: pointer; font-weight: 600; padding: 6px 0; }
+@container (max-width: 630px) {
+  .decision-table, .decision-table tbody { display: block; }
+  .decision-table thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  .decision-table tr { display: grid; grid-template-columns: auto 1fr; padding: 10px; gap: 6px; }
+  .decision-table tr + tr { border-top: 1px solid var(--line); }
+  .decision-table td { padding: 0; border: 0; }
+  .decision-table td:first-child::after { content: "."; }
+  .decision-table td:nth-child(2) { font-weight: 600; }
+  .decision-table td[data-label] { grid-column: 1 / -1; }
+  .decision-table td[data-label]::before { content: attr(data-label); display: block; font-weight: 600; font-size: 12px; color: var(--muted); }
+}
+#decision-dialog { width: min(990px, 96vw); padding: 0 18px; }
 #decision-dialog .row { position: sticky; top: 0; padding: 14px 0; background: var(--surface); border-bottom: 1px solid var(--line); }
-#decision-items li { padding: 10px 0; border-bottom: 1px solid var(--line); }
-#decision-items p { margin: 6px 0 0; }
-#decision-items b { font-size: 12px; margin-right: 8px; color: var(--sub); }
 .room-approval { margin-top: 7px; padding: 9px 12px; border-radius: 9px; background: var(--cream);
   color: var(--ink); font-size: 13px; display: flex; align-items: center; flex-wrap: wrap; gap: 7px 12px; }
 .room-approval p { margin: 0; flex: 1 1 240px; overflow-wrap: anywhere; white-space: pre-wrap; }
@@ -493,7 +508,7 @@ mark { background: var(--soft); color: var(--blue); border-radius: 4px; padding:
 <dialog id="decision-dialog" aria-labelledby="decision-heading">
   <div class="row"><h2 class="grow" id="decision-heading">待你决定</h2><button type="button" data-close="decision-dialog">关闭</button></div>
   <p id="decision-source" class="muted"></p>
-  <ol id="decision-items"></ol>
+  <div id="decision-items"></div>
 </dialog>
 <dialog id="minutes-drawer" aria-labelledby="minutes-title">
   <div class="row"><h2 class="grow" id="minutes-title">主持人纪要</h2><button type="button" data-close="minutes-drawer">关闭</button></div>
@@ -1125,6 +1140,39 @@ function decisionLink(decisions) {
   return link;
 }
 
+function decisionTable(items) {
+  const columns = [...new Set(items.flatMap(item => (item.details ?? []).map(detail => detail.name)))];
+  const table = node('table', undefined, 'decision-table');
+  const header = table.createTHead().insertRow();
+  for (const name of ['#', '事项', ...columns]) {
+    const th = node('th', name, name === '本室意见' ? 'opinion' : '');
+    th.scope = 'col';
+    header.append(th);
+  }
+  const body = table.createTBody();
+  items.forEach((item, index) => {
+    const row = body.insertRow();
+    row.insertCell().textContent = index + 1;
+    row.insertCell().textContent = item.title;
+    for (const name of columns) {
+      const cell = row.insertCell();
+      cell.dataset.label = name;
+      cell.textContent = item.details?.find(detail => detail.name === name)?.text ?? '未列出';
+    }
+  });
+  return table;
+}
+
+function appendDecisionTables(where, decisions) {
+  where.append(decisionTable(decisions.items));
+  if (!decisions.original) return;
+  const { sequence, items } = decisions.original;
+  const original = node('details', undefined, 'decision-original');
+  original.open = decisions.items.some(item => !item.details?.length);
+  original.append(node('summary', '对照主持人原表 #' + sequence + ' · ' + items.length + ' 项'), decisionTable(items));
+  where.append(original);
+}
+
 function renderDecisions(value, sameRoom) {
   const decisions = value?.decisions;
   const dialog = $('decision-dialog');
@@ -1135,16 +1183,7 @@ function renderDecisions(value, sameRoom) {
   $('room-decisions').append(decisionLink(decisions));
   $('decision-heading').textContent = '待你决定 · ' + decisions.items.length + ' 项';
   $('decision-source').textContent = decisionSource(decisions);
-  for (const item of decisions.items) {
-    const li = node('li');
-    li.append(node('strong', item.title));
-    for (const detail of item.details ?? []) {
-      const p = node('p');
-      p.append(node('b', detail.name), document.createTextNode(detail.text));
-      li.append(p);
-    }
-    $('decision-items').append(li);
-  }
+  appendDecisionTables($('decision-items'), decisions);
 }
 
 function renderMinutes(where, value) {
@@ -1565,9 +1604,8 @@ function renderRoom(value, action) {
       || value.messages.at(-1)?.sequence !== decisions.sequence)) {
     const note = node('section', undefined, 'decision-note');
     note.id = 'decision-note';
-    const list = node('ol');
-    for (const item of decisions.items) list.append(node('li', item.title));
-    note.append(decisionLink(decisions), node('small', decisionSource(decisions)), list);
+    note.append(decisionLink(decisions), node('small', decisionSource(decisions)));
+    appendDecisionTables(note, decisions);
     stream.append(note);
   }
   if (reading.speaker && !stats.get(reading.speaker)?.count) {

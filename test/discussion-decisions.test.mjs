@@ -71,6 +71,31 @@ test('主会话回传优先保留决策清单，摘要已有完整清单时不�
   assert.equal(discussionSummaryJob(room).input.prompt.split('唯一事项').length, 2);
 });
 
+test('纪要仅有标题或改写原意见，保留主持人逐项原话，不能按序号错配', () => {
+  const room = example();
+  room.messages[0].content = '## 待老板决定的事项\n' + table(2)
+    .replace('有分歧 | 暂缓', '约翰主张留白；吉米尼支持补上 | 由带信人补一句');
+  room.messages.push(host(15, '## 待决策\n1. 选择方案 2\n2. 选择方案 1'));
+  room.summary = '## 结论摘要\n**待老板拍板**\n1. 选择方案 2\n2. 选择方案 1';
+  const snapshot = discussionDecisions(room);
+  assert.equal(snapshot.items[0].title, '选择方案 2');
+  assert.equal(snapshot.original.sequence, 13);
+  assert.equal(snapshot.original.items[0].details[1].text, '由带信人补一句');
+  assert.match(discussionSummaryJob(room).input.prompt, /主持人原表 #13[^]*选择方案 1\n +本室意见：约翰主张留白；吉米尼支持补上\n +主持人建议：由带信人补一句/);
+  room.summary = '## 待老板决定的事项\n' + table(2);
+  assert.match(discussionSummaryJob(room).input.prompt, /主持人建议：暂缓[^]*主持人原表 #13[^]*带信人/);
+  room.summary = '## 待老板决定的事项\n无';
+  assert.doesNotMatch(discussionSummaryJob(room).input.prompt, /带信人/);
+});
+
+test('摘要与表格题目相同也回传完整意见，大表最后的建议不会被截断', () => {
+  const room = example();
+  room.summary = '## 结论摘要\n**待老板拍板**\n1. 选择方案 1\n## 待老板决定的事项\n'
+    + table(1).replace('有分歧', '讨论'.repeat(2100)).replace('暂缓', '保留原方案');
+  const { input } = discussionSummaryJob(room);
+  assert.match(input.prompt, /本室意见：讨论[^]*主持人建议：保留原方案/);
+});
+
 test('摘要与纪要项数相同但内容不同，保留新清单和摘要上下文，忽略议题引用', () => {
   const room = example();
   room.summary = '## 结论摘要\n保留结论\n**待老板拍板**\n1. 过期事项\n\n**共识**\n保留依据\n'

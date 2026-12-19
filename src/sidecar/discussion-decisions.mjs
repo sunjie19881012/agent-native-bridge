@@ -79,19 +79,28 @@ export function discussionDecisions(room) {
   const last = messages.at(-1);
   const cached = cache.get(room);
   if (cached && cached.last === last && cached.summary === room.summary) return cached.value;
-  let prior, sequence;
+  let prior, sequence, original;
   for (let i = messages.length - 1; i >= 0; i--) {
     const row = messages[i];
     if (row.role !== 'host' || row.kind || row.confirmation) continue;
-    prior = decisionSection(row.content)?.items;
-    if (prior !== undefined) {
+    const items = decisionSection(row.content)?.items;
+    if (items === undefined) continue;
+    if (!items.length) break;
+    if (!prior) {
+      prior = items;
       sequence = row.sequence;
+    }
+    // 末轮可能只重列标题。保留最近一份带意见的主持人原表，不能按行号拼接两个版本。
+    if (items.some(item => item.details?.length)) {
+      original = { sequence: row.sequence, items };
       break;
     }
   }
   const final = decisionSection(room.summary)?.items;
   const items = final ?? prior;
   const value = items?.length ? { items, sequence, fromMinutes: Boolean(final),
+    ...(original && original.items !== items && JSON.stringify(original.items) !== JSON.stringify(items)
+      && { original }),
     ...(prior?.length && { previousCount: prior.length }) } : undefined;
   cache.set(room, { last, summary: room.summary, value });
   return value;
