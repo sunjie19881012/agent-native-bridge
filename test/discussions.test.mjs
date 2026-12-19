@@ -73,6 +73,7 @@ test('吉米尼连续审批跨过一小时和讨论室期限，仍能在原轮�
   const { sessionId } = member;
   const turnId = 'e8-wait';
   const hour = 3600_000;
+  member.status = 'thinking';
   member.job = { kind: 'initial', round: 1, stage: 'observe', operationId: turnId, turnId, through: 9, deadline: 24 * hour };
   let rpc, promptId;
   const approved = [];
@@ -104,8 +105,16 @@ test('吉米尼连续审批跨过一小时和讨论室期限，仍能在原轮�
   assert.equal(await adapter.answerQuestion(sessionId, '18', 'yes'), true);
   assert.deepEqual(approved, [17, 18]);
   rpc.receive({ method: 'session/update', params: { sessionId, update: {
+    sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'private-thought' }
+  } } });
+  const progress = (await tick(0)).progress;
+  assert.equal(progress.tokens, undefined);
+  assert.equal(progress.activity, 1);
+  assert.ok(!JSON.stringify(progress).includes('private-thought'));
+  rpc.receive({ method: 'session/update', params: { sessionId, update: {
     sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '继续完成审稿' }
   } } });
+  assert.equal((await tick(0)).progress.replyLength, 6);
   rpc.receive({ id: promptId, result: { stopReason: 'end_turn' } });
   assert.equal((await tick(0)).status, 'replied');
   assert.deepEqual(room.messages.map(row => row.content), ['继续完成审稿']);
@@ -280,6 +289,28 @@ test('就绪阶段可以召回尚未建会话的 DSH，并从 Codex 原生派单
   native.finish('win-dsh', readyAnswer);
   await engine.tick();
   assert.equal((await read()).members[2].ready.model, 'fixture-model');
+  await engine.close();
+});
+
+test('就绪卡使用本轮 Cage 实测强度，后续轮次与旧版回执不会覆盖', async () => {
+  const native = fixture();
+  const cage = native.adapters['cage-claude'];
+  const read = cage.read;
+  cage.read = async (id, options) => {
+    const page = await read(id);
+    if (options.includeTurnRuntime) page.messages.at(-1).runtime = { thinking: 'xhigh' };
+    return page;
+  };
+  const engine = createDiscussions({ directory: tmpdir(), adapters: native.adapters, save: async () => {} });
+  const { room } = await engine.action(initial);
+  await engine.tick();
+  native.finish('cage-claude', 'READY {"model":"claude-opus-5-5","thinking":"未报告"}');
+  const session = native.sessions.get('cage-claude-room');
+  session.latestTurn = { id: 'later', status: 'completed' };
+  session.runtime = { thinking: 'low' };
+  await engine.tick();
+  const view = await engine.action({ action: 'read', roomId: room.id });
+  assert.deepEqual(view.room.members[0].ready, { model: 'claude-opus-5-5', thinking: 'xhigh' });
   await engine.close();
 });
 
@@ -596,7 +627,17 @@ test('进度只跟踪本次任务，区分未更新和采样中断，不写入�
   assert.equal((await read()).stale, true);
   await engine.tick();
   assert.equal((await read()).quietSeconds, 31);
+  assert.equal((await read()).elapsedSeconds, 31);
   assert.equal((await read()).stale, false);
+  row.runtime.activity = 23;
+  await engine.tick();
+  assert.equal((await read()).quietSeconds, 0);
+  assert.equal((await read()).activity, 23);
+  assert.equal((await read()).tokens, 234);
+  now += 5000;
+  await engine.tick();
+  assert.equal((await read()).quietSeconds, 5);
+  assert.equal((await read()).elapsedSeconds, 36);
   row.runtime.tokens++;
   await engine.tick();
   assert.equal((await read()).quietSeconds, 0);

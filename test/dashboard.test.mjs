@@ -333,7 +333,7 @@ test('Antigravity 侧栏和宿主回调共用独立看板，重启后自动重�
   const headers = { 'X-Sidecar-Token': 'host-only-token', 'Content-Type': 'application/json' };
   const hostState = () => fetch(endpoint + '/api/state?dashboard=1', { headers });
   const post = (route, data) => fetch(endpoint + route, { method: 'POST', headers, body: JSON.stringify(data) });
-  for (const route of ['/', '/ui.html', '/discussion.html?dashboard=1']) {
+  for (const route of ['/', '/ui.html', '/discussion.html', '/discussion.html?dashboard=1']) {
     const html = await fetch(endpoint + route).then(r => r.text());
     assert.match(html, route.startsWith('/discussion') ? /room-approvals/ : /reader-latest/);
     assert.doesNotMatch(html, /host-only-token/);

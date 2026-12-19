@@ -347,13 +347,15 @@ function rolloutFixture() {
 
 test('桌面讨论侧栏按原生派单标记核对用量归属，不返回委派正文', async t => {
   const f = await fixture(t, { expectOutputs: () => true });
+  f.setThread({ status: { type: 'active' } });
   f.setTurns([{ id: turnId, status: 'inProgress', usage: { totalTokens: 332 }, items: [{
     type: 'functionCallOutput', namespace: 'codex_app', name: 'send_message_to_thread',
     output: { text: '<codex_delegation><source_thread_id>' + sessionId + '</source_thread_id><input>[AGY_BRIDGE_OP:room-op]\nPrivate</input></codex_delegation>' }
   }] }]);
-  const view = await f.adapter.status(sessionId, { progressOperation: 'room-op' });
+  const view = await f.adapter.status(sessionId, { progress: true, progressOperation: 'room-op' });
   assert.equal(view.progressTurnId, turnId);
   assert.equal(view.runtime.tokens, 332);
+  assert.equal(view.runtime.activity, 1);
   assert.ok(!JSON.stringify(view).includes('Private'));
   assert.equal((await f.adapter.status(sessionId, { progressOperation: 'other' })).progressTurnId, undefined);
 });

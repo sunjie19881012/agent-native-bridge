@@ -445,6 +445,7 @@
     if (new URLSearchParams(location.hash.slice(1)).get('codex') !== codexId) location.reload();
   });
   function discussionUrl(query) {
+    if (!dashboardToken) query.delete('dashboard');
     if (embeddedDsh) query.set('embed', embed);
     return '/discussion.html?' + query + (codexId !== null ? '#codex=' + encodeURIComponent(codexId) : '');
   }

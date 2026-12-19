@@ -144,6 +144,12 @@ export class DesktopCodex {
         : options?.progressOperation ? { ...options, includeOutputs: true } : options;
       let { thread, turns, page } = await this.snapshot(client, sessionId, lookup);
       const status = withLatest(sessionView(this.target, thread, turns[0]), turns[0]);
+      if (options?.progress && status.state === 'active' && Array.isArray(turns[0]?.items)) {
+        const items = turns[0].items;
+        const replyLength = items.reduce((total, item) =>
+          total + (item?.type === 'agentMessage' && typeof item.text === 'string' ? item.text.length : 0), 0);
+        status.runtime = { ...status.runtime, activity: items.length, replyLength };
+      }
       if (options?.progressOperation && turns[0]?.items?.some(item => item?.type === 'functionCallOutput'
           && nativeDispatchOperation(item, item.output?.text) === options.progressOperation)) {
         status.progressTurnId = turns[0].id;

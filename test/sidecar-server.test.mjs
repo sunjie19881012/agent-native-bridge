@@ -297,6 +297,24 @@ test('分组讨论保留暂停、异常和被接管的会话，只有结束且�
   assert.equal(discussion('idle').attention, false);
 });
 
+test('吉米尼专用后台会话显示房间和成员名，保留桌面、自定义和日常标题', async t => {
+  const target = 'win-antigravity';
+  const title = 'AGY_BRIDGE_OP Model Status Check';
+  const rows = ['auto', 'custom', 'desktop', 'daily'].map(sessionId => ({
+    target, sessionId, title: sessionId === 'custom' ? '自定义' : title, state: 'idle', workspacePath: 'C:/demo',
+    ...(sessionId === 'desktop' ? { desktop: true } : { cli: { connected: true } })
+  }));
+  const room = { id: 'room', state: 'paused', title: '大纲审稿', messages: [],
+    members: rows.slice(0, 3).map(row => ({ ...row, name: '吉米尼' })) };
+  const f = await fixture(t, { 'discussions.json': { rooms: [room] } }, target);
+  f.extraSessions.push(...rows);
+  const result = await f.request('POST', '/api/refresh?reason=manual', {});
+  const catalog = result.body.targets[target].catalog.sessions;
+  assert.deepEqual(rows.map(row => catalog.find(item => item.sessionId === row.sessionId)?.title),
+    ['大纲审稿 · 吉米尼', '自定义', title, title]);
+  assert.equal(rows[0].title, title);
+});
+
 test('看板只标记讨论室专用会话，保留同名、跨工作区和手动拉入的会话', async t => {
   const target = 'win-codex';
   const workspacePath = 'C:/demo';
@@ -620,7 +638,7 @@ test('Sidecar 入口忽略 stdout 和 stderr 的 EPIPE，保留其他错误', as
   }
 });
 
-test('Antigravity 只注册一个指挥中心入口，HTTP 服务保护运行时、状态和偏好', { timeout: 10_000 }, async t => {
+test('Antigravity 侧栏打开讨论室，辅助面板保留指挥中心，两者都校验宿主凭证', { timeout: 10_000 }, async t => {
   const manifest = JSON.parse(readFileSync(new URL('../sidecars/native_bridge/sidecar.json', import.meta.url)));
   assert.equal(manifest.command, 'node');
   assert.deepEqual(manifest.args, ['entry.mjs']);
@@ -628,6 +646,7 @@ test('Antigravity 只注册一个指挥中心入口，HTTP 服务保护运行时
   assert.equal(manifest.restart_policy, 'always');
   assert.equal(manifest.display_name, 'Agent指挥中心');
   assert.deepEqual(manifest.ui_config.views, [
+    { entrypoint: 'SIDECAR_UI_ENTRYPOINT_SIDEBAR', path: '/discussion.html', title: '讨论室' },
     { entrypoint: 'SIDECAR_UI_ENTRYPOINT_AUX_PANE', path: '/', title: 'Agent指挥中心' }
   ]);
 
@@ -639,6 +658,12 @@ test('Antigravity 只注册一个指挥中心入口，HTTP 服务保护运行时
   assert.ok(runtime.updatedAt);
   const page = await f.request('GET', '/');
   assert.equal(page.status, 200);
+  const rooms = await f.request('GET', '/discussion.html');
+  assert.equal(rooms.status, 200);
+  assert.match(rooms.body, /const dashboardToken = '';/);
+  assert.ok(!rooms.body.includes(uiToken));
+  assert.equal((await f.request('POST', '/api/discussions', { action: 'list' }, { 'X-Sidecar-Token': 'wrong' })).status, 401);
+  assert.deepEqual((await f.request('POST', '/api/discussions', { action: 'list' })).body.rooms, []);
   assert.match(page.body, /<title>Agent指挥中心<\/title>/);
   assert.match(page.body, /<h1>Agent指挥中心<\/h1>/);
   assert.match(page.body, /prefers-color-scheme: dark/);

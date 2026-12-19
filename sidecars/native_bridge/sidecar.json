@@ -8,6 +8,7 @@
   "ui_config": {
     "display_name": "Agent指挥中心",
     "views": [
+      { "entrypoint": "SIDECAR_UI_ENTRYPOINT_SIDEBAR", "path": "/discussion.html", "title": "讨论室" },
       { "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE", "path": "/", "title": "Agent指挥中心" }
     ]
   }

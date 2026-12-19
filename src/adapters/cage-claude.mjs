@@ -304,6 +304,7 @@ export class CageClaude {
         && { backgroundIssue: last.text?.includes('EAI_AGAIN') ? 'dns' : 'failed' }),
       latestTurn: latest ? { id: latest.id, status: turnStatus(latest.status) } : null,
       ...(detailed && state === 'active' && latest?.status === 'running' && { runtime: {
+        ...(Number.isSafeInteger(latest.pending_request) && latest.pending_request > 0 && { pendingRequest: latest.pending_request }),
         ...(Number.isSafeInteger(latest.tokens) && latest.tokens > 0 && { tokens: latest.tokens }),
         toolCount: tools.length, finishedTools: tools.filter(tool => tool?.status !== 'called').length,
         replyLength: latest.text?.length ?? 0
@@ -427,7 +428,8 @@ export class CageClaude {
     // Cage returns a bounded transcript with turns ordered oldest to newest.
     // Keep IDs rather than array indexes as anchors across concurrent writes.
     const entries = [];
-    for (const turn of normalizeTurns(view.turns).reverse()) {
+    const turns = normalizeTurns(view.turns).reverse();
+    for (const turn of turns) {
       if (typeof turn?.id !== 'string' || turn.status === 'queued') continue;
       if (typeof turn.text === 'string' && turn.text) entries.push({ turnId: turn.id,
         item: { id: turn.id + ':assistant', type: 'agentMessage', phase: phase(turn) === 'completed' ? 'final_answer' : 'commentary',
@@ -436,9 +438,19 @@ export class CageClaude {
         item: { id: turn.id + ':user', type: 'userMessage', clientId: operations.get(turn.id),
           content: [{ type: 'text', text: turn.prompt }] } });
     }
-    return readPublicPage({ target, sessionId: id, workspacePath: view.workspace }, { ...options, preserveBudget: true },
+    const page = await readPublicPage({ target, sessionId: id, workspacePath: view.workspace }, { ...options, preserveBudget: true },
       async () => ({ kind: 'cage-turns', anchor: entries[0]?.item.id ?? null, entries,
         truncated: view.history_truncated === true, nextCursor: null }));
+    if (options.includeTurnRuntime) {
+      for (const message of page.messages) {
+        if (message.role !== 'assistant' || message.phase !== 'final_answer') continue;
+        const turn = turns.find(row => row.id === message.turnId);
+        if (turn?.status === 'completed' && ['low', 'medium', 'high', 'xhigh', 'max'].includes(turn.effort)) {
+          message.runtime = { thinking: turn.effort };
+        }
+      }
+    }
+    return page;
   }
 
   projects() { return [...this.workspaces.keys()].map(workspace => ({ path: workspace, label: workspaceLabel(workspace) })); }

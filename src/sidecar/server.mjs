@@ -773,7 +773,10 @@ export async function startSidecar({
         const inUse = grouped && archived && (row.state === 'active' || row.state === 'waiting_approval'
           || (turnId && row.latestTurn?.id && row.latestTurn.id !== turnId)
           || preference(target + ':' + row.sessionId).mainSession);
-        return { ...row, discussion: { id, title, archived, attention: attention || Boolean(inUse), ...(grouped && { grouped }) } };
+        const autoTitle = entry.displayTitle && row.cli && !row.desktop
+          && (!row.title || row.title === row.sessionId || /^\s*\[?AGY_BRIDGE_OP\b/i.test(row.title));
+        return { ...row, ...(autoTitle && { title: entry.displayTitle }),
+          discussion: { id, title, archived, attention: attention || Boolean(inUse), ...(grouped && { grouped }) } };
       };
       if (info.sessions) info.sessions = info.sessions.map(describe);
       if (info.catalog?.sessions) info.catalog = { ...info.catalog, sessions: info.catalog.sessions.map(describe) };
@@ -1060,11 +1063,13 @@ export async function startSidecar({
       const dshFrame = dashboardPage && (embed === 'dsh' || embed === '101-dsh');
       const dshPolicy = { 'Content-Security-Policy': embed === '101-dsh'
         ? 'frame-ancestors http://127.0.0.1:3081' : 'frame-ancestors dsh-app://app' };
-      if (request.method === 'GET' && url.pathname === '/discussion.html' && dashboardPage) {
+      if (request.method === 'GET' && url.pathname === '/discussion.html' && (dashboardPage || uiToken)) {
         response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
-          'X-Content-Type-Options': 'nosniff', ...(dshFrame ? dshPolicy : { 'Content-Security-Policy': "frame-ancestors 'self'" }) });
-        return response.end((await pages(true)).discussion.replace("const dashboardToken = '';",
-          'const dashboardToken = ' + JSON.stringify(dashboardToken) + ';'));
+          'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
+          ...(dshFrame ? dshPolicy : dashboardPage && { 'Content-Security-Policy': "frame-ancestors 'self'" }) });
+        const { discussion } = await pages(true);
+        return response.end(dashboardPage ? discussion.replace("const dashboardToken = '';",
+          'const dashboardToken = ' + JSON.stringify(dashboardToken) + ';') : discussion);
       }
       if (request.method === 'GET' && ['/', '/ui.html'].includes(url.pathname)) {
         response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
@@ -1105,8 +1110,8 @@ export async function startSidecar({
         if (connected !== hasHost() && adapters[antigravityCatalogTarget]?.setDesktopHost) heartbeat.nudge(antigravityCatalogTarget);
         return answer(200, { ok: true });
       }
-      const queueViaUi = url.pathname === '/api/dispatch-queue' && !request.headers['x-bridge-token']
-        && (fromDashboard || relayed || (uiToken && tokenMatches(request.headers['x-sidecar-token'], uiToken)));
+      const authenticatedUi = fromDashboard || relayed || (uiToken && tokenMatches(request.headers['x-sidecar-token'], uiToken));
+      const queueViaUi = url.pathname === '/api/dispatch-queue' && !request.headers['x-bridge-token'] && authenticatedUi;
       const internal = !queueViaUi && ['/api/nudge', '/api/catalog', '/api/origin-dispatch', '/api/dispatch-queue', '/api/origin-answer', '/api/acp', '/api/temporary-create', '/api/discussion-mcp', '/api/notify-main-mcp'].includes(url.pathname);
       if (internal && !tokenMatches(request.headers['x-bridge-token'], nudgeToken)) return answer(401, { error: 'invalid_token' });
       if (!internal && !fromDashboard && !relayed && (dashboardListener || independent
@@ -1214,7 +1219,7 @@ export async function startSidecar({
       }
       if (['/api/discussions', '/api/discussion-mcp'].includes(url.pathname)) {
         const viaMcp = url.pathname === '/api/discussion-mcp';
-        if (!viaMcp && !fromDashboard && !relayed) return answer(401, { error: 'invalid_token' });
+        if (!viaMcp && !authenticatedUi) return answer(401, { error: 'invalid_token' });
         const origin = viaMcp && await verifyOrigin(body.proof);
         if (viaMcp && !origin) return answer(200, { error: '当前 Cage 会话的发起凭证不可用' });
         if (viaMcp && !['create', 'read', 'post', 'list', 'recall'].includes(body.action)) return answer(200, { error: '讨论室操作不可用' });
@@ -1388,7 +1393,7 @@ export async function startSidecar({
         return answer(200, view(relayed));
       }
       if (url.pathname === '/api/cage-quota/reset') {
-        if (!fromDashboard && !relayed && !(uiToken && tokenMatches(request.headers['x-sidecar-token'], uiToken))) {
+        if (!authenticatedUi) {
           return answer(401, { error: 'invalid_token' });
         }
         if (Object.keys(body).length) return answer(400, { error: 'invalid_quota_reset' });

@@ -218,6 +218,9 @@ body > .status { grid-row: 2; }
   .wide-only, #rooms, .wide-minutes, .room-heading { display: none; }
   .narrow-only { display: inline-flex; align-items: center; }
   #layout { grid-template: "intro" auto "members" auto "stream" minmax(0,1fr) "post" auto / minmax(0,1fr); }
+  #layout.room-directory { grid-template: "rooms" minmax(0,1fr) / minmax(0,1fr); }
+  #layout.room-directory > :not(#rooms) { display: none; }
+  #layout.room-directory #rooms { display: block; border: 0; }
   #intro, #post, #stream { padding-left: 16px; padding-right: 16px; }
   #details { border: 0; border-bottom: 1px solid var(--line); background: #fafbfc; padding: 10px 16px; overflow: auto; }
   .member-list { display: flex; }
@@ -299,7 +302,7 @@ progress::-webkit-progress-value { background: var(--blue); border-radius: 4px; 
 .member-card .ok::before { content: '✓ '; }
 .member-card .info::before { content: '● '; }
 .turn-progress { grid-column: 1 / -1; color: var(--sub); font-size: 11px; font-variant-numeric: tabular-nums;
-  line-height: 1.4; overflow-wrap: anywhere; }
+  line-height: 1.4; overflow-wrap: anywhere; white-space: pre-line; }
 .turn-progress[data-quiet] { color: var(--gold); }
 .wide-minutes { font-size: 13px; }
 .wide-minutes > button { display: block; margin-top: 16px; width: 100%; color: var(--blue); background: var(--soft); }
@@ -510,7 +513,7 @@ mark { background: var(--soft); color: var(--blue); border-radius: 4px; padding:
           <option value="grouped">讨论时分组显示，结束后自动归档</option>
           <option value="hidden">全程隐藏，按需在讨论室查看</option>
         </select>
-        <small class="muted">仅影响新建的专用会话。AGY 使用后台 CLI，DSH 仅在指挥中心分组。置顶或接管的会话会保留。</small>
+        <small class="muted">仅影响新建的专用会话。AGY 可从侧栏「讨论室」查看，DSH 仅在指挥中心分组。置顶或接管的会话会保留。</small>
       </label>
       <label class="full">原始议题 <textarea name="topic" required maxlength="24000"></textarea></label>
     </div>
@@ -589,7 +592,7 @@ const memberStates = { thinking: '思考中', replied: '已回复', not_spoken: 
   ready: '已就绪', unanswered: '未回应', offline: '会话离线', pending_start: '等待开始', not_joined: '未加入' };
 const labels = { 'win-codex': '约翰', '101-codex': '马克', 'win-dsh': '大肥鱼', '101-dsh': '小肥鱼',
   'cage-claude': '克小姐', 'win-antigravity': '吉米尼' };
-const headers = { 'Content-Type': 'application/json', 'X-Sidecar-Token': dashboardToken || window.sidecar?.token || '' };
+let token = dashboardToken || new URLSearchParams(location.search).get('token') || '';
 const status = (message, id = 'status') => { $(id).textContent = readableError(message); };
 let room;
 let activeRoom;
@@ -625,13 +628,14 @@ function option(value, label = value) {
 async function api(url, body) {
   if (nativePanel) return nativePanel.request(url, body);
   const send = window.sidecar?.fetch || fetch;
+  const headers = { 'Content-Type': 'application/json', 'X-Sidecar-Token': token || window.sidecar?.token || '' };
   const submit = () => send(url, body ? { method: 'POST', headers, body: JSON.stringify(body) } : { headers });
   let res = await submit();
   if (dashboardToken && res.status === 401 && (await res.clone().json().catch(() => ({}))).error === 'invalid_token') {
     const auth = await send('/api/dashboard-session?dashboard=1', { redirect: 'error', cache: 'no-store' });
     const replacement = auth.ok && (await auth.json()).token;
     if (/^[a-f0-9]{64}$/.test(replacement)) {
-      headers['X-Sidecar-Token'] = replacement;
+      headers['X-Sidecar-Token'] = token = replacement;
       res = await submit();
     }
   }
@@ -644,7 +648,7 @@ async function api(url, body) {
 const discuss = body => api('/api/discussions', body);
 const configuredTargets = () => Object.keys(targets).filter(target => !targets[target].readOnly);
 async function refreshTargets() {
-  const [state, limits] = await Promise.all([api('/api/state?dashboard=1'), discuss({ action: 'targets' })]);
+  const [state, limits] = await Promise.all([api(stateUrl), discuss({ action: 'targets' })]);
   targets = state.targets ?? {};
   localDiscussionTargets = limits.targets.filter(target => targets[target] && !targets[target].readOnly);
 }
@@ -1020,16 +1024,24 @@ function updateProgress(line, member) {
   const progress = member.progress;
   line.hidden = !progress;
   if (!progress) return;
-  const { tokens, tools, quietSeconds, stale } = progress;
+  const { tokens, tools, finishedTools, activity, replyLength, pendingRequest, elapsedSeconds, quietSeconds, stale } = progress;
   const quiet = stale || quietSeconds >= 30;
-  const time = quietSeconds < 60 ? quietSeconds + '秒' : Math.floor(quietSeconds / 60) + '分' + quietSeconds % 60 + '秒';
+  const duration = seconds => seconds < 60 ? seconds + '秒' : Math.floor(seconds / 60) + '分' + seconds % 60 + '秒';
   const usage = tokens >= 1000 ? (Math.round(tokens / 100) / 10).toFixed(1) + 'k' : String(tokens ?? '');
-  const activity = stale ? '状态待核实' : quiet ? time + '未更新'
-    : tools ? tools + ' 次工具调用' : usage ? '' : '等待用量上报';
-  line.textContent = [usage, activity].filter(Boolean).join(' · ');
+  const elapsed = elapsedSeconds == null ? '' : '已用 ' + duration(elapsedSeconds);
+  const toolText = tools ? (finishedTools == null ? tools + ' 次工具调用' : '工具 ' + finishedTools + '/' + tools) : '';
+  const events = activity ? '活动 ' + activity + ' 次' : '';
+  const output = replyLength ? '回复 ' + replyLength + ' 字' : '';
+  const detail = [toolText, output, events].filter(Boolean).join(' · ');
+  const pending = pendingRequest && !stale ? '第 ' + pendingRequest + ' 次请求，待回执' : '';
+  const warning = stale ? '采样中断 · 状态待核实' : quiet ? duration(quietSeconds) + '无新活动' : '';
+  const summary = [elapsed, usage].filter(Boolean).join(' · ');
+  const waiting = !detail && !pending && !usage && !warning ? '等待首次上报' : '';
+  line.textContent = [summary, detail, pending, waiting, warning].filter(Boolean).join('\n');
   line.toggleAttribute('data-quiet', quiet);
   line.title = (usage ? '本轮累计 ' + usage + (member.target === 'cage-claude' ? '（含缓存读写）' : '') : '本轮尚无用量数据')
-    + (stale ? '，暂时读不到最新状态' : '，已连续 ' + time + ' 未观察到新进展。用量可能分批上报。');
+    + (stale ? '，暂时读不到最新状态' : '，距上次进展 ' + duration(quietSeconds))
+    + '。计时从本次监测开始，活动按客户端上报的事件或步骤统计。用量可能延迟上报。';
 }
 
 function renderMembers(value) {
@@ -1410,7 +1422,8 @@ function renderRoom(value, action) {
   details.replaceChildren();
   $('minutes-content').replaceChildren();
   $('post').hidden = value?.state !== 'running';
-  $('room-picker').textContent = (value?.title ?? '讨论室') + ' ▾';
+  const pickerTitle = value?.title ?? '讨论室';
+  $('room-picker').textContent = hostView ? '‹ ' + pickerTitle : pickerTitle + ' ▾';
   $('room-heading').textContent = value?.title ?? '选择讨论或新增讨论';
   $('room-heading').title = $('room-heading').textContent;
   if (!value) {
@@ -1570,6 +1583,7 @@ function renderRoomList(rooms, current) {
           if ($('room-menu').matches(':popover-open')) $('room-menu').hidePopover();
           if ($('member-menu').matches(':popover-open')) $('member-menu').hidePopover();
           activeRoom = item.id;
+          $('layout').classList.remove('room-directory');
           void refresh();
         }, item.id === current);
         control.className = 'room-list-button';
@@ -1598,7 +1612,11 @@ for (const prefix of ['room', 'menu']) {
   };
 }
 $('menu-new').onclick = () => { $('room-menu').hidePopover(); void openCreate(); };
-$('room-picker').addEventListener('click', event => openFloating($('room-menu'), event.currentTarget));
+$('room-picker').addEventListener('click', event => {
+  if (!hostView) return openFloating($('room-menu'), event.currentTarget);
+  $('layout').classList.add('room-directory');
+  $('room-search').focus();
+});
 
 async function refresh() {
   if (refreshing) { refreshAfterApproval = true; return; }
@@ -2175,6 +2193,7 @@ $('create').addEventListener('submit', async event => {
       maxMessages: Number(form.get('maxMessages')), members, recipient: createRecipient.read(members), continuedFrom: continuationId,
       attachments: await createFiles.value() });
     activeRoom = created.id;
+    $('layout').classList.remove('room-directory');
     if (!inRoomScope(created)) { selectedMain = null; onlyMain = false; }
     roomSearch = $('room-search').value = $('menu-search').value = '';
     createFiles.clear();
@@ -2525,6 +2544,9 @@ if (!nativePanel && !dispatchSource) watchPanelSource(locationQuery.get('embed')
   if ($('dispatch-dialog').open) for (const draft of drafts) draft.sourceChanged();
 });
 const panelScope = embed || (codex === null ? '' : '#codex=' + encodeURIComponent(codex));
+const hostView = !nativePanel && !dashboardToken;
+const stateUrl = hostView ? '/api/state' : '/api/state?dashboard=1';
+const roomUrl = hostView ? '/discussion.html' : '/discussion.html?dashboard=1' + panelScope;
 if (nativePanel) {
   for (const link of document.querySelectorAll('#topbar a')) {
     link.removeAttribute('href');
@@ -2535,6 +2557,11 @@ if (nativePanel) {
       link.onkeydown = e => { if (e.key === 'Enter') link.click(); };
     }
   }
+} else if (hostView) {
+  for (const link of document.querySelectorAll('#topbar a')) link.href = '/';
+  $('room-picker').removeAttribute('aria-haspopup');
+  $('room-picker').setAttribute('aria-controls', 'rooms');
+  $('room-picker').title = '返回讨论列表';
 } else if (panelScope) {
   for (const link of document.querySelectorAll('#topbar a')) link.href += panelScope;
 }
@@ -2548,7 +2575,7 @@ function applyRoomTheme(mode) {
 }
 try { applyRoomTheme(window.localStorage.getItem('agent-native-bridge.theme')); } catch { /* optional */ }
 themeControl.disabled = true;
-void api('/api/state?dashboard=1').then(state => applyRoomTheme(state.prefs?.theme))
+void api(stateUrl).then(state => applyRoomTheme(state.prefs?.theme))
   .catch(error => status(error.message)).finally(() => { themeControl.disabled = false; });
 themeControl.onclick = async () => {
   const old = document.documentElement.dataset.theme;
@@ -2567,6 +2594,8 @@ const panelVersion = versionControl('discussion', () => {
 });
 if (panelVersion.resume) {
   ({ activeRoom, selectedMain, onlyMain } = panelVersion.resume);
+} else if (hostView && !locationQuery.has('dispatch') && !locationQuery.has('hostTarget')) {
+  $('layout').classList.add('room-directory');
 }
 await refresh();
 if (panelVersion.resume?.message && activeRoom === panelVersion.resume.activeRoom) {
@@ -2574,12 +2603,12 @@ if (panelVersion.resume?.message && activeRoom === panelVersion.resume.activeRoo
 }
 setInterval(refresh, 3000);
 if (locationQuery.has('dispatch')) {
-  if (!nativePanel) history.replaceState(null, '', '/discussion.html?dashboard=1' + panelScope);
+  if (!nativePanel) history.replaceState(null, '', roomUrl);
   await openDispatch();
 }
 if (locationQuery.has('hostTarget') && locationQuery.has('hostSession')) {
   const prefill = { target: locationQuery.get('hostTarget'), sessionId: locationQuery.get('hostSession') };
-  if (!nativePanel) history.replaceState(null, '', '/discussion.html?dashboard=1' + panelScope);
+  if (!nativePanel) history.replaceState(null, '', roomUrl);
   await openCreate(prefill);
 }
 </script>

@@ -127,6 +127,7 @@ export class AntigravityAcp {
       }
       if (update.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
         row.reply = (row.reply + update.content.text).slice(0, 128_000);
+        row.runtime.replyLength = row.reply.length;
       }
       if (update.sessionUpdate === 'tool_call') row.runtime.stage = redact(String(update.title ?? '调用工具')).slice(0, 120);
       if (['tool_call', 'tool_call_update'].includes(update.sessionUpdate) && typeof update.toolCallId === 'string') {
@@ -136,6 +137,8 @@ export class AntigravityAcp {
           status: ['pending', 'in_progress', 'completed', 'failed'].includes(update.status) ? update.status : prior?.status ?? 'pending'
         });
         if (row.toolCalls.size > 30) row.toolCalls.delete(row.toolCalls.keys().next().value);
+        row.runtime.toolCount = row.toolCalls.size;
+        row.runtime.finishedTools = [...row.toolCalls.values()].filter(tool => ['completed', 'failed'].includes(tool.status)).length;
       }
       const usage = update.usage;
       if (Number.isFinite(usage?.totalTokens)) row.runtime.tokens = usage.totalTokens;

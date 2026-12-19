@@ -72,6 +72,17 @@ async function fixture(t, reply, settings = {}) {
 
 const returnArgs = (operationId, sessionId = session) => ({ sessionId, expectedWorkspace: workspace, operationId, prompt: '回执' });
 
+test('Cage 按就绪轮次读取实际强度，跳过其他轮次和非法值，普通读取不带运行数据', async t => {
+  const ready = { id: turn, text: 'READY {"thinking":"未报告"}', status: 'completed', effort: 'xhigh' };
+  const f = await fixture(t, () => detail(session, { turns: [ready, { ...ready, id: other, effort: 'low' }] }));
+  const cage = f.make();
+  const read = async includeTurnRuntime => (await cage.read(session, { turnId: turn, includeTurnRuntime })).messages[0];
+  assert.equal((await read(false)).runtime, undefined);
+  assert.deepEqual((await read(true)).runtime, { thinking: 'xhigh' });
+  ready.effort = 'unknown';
+  assert.equal((await read(true)).runtime, undefined);
+});
+
 async function cageRecallFixture(t) {
   const turns = [];
   const { make, directory } = await fixture(t, ({ method, body }) => {
@@ -112,6 +123,19 @@ test('Cage 只展示当前派单上报的用量和工具数量，审批、完成
   assert.equal(first.progress.tokens, 378);
   assert.equal(first.progress.tools, 1);
   assert.ok(!JSON.stringify(first).includes('private'));
+  turns[0].pending_request = 2;
+  await engine.tick();
+  assert.equal((await read()).progress.pendingRequest, 2);
+  delete turns[0].pending_request;
+  turns[0].tools[0].status = 'completed';
+  turns[0].text = '仅统计长度';
+  await engine.tick();
+  const progress = (await read()).progress;
+  assert.equal(progress.tokens, 378);
+  assert.equal(progress.finishedTools, 1);
+  assert.equal(progress.pendingRequest, undefined);
+  assert.equal(progress.replyLength, 5);
+  assert.ok(!JSON.stringify(progress).includes(turns[0].text));
   turns[0].approval = { tool: 'Shell' };
   await engine.tick();
   assert.equal((await read()).progress, undefined);

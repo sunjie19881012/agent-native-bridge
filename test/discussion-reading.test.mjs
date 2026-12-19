@@ -7,23 +7,30 @@ test('思考中显示实测用量，采样异常和暂未上报分别提示，�
   const update = new Function(page.slice(page.indexOf('function updateProgress('), page.indexOf('function renderMembers('))
     + '\nreturn updateProgress;')();
   const line = { toggleAttribute(key, value) { this[key] = value; } };
-  const member = { target: 'cage-claude', progress: { quietSeconds: 4 } };
+  const member = { target: 'cage-claude', progress: { quietSeconds: 4, elapsedSeconds: 4 } };
   update(line, member);
-  assert.equal(line.textContent, '等待用量上报');
+  assert.equal(line.textContent, '已用 4秒\n等待首次上报');
+  member.progress.activity = 12;
+  update(line, member);
+  assert.equal(line.textContent, '已用 4秒\n活动 12 次');
+  delete member.progress.activity;
   for (const [tokens, label] of [[999, '999'], [1000, '1.0k'], [1150, '1.2k'], [12386, '12.4k']]) {
     member.progress.tokens = tokens;
     update(line, member);
-    assert.equal(line.textContent, label);
+    assert.equal(line.textContent, '已用 4秒 · ' + label);
     assert.ok(line.title.startsWith('本轮累计 ' + label + '（含缓存读写）'));
   }
-  Object.assign(member.progress, { tokens: 1234, tools: 3 });
+  Object.assign(member.progress, { tokens: 1234, tools: 3, finishedTools: 2, replyLength: 453, elapsedSeconds: 71 });
   update(line, member);
-  assert.equal(line.textContent, '1.2k · 3 次工具调用');
+  assert.equal(line.textContent, '已用 1分11秒 · 1.2k\n工具 2/3 · 回复 453 字');
   member.progress.quietSeconds = 33;
+  member.progress.pendingRequest = 2;
   update(line, member);
-  assert.match(line.textContent, /33秒未更新/);
+  assert.match(line.textContent, /33秒无新活动/);
+  assert.match(line.textContent, /第 2 次请求，待回执/);
   member.progress.stale = true;
   update(line, member);
+  assert.doesNotMatch(line.textContent, /待回执/);
   assert.match(line.textContent, /状态待核实/);
   update(line, {});
   assert.equal(line.hidden, true);

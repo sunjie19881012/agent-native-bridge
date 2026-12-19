@@ -40,6 +40,7 @@ export function discussionSessionIndex(rooms) {
       const workspace = workspaceKey(member.target, member.workspacePath);
       if (!workspace) continue;
       index.set(key, { workspace, id: room.id, title: room.title, archived: room.state === 'finished',
+        ...(member.target === 'win-antigravity' && { displayTitle: room.title + ' · ' + (member.name || nicknames[member.target]) }),
         ...(room.sessionMode === 'grouped' && { grouped: true, turnId: member.discussionTurnId }),
         attention: room.state === 'failed' || Boolean(member.error || member.lostJob || member.job?.nativeApproval
           || member.status === 'waiting_approval' || member.takenOver || member.sidebar === 'kept') });
@@ -130,9 +131,15 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     const prior = previous?.turnId === turnId ? previous : undefined;
     const now = clock();
     const tokens = Number.isSafeInteger(runtime.tokens) && runtime.tokens > 0 ? runtime.tokens : prior?.tokens;
-    const tools = runtime.toolCount;
-    const signal = JSON.stringify([tokens, tools, runtime.finishedTools, runtime.replyLength, runtime.activity]);
-    samples.set(job, { turnId, tokens, tools, signal, sampledAt: now, changedAt: prior?.signal === signal ? prior.changedAt : now });
+    const count = value => Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+    const tools = count(runtime.toolCount);
+    const finishedTools = count(runtime.finishedTools);
+    const replyLength = count(runtime.replyLength);
+    const activity = count(runtime.activity);
+    const pendingRequest = count(runtime.pendingRequest);
+    const signal = JSON.stringify([tokens, tools, finishedTools, replyLength, activity, pendingRequest]);
+    samples.set(job, { turnId, tokens, tools, finishedTools, replyLength, activity, pendingRequest, signal,
+      startedAt: prior?.startedAt ?? now, sampledAt: now, changedAt: prior?.signal === signal ? prior.changedAt : now });
   }
 
   function showProgress(room, projection) {
@@ -144,8 +151,9 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       if (job?.stage !== 'observe') continue;
       const current = samples.get(job);
       if (!current) continue;
-      const { tokens, tools, sampledAt, changedAt } = current;
-      member.progress = { tokens, tools, quietSeconds: Math.floor((now - changedAt) / 1000),
+      const { tokens, tools, finishedTools, replyLength, activity, pendingRequest, startedAt, sampledAt, changedAt } = current;
+      member.progress = { tokens, tools, finishedTools, replyLength, activity, pendingRequest,
+        elapsedSeconds: Math.floor((now - startedAt) / 1000), quietSeconds: Math.floor((now - changedAt) / 1000),
         stale: now - sampledAt > 15000 };
     }
   }
@@ -653,7 +661,9 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       const tracking = job.stage === 'observe' && member.status === 'thinking';
       const identify = tracking && member.target === 'win-codex' && !job.turnId && !samples.get(job)?.turnId;
       try {
-        session = await adapter.status(member.sessionId, identify ? { progressOperation: job.opMarker ?? job.operationId } : undefined);
+        const options = tracking && member.target === 'win-codex'
+          ? { progress: true, ...(identify && { progressOperation: job.opMarker ?? job.operationId }) } : undefined;
+        session = await adapter.status(member.sessionId, options);
       } catch { /* Repeated timeouts mark the member unanswered. */ }
       if (member.job !== job) return;
       if (!session || session.state === 'offline' || workspaceKey(member.target, session.workspacePath) !== workspaceKey(member.target, member.workspacePath)) {
@@ -708,7 +718,9 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         if (member.job !== job) return;
         turn = found[operationId];
       }
-      const page = await adapter.read(member.sessionId, { limit: 20, maxChars: 24_000, turnId: turn });
+      const cage = member.target === 'cage-claude';
+      const page = await adapter.read(member.sessionId, { limit: 20, maxChars: 24_000, turnId: turn,
+        ...(cage && job.kind === 'ready' && { includeTurnRuntime: true }) });
       if (member.job !== job) return;
       turn ??= page.messages.find(row => row.role === 'user' && row.turnId !== job.beforeTurnId
         && hasDispatchedTurn([row], row.turnId, operationId))?.turnId;
@@ -724,10 +736,12 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       const answers = turn ? page.messages.filter(msg => msg.turnId === turn && msg.role === 'assistant' && msg.phase !== 'commentary') : [];
       const answer = answers.map(msg => msg.text).join('\n\n').trim();
       if (turn && turn === latest?.id && !doneStates.includes(latestStatus)) return;
-      const cage = member.target === 'cage-claude';
       const apiError = cage && /^API Error:/i.test(answer);
       if (answer && !apiError && (turn !== latest?.id || latestStatus === 'completed')) {
-        storeTurn(room, member, job, answer, turn === latest?.id ? session.runtime : undefined);
+        // READY 可能已被下一轮或后台通知顶掉，只取本次派发的回复元数据。
+        const runtime = turn === latest?.id ? session.runtime : undefined;
+        const thinking = cage && job.kind === 'ready' && /^\s*READY\b/i.test(answer) && answers.at(-1)?.runtime?.thinking;
+        storeTurn(room, member, job, answer, thinking ? { ...runtime, thinking } : runtime);
       } else if (job.stage === 'recover' && job.verifyOnly) {
         fail(member, member.error ?? '原会话已变化，未重发，请先核对', job);
       } else if (job.stage === 'recover') {
