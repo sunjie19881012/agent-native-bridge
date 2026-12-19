@@ -114,7 +114,7 @@ test('Codex 本地市场包含线程入口、内置看板和讨论室，面板�
   assert.deepEqual(resource._meta.ui.csp.connectDomains, []);
 });
 
-test('Codex 面板原地更新时变更资源地址，已打开的线程和重连的旧标签仍能读取新版', async () => {
+test('Codex 面板更新和重新发现工具时保留原入口，当前线程和重连的旧标签仍能读取新版', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'codex-panel-update-'));
   await buildMarketplace(root);
   const dir = path.join(root, 'plugins', 'agent-command-center');
@@ -126,22 +126,24 @@ test('Codex 面板原地更新时变更资源地址，已打开的线程和重�
     return rpc;
   };
   const rpc = await connect();
-  const resourceUri = async () => (await rpc('tools/list')).result.tools[0]._meta.ui.resourceUri;
-  const first = await resourceUri();
-  assert.match(first, /^ui:\/\/command-center\/panel-[a-f0-9]{16}\.html$/);
-  assert.equal(first, await resourceUri());
+  const tools = (await rpc('tools/list')).result.tools;
+  const first = tools[0]._meta.ui.resourceUri;
+  assert.equal(first, 'ui://command-center/panel-95c1048e8337881a.html');
+  const _meta = { threadId: randomUUID() };
+  const { panel } = (await rpc('tools/call', { name: 'command_center', arguments: {}, _meta })).result._meta;
   const updated = '<html>更新后的会话面板</html>';
   await writeFile(path.join(dir, 'panel.html'), updated);
-  const next = await resourceUri();
-  assert.notEqual(next, first);
-  assert.equal((await rpc('resources/list')).result.resources[0].uri, next);
+  const result = await rpc('tools/call', { name: 'panel_request', arguments: { panel, path: '/panel/update' }, _meta });
+  assert.equal(result.result._meta.data.html, updated);
   for (const client of [rpc, await connect()]) {
-    for (const uri of ['ui://command-center/panel.html', first, next]) {
+    assert.deepEqual((await client('tools/list')).result.tools, tools);
+    assert.equal((await client('resources/list')).result.resources[0].uri, first);
+    for (const uri of ['ui://command-center/panel.html', 'ui://command-center/panel-2421180ccaa56e95.html', first]) {
       const [page] = (await client('resources/read', { uri })).result.contents;
       assert.equal(page.uri, uri);
       assert.equal(page.text, updated);
     }
-    for (const uri of [next + '?x', 'ui://command-center/../server.mjs', 'ui://other/panel.html', [next]]) {
+    for (const uri of [first + '?x', 'ui://command-center/../server.mjs', 'ui://other/panel.html', [first]]) {
       assert.equal((await client('resources/read', { uri })).error.code, -32002);
     }
   }

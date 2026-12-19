@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { join } from 'node:path';
@@ -30,10 +30,11 @@ const panelMime = 'text/html;profile=mcp-app';
 // Restored tabs may still request an older build or the original unversioned URL.
 // These aliases always read the same local file. Never resolve paths from client input.
 const panelUri = /^ui:\/\/command-center\/panel(?:-[a-f0-9]{16})?\.html$/;
-function panelResource(text) {
-  const version = createHash('sha256').update(text).digest('hex').slice(0, 16);
-  return { name: panelName, uri: 'ui://command-center/panel-' + version + '.html', mimeType: panelMime };
-}
+// Keep the URI shipped with b796311 on both desktops. Changing it on a catalog
+// refresh invalidates open Codex tabs. panelBuild and /panel/update handle freshness.
+const panelResource = Object.freeze({
+  name: panelName, uri: 'ui://command-center/panel-95c1048e8337881a.html', mimeType: panelMime
+});
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 const readRoutes = ['/api/state', '/api/summary', '/api/projects'];
 const writeRoutes = ['/api/refresh', '/api/prefs', '/api/create', '/api/dispatch-queue', '/api/dispatch-queue/edit', '/api/notify-main',
@@ -163,8 +164,7 @@ export function createPanelServer({ port = 17788, request = fetch, html, target 
     if (method === 'ping') return ok({});
     if (!initialized) return error(-32002, 'Server not initialized');
     if (method === 'tools/list' || method === 'resources/list') {
-      const resource = panelResource(readPanel());
-      return method === 'tools/list' ? ok({ tools: panelTools(resource.uri) }) : ok({ resources: [resource] });
+      return method === 'tools/list' ? ok({ tools: panelTools(panelResource.uri) }) : ok({ resources: [panelResource] });
     }
     if (method === 'resources/templates/list') return ok({ resourceTemplates: [] });
     if (method === 'resources/read') {
