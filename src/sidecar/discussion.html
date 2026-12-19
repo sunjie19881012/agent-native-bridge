@@ -276,6 +276,21 @@ body > .status { grid-row: 2; }
 .room-toolbar { margin-top: 8px; gap: 10px; color: var(--sub); font-size: 12px; }
 .room-toolbar span { white-space: nowrap; }
 #room-approvals { max-height: min(26vh, 240px); overflow: auto; }
+.decision-link, .decision-note, .decision-count { background: var(--cream); color: var(--gold); }
+.decision-link { width: 100%; margin-top: 7px; display: flex; align-items: center; justify-content: space-between;
+  border: 1px solid color-mix(in srgb, var(--gold) 32%, transparent); border-radius: 9px; padding: 6px 10px; gap: 6px; }
+.decision-link span { font-size: 12px; }
+.decision-count { font-size: 12px; font-weight: 600; margin-inline-start: 5px; padding: 2px 6px; border-radius: 5px; }
+.decision-note { border-left: 3px solid var(--gold); border-radius: 8px; margin: 14px 0; padding: 8px 12px; }
+.decision-note .decision-link { background: transparent; border: 0; padding: 0; margin: 0; }
+.decision-note ol, #decision-items { padding-left: 24px; line-height: 1.55; overflow-wrap: anywhere; color: var(--ink); }
+.decision-note li { margin: 5px 0; }
+.decision-note li::marker, #decision-items li::marker { color: var(--gold); font-weight: bold; }
+#decision-dialog { width: min(630px, 96vw); padding: 0 18px; }
+#decision-dialog .row { position: sticky; top: 0; padding: 14px 0; background: var(--surface); border-bottom: 1px solid var(--line); }
+#decision-items li { padding: 10px 0; border-bottom: 1px solid var(--line); }
+#decision-items p { margin: 6px 0 0; }
+#decision-items b { font-size: 12px; margin-right: 8px; color: var(--sub); }
 .room-approval { margin-top: 7px; padding: 9px 12px; border-radius: 9px; background: var(--cream);
   color: var(--ink); font-size: 13px; display: flex; align-items: center; flex-wrap: wrap; gap: 7px 12px; }
 .room-approval p { margin: 0; flex: 1 1 240px; overflow-wrap: anywhere; white-space: pre-wrap; }
@@ -443,6 +458,7 @@ mark { background: var(--soft); color: var(--blue); border-radius: 4px; padding:
         <div class="row" id="room-controls"></div>
       </div>
       <div class="room-toolbar" id="room-track"></div>
+      <div id="room-decisions"></div>
       <div id="room-approvals" aria-live="polite"></div>
     </section>
     <section id="stream" aria-label="讨论消息" tabindex="0"></section>
@@ -474,6 +490,11 @@ mark { background: var(--soft); color: var(--blue); border-radius: 4px; padding:
 </div>
 <div id="room-actions" class="float-panel" popover="auto" aria-label="讨论操作"></div>
 <div id="member-menu" class="float-panel" popover="auto" aria-label="成员详情"></div>
+<dialog id="decision-dialog" aria-labelledby="decision-heading">
+  <div class="row"><h2 class="grow" id="decision-heading">待你决定</h2><button type="button" data-close="decision-dialog">关闭</button></div>
+  <p id="decision-source" class="muted"></p>
+  <ol id="decision-items"></ol>
+</dialog>
 <dialog id="minutes-drawer" aria-labelledby="minutes-title">
   <div class="row"><h2 class="grow" id="minutes-title">主持人纪要</h2><button type="button" data-close="minutes-drawer">关闭</button></div>
   <div id="minutes-content"></div>
@@ -1087,7 +1108,47 @@ function renderMembers(value) {
   return list;
 }
 
+function decisionSource({ fromMinutes, sequence, items, previousCount }) {
+  if (!fromMinutes) return '主持人 #' + sequence + ' · 请核对后续批复';
+  return '最终纪要' + (previousCount && previousCount !== items.length ? ' · 主持人 #' + sequence + ' 原列 ' + previousCount + ' 项' : '');
+}
+
+function decisionLink(decisions) {
+  const link = button('', () => {
+    const dialog = $('decision-dialog');
+    dialog.showModal();
+    dialog.scrollTop = 0;
+  });
+  link.className = 'decision-link';
+  link.setAttribute('aria-haspopup', 'dialog');
+  link.append(node('strong', '待你决定 · ' + decisions.items.length + ' 项'), node('span', '查看意见与建议 ›'));
+  return link;
+}
+
+function renderDecisions(value, sameRoom) {
+  const decisions = value?.decisions;
+  const dialog = $('decision-dialog');
+  if (dialog.open && (!sameRoom || !decisions)) dialog.close();
+  $('room-decisions').replaceChildren();
+  $('decision-items').replaceChildren();
+  if (!decisions) return;
+  $('room-decisions').append(decisionLink(decisions));
+  $('decision-heading').textContent = '待你决定 · ' + decisions.items.length + ' 项';
+  $('decision-source').textContent = decisionSource(decisions);
+  for (const item of decisions.items) {
+    const li = node('li');
+    li.append(node('strong', item.title));
+    for (const detail of item.details ?? []) {
+      const p = node('p');
+      p.append(node('b', detail.name), document.createTextNode(detail.text));
+      li.append(p);
+    }
+    $('decision-items').append(li);
+  }
+}
+
 function renderMinutes(where, value) {
+  if (value.decisions) where.append(decisionLink(value.decisions));
   if (value.recipient) {
     const main = value.recipient;
     where.append(node('p', '结论接收方 · ' + recipientName(main), 'recipient-note'));
@@ -1107,7 +1168,7 @@ function renderMinutes(where, value) {
   where.append(note ? renderMarkdown(note) : node('p', '暂无纪要', 'muted'));
   for (const heading of where.querySelectorAll('h1,h2,h3,h4')) {
     if (/共识|已达成/.test(heading.textContent)) heading.className = 'consensus';
-    if (/待.*拍板|分歧|待确认/.test(heading.textContent)) heading.className = 'pending';
+    if (/待.*(?:拍板|决定|决策|确认)|分歧/.test(heading.textContent)) heading.className = 'pending';
   }
   if (value.summaryPath || value.summaryError) {
     where.append(node('small', value.summaryPath ?? readableError(value.summaryError), 'pre'));
@@ -1416,6 +1477,7 @@ function renderRoom(value, action) {
   const overviewScroll = details.querySelector('.participation-list')?.scrollTop ?? 0;
   controls.replaceChildren();
   toolbar.replaceChildren();
+  renderDecisions(value, sameRoom);
   $('room-approvals').replaceChildren(...(value?.members ?? []).filter(member => member.question)
     .map(member => approvalCard(value, member)));
   stream.replaceChildren();
@@ -1492,8 +1554,21 @@ function renderRoom(value, action) {
         to: (entry.to ?? []).map(id => value.members.find(member => member.id === id)).filter(Boolean).map(member => '@' + displayName(member)) });
       row.id = 'message-' + (entry.id ?? entry.sequence);
       row.dataset.round = group.number;
+      if (value.decisions?.previousCount && entry.sequence === value.decisions.sequence) {
+        row.querySelector('.message-head').append(node('span', '待决策 · ' + value.decisions.previousCount + ' 项', 'decision-count'));
+      }
       stream.append(row);
     }
+  }
+  const decisions = value.decisions;
+  if (decisions && !reading.speaker && (['closing', 'finished'].includes(value.state)
+      || value.messages.at(-1)?.sequence !== decisions.sequence)) {
+    const note = node('section', undefined, 'decision-note');
+    note.id = 'decision-note';
+    const list = node('ol');
+    for (const item of decisions.items) list.append(node('li', item.title));
+    note.append(decisionLink(decisions), node('small', decisionSource(decisions)), list);
+    stream.append(note);
   }
   if (reading.speaker && !stats.get(reading.speaker)?.count) {
     stream.append(node('p', '该成员尚未发言', 'muted'));
@@ -1576,7 +1651,10 @@ function renderRoomList(rooms, current) {
       const folded = group === 'archive' || group === 'hidden';
       const section = node(folded ? 'details' : 'section');
       section.dataset.group = group;
-      section.append(node(folded ? 'summary' : 'small', label + ' · ' + items.length, folded ? '' : 'date-heading'));
+      const pendingRooms = items.filter(item => item.decisionCount).length;
+      const heading = node(folded ? 'summary' : 'small', label + ' · ' + items.length, folded ? '' : 'date-heading');
+      if (folded && pendingRooms) heading.append(node('span', pendingRooms + ' 间有待决策事项', 'decision-count'));
+      section.append(heading);
       if (folded) section.open = Boolean(term) || opened.has(group);
       for (const item of items) {
         const control = button('', () => {
@@ -1589,7 +1667,9 @@ function renderRoomList(rooms, current) {
         control.className = 'room-list-button';
         control.title = item.title;
         const state = roomLabel(item) + (item.hidden && group !== 'hidden' ? ' · 已隐藏' : '');
-        control.append(node('strong', item.title), node('small', state, group === 'attention' ? group : item.state),
+        const stateLabel = node('small', state, group === 'attention' ? group : item.state);
+        if (item.decisionCount) stateLabel.append(node('span', '待决策 ' + item.decisionCount + ' 项', 'decision-count'));
+        control.append(node('strong', item.title), stateLabel,
           node('small', shortTime(item.updatedAt)));
         section.append(control);
       }

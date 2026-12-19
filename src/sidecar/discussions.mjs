@@ -5,6 +5,7 @@ import { supportsApproval, supportsThinking } from '../shared/creation.mjs';
 import { workspaceKey } from '../shared/state.mjs';
 import { hasDispatchedTurn } from '../shared/conversation.mjs';
 import { discussionTasks } from './discussion-tasks.mjs';
+import { discussionDecisions } from './discussion-decisions.mjs';
 import { discussionUpdates, followupContext, hostGuide, writeDiscussionReference } from './discussion-context.mjs';
 
 const roles = ['host', 'lead', 'participant'];
@@ -98,7 +99,7 @@ function publicRoom(room, viewer, full = false, approvalFor, agy) {
   return { id: rest.id, title: rest.title, updatedAt: rest.updatedAt, topic: rest.topic, state: rest.state, round: rest.round,
     sessionMode: room.sessionMode ?? 'hidden', waitingForInput: waitingForInput(room),
     ...(!viewer && { recipient: room.recipient, delivery: room.delivery, hidden: room.hidden === true,
-      continuedFrom: room.continuedFrom }),
+      continuedFrom: room.continuedFrom, decisions: discussionDecisions(room) }),
     settingsVersion: room.settingsVersion ?? 0, maxRounds: rest.maxRounds, maxMessages: rest.maxMessages, phase: room.phase, summary: room.summary, summaryPath: room.summaryPath,
     summaryError: room.summaryError, backgroundStatus: room.backgroundStatus, hostNote: room.hostNote, attachments: room.attachments, conclusionDirectory: room.conclusionDirectory,
     members: members.map(member => {
@@ -473,7 +474,9 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         + (room.messages.findLast(row => row.author === member.id)?.content.slice(0, 1600) ?? '未取得答复')).join('\n');
       return [identity, original, '各方最后一次发言：\n' + positions, cage ? transcript : transcript.slice(-64_000),
         '讨论已收尾。请用 Markdown 给出议题原文、共识、分歧、各方最终立场和待老板决定的事项。'
-        + (room.recipient ? '开头先写“## 结论摘要”，在 1200 字内说明结论、关键依据、分歧、待拍板事项和已确认的任务与负责人。下一节从二级标题开始。指挥中心只回传摘要，请勿另行发送。' : ''),
+        + (room.recipient ? '开头先写“## 结论摘要”，在 1200 字内说明结论、关键依据、分歧、待拍板事项和已确认的任务与负责人。下一节从二级标题开始。指挥中心会回传摘要和待决策清单，请勿另行发送。' : ''),
+        '单独写“## 待老板决定的事项”，按下表逐项列出。核对之前的清单和老板后续批复，摘要与正文的事项和数量保持一致。不要只引用消息编号。没有待决事项时在标题下一行写“无”。'
+        + '\n\n| 事项 | 本室意见 | 主持人建议 |\n|---|---|---|',
         '如有已确认的执行任务，另写“## 已确认任务”，严格使用下表，每项一行，同一人可有多项。'
         + '负责人填写单个成员原名（' + participants.map(row => row.name).join('、') + '），未指定时填“待分配”。'
         + '未约定的交付物和验收标准留空。提议、分歧和待拍板事项不得列入。没有已确认任务时写“## 已确认任务”并在下一行写“无”。不要自行派单。'
@@ -1118,9 +1121,10 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       if (stopped) throw conflict('讨论室正在停止');
       if (body.action === 'list') {
         return { rooms: rooms.map(room => publicRoom(room, viewer, false, roomApproval)).filter(Boolean)
-          .map(({ id, title, state, round, updatedAt, waitingForInput, hidden, recipient, delivery, members, summaryError, backgroundStatus }) =>
+          .map(({ id, title, state, round, updatedAt, waitingForInput, hidden, recipient, delivery, members, summaryError, backgroundStatus, decisions }) =>
             ({ id, title, state, round, updatedAt, waitingForInput, ...(!viewer && {
               hidden, recipient, delivery: delivery?.status, summaryError: Boolean(summaryError),
+              ...(decisions && { decisionCount: decisions.items.length }),
               approval: members.some(m => m.status === 'waiting_approval'),
               attention: state === 'failed' || backgroundStatus === 'failed' || state !== 'finished' && members.some(m => m.error || m.recallAvailable)
             }) })).reverse() };

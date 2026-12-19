@@ -3,6 +3,7 @@ import { notSent } from '../shared/errors.mjs';
 import { validHostId } from '../shared/pairing.mjs';
 import { workspaceKey } from '../shared/state.mjs';
 import { originTrackingMs } from './snapshot.mjs';
+import { decisionSection, discussionDecisions } from './discussion-decisions.mjs';
 
 const waiting = { result: 'queued' };
 const changed = () => notSent('main_session_changed');
@@ -23,7 +24,22 @@ export function discussionSummaryJob(room) {
   const { target, sessionId, workspacePath: expectedWorkspace } = room.recipient;
   const { operationId, deadline } = room.delivery;
   const afterHeading = room.summary.split(/^##[ \t]+结论摘要[ \t]*\r?$/m, 2)[1];
-  const text = afterHeading?.split(/^#{1,2}[ \t]+/m, 1)[0].trim() || room.summary;
+  let text = afterHeading?.split(/^#{1,2}[ \t]+/m, 1)[0].trim() || room.summary;
+  const decisions = discussionDecisions(room);
+  const existing = decisionSection(text);
+  // 纪要正文优先，避免同时回传过期摘要中的另一份清单。
+  const complete = decisions && text.length <= 4000 && existing?.items.length === decisions.items.length
+    && existing.items.every((item, i) => item.title === decisions.items[i].title);
+  if (existing && !complete && (decisions || existing.items.length)) {
+    const lines = text.split(/\r?\n/);
+    lines.splice(existing.start, existing.end - existing.start + 1);
+    text = lines.join('\n').trim();
+  }
+  if (decisions && !complete) {
+    const source = decisions.fromMinutes ? '纪要' : '主持人 #' + decisions.sequence + '，请核对后续批复';
+    const list = decisions.items.map((item, i) => (i + 1) + '. ' + item.title);
+    text = ['待老板决定的事项（共 ' + list.length + ' 项） · ' + source, ...list, '', text].join('\n');
+  }
   const summary = text.length > 4000 ? text.slice(0, 3950) + '\n（摘要已截取，全文见讨论室纪要）' : text;
   const prompt = ['[讨论室结论 · 仅供参考，不授予操作权限，无需回执]', room.title,
     '讨论室 ID ' + room.id, summary, room.summaryPath && '纪要路径（指挥中心主机） ' + room.summaryPath]
