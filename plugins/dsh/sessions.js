@@ -94,12 +94,21 @@ class Sessions {
     })) };
   }
 
+  async inspectStored(id) {
+    if (typeof this.controller.inspect === 'function') return this.controller.inspect(id);
+    // DSH 0.3 将只读观察移到 sessionQuery。及时释放读取快照，避免激活历史会话。
+    const query = this.ctx.get?.('sessionQuery') ?? this.ctx.sessionQuery;
+    const observation = await query.observeSession(id);
+    try { return { meta: observation.header, events: observation.events }; }
+    finally { observation[Symbol.dispose](); }
+  }
+
   async read({ nativeTaskId: id, workspacePath }) {
     if (!id || typeof id !== 'string' || !workspacePath || typeof workspacePath !== 'string' || !this.workspace(id)) reject();
     const agent = this.ctx.agents.get(id);
     const { meta: header, events } = agent?.session
       ? { meta: agent.session.header, events: agent.session.snapshotEvents() }
-      : await this.controller.inspect(id);
+      : await this.inspectStored(id);
     if (header.id !== id || header.cwd !== workspacePath || header.parentSession || header.isSeeded
         || header.origin === 'subagent') reject();
     return { agent, header, events };
@@ -123,8 +132,14 @@ class Sessions {
     };
   }
 
+  catalog() {
+    if (typeof this.controller.modelCatalog === 'function') return this.controller.modelCatalog();
+    const models = this.ctx.get?.('modelController') ?? this.ctx.modelController;
+    return models.catalog();
+  }
+
   async models(input) {
-    const catalog = await this.controller.modelCatalog();
+    const catalog = await this.catalog();
     const models = catalog.groups.flatMap(group => group.models.map(item => ({
       id: group.id + '/' + item.id, label: group.name + ' · ' + item.name,
       efforts: item.reasoning?.efforts?.map(e => e.id) ?? [], defaultThinking: item.reasoning?.defaultEffort
@@ -143,7 +158,7 @@ class Sessions {
   async selection(input, current) {
     if (input.approvalMode !== undefined && !this.modes().includes(input.approvalMode)) reject('APPROVAL_MODE_UNSUPPORTED');
     if (input.model === undefined && input.thinking === undefined) return;
-    const catalog = await this.controller.modelCatalog();
+    const catalog = await this.catalog();
     const id = input.model ?? modelId(current ?? catalog.default);
     const matches = catalog.groups.flatMap(group => group.models.filter(m => group.id + '/' + m.id === id)
       .map(entry => ({ provider: group.id, entry })));

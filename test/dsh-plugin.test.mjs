@@ -53,7 +53,7 @@ function fixture(target = '101-dsh') {
     permissionPresets: { names: ['auto', 'workspace-write'], current: s => s.mode, set(s, mode) { s.mode = mode; } },
     sessionController: {
       async list() { return { items: workspace.sessionIds.map(sessionId => ({ sessionId, cwd,
-        running: agents.get(sessionId).status === 'running' })) }; },
+        running: agents.get(sessionId)?.status === 'running' })) }; },
       async prompt(input) {
         calls.push(input);
         const agent = agents.get(input.sessionId);
@@ -129,6 +129,26 @@ for (const target of ['win-dsh', '101-dsh']) {
     assert.equal(calls.length, 2);
   });
 }
+
+test('DSH 0.3 通过原生观察接口读取历史和模型，读完释放快照且不激活会话', async () => {
+  const { adapter, original, ctx, agents, calls } = fixture('win-dsh');
+  agents.clear();
+  ctx.modelController = { catalog: ctx.sessionController.modelCatalog };
+  delete ctx.sessionController.modelCatalog;
+  let released = 0;
+  ctx.sessionQuery = { async observeSession(id) {
+    assert.equal(id, original.id);
+    return { header: original.session.header, events: [
+      { type: 'user/message', seq: 1, data: { content: [{ type: 'text', text: 'stored' }] } }
+    ], [Symbol.dispose]() { released++; } };
+  } };
+  assert.equal((await adapter.status(original.id)).state, 'idle');
+  assert.equal((await adapter.read(original.id)).messages[0].text, 'stored');
+  assert.equal((await adapter.models(original.id)).models[0].id, 'ds/chat');
+  assert.equal(released, 3);
+  assert.equal(agents.size, 0);
+  assert.equal(calls.length, 0);
+});
 
 test('指挥中心拒绝错误令牌、主机、环境、目标端、工作区、归档及子会话', async () => {
   const { adapter, endpoint, original, ctx, calls, send, route } = fixture();

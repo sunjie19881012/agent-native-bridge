@@ -1,6 +1,6 @@
 {
   "name": "dsh-agent-command-center",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Agent 指挥中心的 DSH 会话控制和侧栏面板",
   "type": "module",
   "main": "./index.js",
