@@ -743,8 +743,8 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       if (answer && !apiError && (turn !== latest?.id || latestStatus === 'completed')) {
         // READY 可能已被下一轮或后台通知顶掉，只取本次派发的回复元数据。
         const runtime = turn === latest?.id ? session.runtime : undefined;
-        const thinking = cage && job.kind === 'ready' && /^\s*READY\b/i.test(answer) && answers.at(-1)?.runtime?.thinking;
-        storeTurn(room, member, job, answer, thinking ? { ...runtime, thinking } : runtime);
+        const reported = cage && job.kind === 'ready' && /^\s*READY\b/i.test(answer) && answers.at(-1)?.runtime;
+        storeTurn(room, member, job, answer, reported ? { ...runtime, ...reported } : runtime);
       } else if (job.stage === 'recover' && job.verifyOnly) {
         fail(member, member.error ?? '原会话已变化，未重发，请先核对', job);
       } else if (job.stage === 'recover') {

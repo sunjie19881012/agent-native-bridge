@@ -138,11 +138,14 @@ export function createDispatchQueue({ previous, save, deliver, accepted, deliver
           jobs.push(prior);
           await persist();
         }
-        return resultFor(prior);
+        // Cage 拒绝预留名额时尚未投递。仅在发起方用原编号、原内容重试时重新核对额度。
+        if (target !== 'cage-claude' || prior.status !== 'failed' || prior.result?.result !== 'not_sent'
+            || prior.result.reason !== 'cage_rate_limit_exceeded') return resultFor(prior);
       }
       if (jobs.filter(row => ['queued', 'sending', 'accepted'].includes(row.status)).length >= 250) {
         return { result: 'not_sent', reason: 'dispatch_queue_full' };
       }
+      if (prior) jobs.splice(jobs.indexOf(prior), 1);
       const job = { target, sessionId: input.sessionId, operationId: input.operationId, signature, input, source, notice,
         ...(notice?.roomId && Number.isSafeInteger(recallAttempt) && { recallAttempt }), status: 'queued' };
       const wait = jobs.some(row => belongs(row, job) && ['queued', 'sending', 'accepted'].includes(row.status));

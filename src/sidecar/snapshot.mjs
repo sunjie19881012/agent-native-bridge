@@ -152,9 +152,17 @@ export function applySamples(state, results, now) {
       old.delete(session.sessionId);
       return mergeSession(prior, session, now, transitions);
     });
+    const missing = new Set(sample.missingSessionIds);
     for (const session of old.values()) {
       const unreadFresh = isUnreadFresh(session.unread, now);
       const returns = expireReturns(session, now);
+      if (target === 'cage-claude' && (missing.has(session.sessionId) || session.cageMissing)) {
+        // Retain only outstanding delivery bookkeeping, never an archived unread card.
+        if (returns.pendingReturns.length || (session.tracking && now - session.tracking.acceptedAt < originTrackingMs)) {
+          sessions.push({ ...session, ...returns, cageMissing: true, state: 'unknown', activeTurnId: null, unread: null });
+        }
+        continue;
+      }
       const retained = session.tracking || returns.pendingReturns.length || returns.returnExpiredAt || busy(session.state) || unreadFresh
         || (session.outcomeAt && now - session.outcomeAt <= recentUnreadMs);
       if (!retained) continue;

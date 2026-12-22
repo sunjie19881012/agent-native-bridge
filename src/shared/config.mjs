@@ -67,7 +67,7 @@ function cageEndpoints(raw) {
     const invalid = () => new BridgeError('INVALID_CONFIG', '请核对 Cage 目标、WSL 路径、限频和审批等待配置。');
     if (!cageTargets.includes(target) || !object(entry) || Object.keys(entry).some(key => !keys.has(key))) throw invalid();
     const config = { cageBin: '/home/jay/.claude-cage-wsl/bin/cage', requestTimeoutMs: 20_000,
-      maxSendsPer5h: 10, approvalTimeoutMs: 900_000, ...entry };
+      maxSendsPer5h: 50, approvalTimeoutMs: 900_000, ...entry };
     const hasLegacy = config.workspacePath !== undefined || config.credentialPath !== undefined;
     if (!absoluteRemotePath(config.cageBin) || !timeout(config.requestTimeoutMs)
         || (config.localQuotaConfigPath !== undefined && !absoluteRemotePath(config.localQuotaConfigPath))

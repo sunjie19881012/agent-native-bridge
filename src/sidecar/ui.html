@@ -195,6 +195,8 @@
   #views .portrait { width: 28px; height: 28px; border-radius: 8px; }
   .board-heading, .detail-header { display: flex; align-items: center; gap: 8px; }
   #view-title { font-size: 20px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  #reset-cage-quota { white-space: nowrap; font-size: 12px; padding-inline: 6px; }
+  @media (max-width: 390px) { #reset-cage-quota span { display: none; } }
   #view-picker { display: none; }
   #refresh { border-color: transparent; color: var(--sub); }
   #usage:not([hidden]):not(:empty) { margin-top: 14px; gap: 9px; grid-template-columns: repeat(auto-fit,minmax(min(100%,160px),1fr)); }
@@ -367,6 +369,7 @@
       <button id="view-picker" aria-label="切换会话视图" popovertarget="views"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></button>
       <h2 id="view-title">全部会话</h2>
       <div class="cc-space"></div>
+      <button id="reset-cage-quota" type="button" aria-label="重置 Cage 主动派单限额" title="重置 Cage 的 5 小时主动派单计数，不影响模型额度" hidden>重置派单<span>限额</span></button>
       <button id="refresh" type="button" title="刷新" aria-label="刷新"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M21 4v6h-6M3 20v-6h6M20 9a8.5 8.5 0 0 0-15-3M4 15a8.5 8.5 0 0 0 15 3"/></svg></button>
       <button id="new-session" type="button"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>新建会话</button>
     </div>
@@ -383,7 +386,6 @@
       <div id="filters" popover>
         <button id="group-mode" aria-pressed="false">按端分组</button>
         <button id="pause" type="button" aria-pressed="false">暂停心跳</button>
-          <button id="reset-cage-quota" type="button" title="重置 Cage 主动派单限额并核对未知回执" hidden>重置 Cage 限额</button>
           <button id="notifications" type="button" class="icon-button" title="桌面通知" aria-label="桌面通知" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 10a6 6 0 0 1 12 0v4l1.5 2H4.5L6 14zm4 9a2 2 0 0 0 4 0"/></svg></button>
       </div>
     </div>
@@ -1736,6 +1738,8 @@
     const { prefs } = state;
     byId('pause').textContent = prefs.paused ? '恢复心跳' : '暂停心跳';
     byId('reset-cage-quota').hidden = state.cageQuotaResetAvailable !== true;
+    if (state.cageDispatchLimit) byId('reset-cage-quota').title =
+      'Cage 主动派单每 5 小时最多 ' + state.cageDispatchLimit + ' 次。点击重置计数，不影响模型额度';
     byId('pause').setAttribute('aria-pressed', String(prefs.paused));
     byId('notifications').setAttribute('aria-pressed', String(prefs.notifications));
     const syncStatus = byId('sync-status');
@@ -2013,8 +2017,8 @@
       const result = await request('/api/cage-quota/reset', {});
       update(result);
       feedback(result.unverifiedReturns > 0
-        ? 'Cage 5 小时限额已重置，' + result.unverifiedReturns + ' 条旧回推需在执行会话查看'
-        : 'Cage 5 小时限额已重置');
+        ? 'Cage 5 小时派单限额已重置，' + result.unverifiedReturns + ' 条旧回推需在执行会话查看'
+        : 'Cage 5 小时派单限额已重置');
     } catch (error) {
       feedback(/^HTTP /.test(error.message) ? 'Cage 限额未能重置，请重试' : error.message);
     } finally {

@@ -1658,11 +1658,26 @@ test('快速切换时忽略旧会话的迟到回答，读取失败后可在当�
   assert.doesNotMatch(detail.textContent, /旧回答|读取失败/);
 });
 
-test('Cage 已配置时显示重置限额，按钮只提交一次本地重置', async () => {
+test('Cage 已归档会话只保留后台回执，不再出现在看板和派单目标中', async t => {
+  const { target, sessionId } = cageRecipient;
+  const now = 1_761_000_000_000;
+  const prior = { ...cageRecipient, outcome: 'completed', outcomeAt: now,
+    unread: { kind: 'completed', at: now }, tracking: { acceptedAt: now, turnId: 'outstanding' } };
+  const f = await fixture(t, { 'state.json': { targets: { [target]: { sessions: [prior] } } } }, target, {
+    adapterMethods: { [target]: { heartbeat: async () => ({ sessions: [], catalog: [], missingSessionIds: [sessionId] }) } }
+  });
+  const view = await probe(f);
+  assert.deepEqual(view.targets[target].sessions, []);
+  assert.deepEqual(view.cageDestinations, []);
+  assert.equal(f.files.get('state.json').targets[target].sessions[0].tracking.turnId, 'outstanding');
+});
+
+test('Cage 已配置时在看板标题栏显示重置限额，按钮只提交一次本地重置', async () => {
+  assert.match(pages.dashboard, /<div class="board-heading">[\s\S]*?id="reset-cage-quota"[\s\S]*?id="refresh"/);
   const base = { prefs: {}, targets: {} };
   const hidden = await panelFixture(base, '', {});
   assert.equal(hidden.get('reset-cage-quota').hidden, true);
-  const shown = await panelFixture({ ...base, cageQuotaResetAvailable: true }, '', {
+  const shown = await panelFixture({ ...base, cageQuotaResetAvailable: true, cageDispatchLimit: 50 }, '', {
     dashboardToken: 'a'.repeat(64),
     requestOverride: async route => route === '/api/cage-quota/reset' && ({
       ok: true, json: async () => ({ ...base, cageQuotaResetAvailable: true, unverifiedReturns: 1 })
@@ -1670,6 +1685,7 @@ test('Cage 已配置时显示重置限额，按钮只提交一次本地重置', 
   });
   const button = shown.get('reset-cage-quota');
   assert.equal(button.hidden, false);
+  assert.match(button.title, /5 小时最多 50 次/);
   await button.onclick();
   const requests = shown.requests.filter(([route]) => route === '/api/cage-quota/reset');
   assert.equal(requests.length, 1);

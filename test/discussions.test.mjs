@@ -292,13 +292,13 @@ test('就绪阶段可以召回尚未建会话的 DSH，并从 Codex 原生派单
   await engine.close();
 });
 
-test('就绪卡使用本轮 Cage 实测强度，后续轮次与旧版回执不会覆盖', async () => {
+test('就绪卡使用本轮 Cage 实测模型和强度，后续轮次与旧版回执不会覆盖', async () => {
   const native = fixture();
   const cage = native.adapters['cage-claude'];
   const read = cage.read;
   cage.read = async (id, options) => {
     const page = await read(id);
-    if (options.includeTurnRuntime) page.messages.at(-1).runtime = { thinking: 'xhigh' };
+    if (options.includeTurnRuntime) page.messages.at(-1).runtime = { model: 'claude-sonnet-5-6', thinking: 'xhigh' };
     return page;
   };
   const engine = createDiscussions({ directory: tmpdir(), adapters: native.adapters, save: async () => {} });
@@ -310,7 +310,7 @@ test('就绪卡使用本轮 Cage 实测强度，后续轮次与旧版回执不�
   session.runtime = { thinking: 'low' };
   await engine.tick();
   const view = await engine.action({ action: 'read', roomId: room.id });
-  assert.deepEqual(view.room.members[0].ready, { model: 'claude-opus-5-5', thinking: 'xhigh' });
+  assert.deepEqual(view.room.members[0].ready, { model: 'claude-sonnet-5-6', thinking: 'xhigh' });
   await engine.close();
 });
 

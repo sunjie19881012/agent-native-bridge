@@ -188,6 +188,15 @@ function quotaNeedsRefresh(snapshot, now) {
   });
 }
 
+function turnRuntime(turn) {
+  const model = turn?.model;
+  const runtime = {
+    ...(typeof model === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._:@/-]{0,127}$/.test(model) && { model }),
+    ...(['low', 'medium', 'high', 'xhigh', 'max'].includes(turn?.effort) && { thinking: turn.effort })
+  };
+  return runtime.model || runtime.thinking ? runtime : undefined;
+}
+
 function window(row, minutes) {
   if (!Number.isFinite(row?.used_percentage)) return null;
   const observed = new Date(quotaTime(row.observed_at));
@@ -303,6 +312,7 @@ export class CageClaude {
     const notification = detailed && isTaskNotification(last);
     const latest = notification && state === 'idle' ? turns.findLast(turn => !isTaskNotification(turn)) : last;
     const tools = Array.isArray(latest?.tools) ? latest.tools : [];
+    const runtime = detailed && turnRuntime(latest);
     return {
       target, sessionId: row.id, workspacePath: row.workspace,
       title: redact(String(row.custom_title || row.title || 'Claude Code')).slice(0, 200),
@@ -313,7 +323,9 @@ export class CageClaude {
       ...(notification && state === 'idle' && (last.status === 'failed' || /^\s*API Error:/i.test(last.text))
         && { backgroundIssue: last.text?.includes('EAI_AGAIN') ? 'dns' : 'failed' }),
       latestTurn: latest ? { id: latest.id, status: turnStatus(latest.status) } : null,
+      ...(runtime && { runtime }),
       ...(detailed && state === 'active' && latest?.status === 'running' && { runtime: {
+        ...runtime,
         ...(Number.isSafeInteger(latest.pending_request) && latest.pending_request > 0 && { pendingRequest: latest.pending_request }),
         ...(Number.isSafeInteger(latest.tokens) && latest.tokens > 0 && { tokens: latest.tokens }),
         toolCount: tools.length, finishedTools: tools.filter(tool => tool?.status !== 'called').length,
@@ -342,13 +354,18 @@ export class CageClaude {
   }
 
   async sample({ limit = 100, previousSessions = [], includeQuota = false, overlappingReturns = [] } = {}) {
-    const catalogs = await Promise.allSettled([...this.workspaces.keys()].map(async workspace => {
+    const workspaces = [...this.workspaces.keys()];
+    const catalogs = await Promise.allSettled(workspaces.map(async workspace => {
       const value = await this.request('GET', sessions, undefined, workspace);
       if (!Array.isArray(value.sessions)) throw invalid();
       return value.sessions.map(raw => this.verify(raw, raw?.id, workspace));
     }));
     if (catalogs.every(result => result.status === 'rejected')) throw catalogs[0].reason;
     const rows = catalogs.flatMap(result => result.status === 'fulfilled' ? result.value : []);
+    // Only a successful, unpaginated workspace list can establish absence.
+    const complete = new Set(workspaces.filter((_, i) => catalogs[i].status === 'fulfilled'));
+    const listed = new Set(rows.map(row => row.id));
+    const missing = previousSessions.filter(row => complete.has(row.workspacePath) && !listed.has(row.sessionId));
     if (catalogs.length > 1) rows.sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
     const priorById = new Map(previousSessions.map(item => [item.sessionId, item]));
     const overlapping = new Set(overlappingReturns);
@@ -369,6 +386,9 @@ export class CageClaude {
       const revision = row.revision ?? row.updated_at;
       if (idle && (!verifyFailure || prior.approvalTimedOut || (revision != null && prior.cageChecked === revision))) {
         const summary = this.summary(row);
+        if (prior?.updatedAt && prior.updatedAt === summary.updatedAt && prior.state === 'idle' && prior.runtime) {
+          summary.runtime = prior.runtime;
+        }
         if (!verifyFailure) return summary;
         return { ...summary, cageChecked: prior.cageChecked, backgroundIssue: prior.backgroundIssue, latestTurn: prior.latestTurn };
       }
@@ -398,7 +418,8 @@ export class CageClaude {
     if (includeQuota) {
       try { cached = await this.rateLimits(); } catch { /* a cached quota must not hide owned sessions */ }
     }
-    return { sessions: details, catalog: details, ...(cached && { quota: cached }) };
+    return { sessions: details, catalog: details, ...(cached && { quota: cached }),
+      ...(missing.length && { missingSessionIds: missing.map(row => row.sessionId) }) };
   }
 
   heartbeat(options) { return this.sample(options); }
@@ -472,9 +493,8 @@ export class CageClaude {
       for (const message of page.messages) {
         if (message.role !== 'assistant' || message.phase !== 'final_answer') continue;
         const turn = turns.find(row => row.id === message.turnId);
-        if (turn?.status === 'completed' && ['low', 'medium', 'high', 'xhigh', 'max'].includes(turn.effort)) {
-          message.runtime = { thinking: turn.effort };
-        }
+        const runtime = turn?.status === 'completed' && turnRuntime(turn);
+        if (runtime) message.runtime = runtime;
       }
     }
     return page;

@@ -79,6 +79,10 @@ test('Cage 按就绪轮次读取实际强度，跳过其他轮次和非法值，
   const read = async includeTurnRuntime => (await cage.read(session, { turnId: turn, includeTurnRuntime })).messages[0];
   assert.equal((await read(false)).runtime, undefined);
   assert.deepEqual((await read(true)).runtime, { thinking: 'xhigh' });
+  ready.model = 'claude-sonnet-5-6';
+  assert.deepEqual((await read(true)).runtime, { model: ready.model, thinking: 'xhigh' });
+  assert.deepEqual((await cage.status(session)).runtime, { model: ready.model, thinking: 'low' });
+  ready.model = '<synthetic>';
   ready.effort = 'unknown';
   assert.equal((await read(true)).runtime, undefined);
 });
@@ -544,7 +548,7 @@ test('可选 Cage 目标、严格配置和新旧状态目录优先级', async ()
   const config = validateConfig({ cage: { [target]: { credentialPath, workspacePath: workspace } } });
   assert.ok(createAdapters(config)[target] instanceof CageClaude);
   assert.equal(windowsTarget(target), false);
-  assert.equal(config.cage[target].maxSendsPer5h, 10);
+  assert.equal(config.cage[target].maxSendsPer5h, 50);
   assert.equal(config.cage[target].requestTimeoutMs, 20_000);
   assert.equal(config.cage[target].approvalTimeoutMs, 900_000);
   for (const invalid of [{ credentialPath: 'C:/credential' }, { workspacePath: 'relative' },
@@ -764,6 +768,47 @@ test('SQLite 滑窗按持久回执计次，窗口到期后可派新单', async t
   assert.equal((await f.make().send({ ...opts, operationId: 'after-window' })).result, 'accepted');
 });
 
+test('Cage 默认 5 小时共享 50 次主动派单，第 51 次等待，窗口到期后自动释放', async t => {
+  const f = await fixture(t, ({ method, body }) => method === 'GET' ? detail()
+    : detail(session, { acknowledged_request_id: body.request_id }));
+  const cage = f.make();
+  for (let i = 1; i <= 50; i++) {
+    assert.equal((await cage.send(returnArgs('active-' + i))).result, 'accepted');
+  }
+  const next = returnArgs('active-51');
+  const blocked = await f.make().send(next);
+  assert.equal(blocked.reason, 'cage_rate_limit_exceeded');
+  assert.equal(blocked.retryAtMs, now + 5 * 3600_000);
+  f.clock(blocked.retryAtMs);
+  assert.equal((await cage.send(next)).result, 'accepted');
+});
+
+test('Cage 限额拒绝后原编号可显式重试，重置不自动派单，重启和并发重试只送一次', async t => {
+  const f = await fixture(t, ({ method, body }) => method === 'GET' ? detail()
+    : detail(session, { acknowledged_request_id: body.request_id }), { maxSendsPer5h: 1 });
+  const cage = f.make();
+  let previous;
+  const create = () => createDispatchQueue({ previous, save: value => { previous = value; },
+    deliver: job => cage.send(job.input), accepted: async () => {} });
+  let queue = create();
+  const job = { target, input: returnArgs('retry-original'), source: { target: 'win-codex', sessionId: 'owner' } };
+  const posts = () => f.calls.filter(call => call.method === 'POST').length;
+  assert.equal((await cage.send(returnArgs('first'))).result, 'accepted');
+  assert.equal((await queue.enqueue(job)).reason, 'cage_rate_limit_exceeded');
+  assert.equal((await queue.enqueue(job)).reason, 'cage_rate_limit_exceeded');
+  assert.equal((await queue.enqueue({ ...job, input: { ...job.input, prompt: 'changed' } })).reason, 'operation_id_conflict');
+  await cage.resetDispatchWindow();
+  queue = create();
+  await queue.tick();
+  assert.equal(posts(), 1);
+  const [retry, concurrent] = await Promise.all([queue.enqueue(job), queue.enqueue(job)]);
+  assert.equal(retry.result, 'accepted');
+  assert.equal(concurrent.result, 'queued');
+  assert.equal((await create().enqueue(job)).result, 'accepted');
+  assert.equal(previous.jobs.length, 1);
+  assert.equal(posts(), 2);
+});
+
 test('重置共享限额立即释放名额，同毫秒的新派单计数且未知回执仍去重', async t => {
   const f = await fixture(t, ({ method, body }) => method === 'GET' ? detail()
     : body.text.includes('unknown-first') ? { error: new Error('lost receipt') }
@@ -779,6 +824,45 @@ test('重置共享限额立即释放名额，同毫秒的新派单计数且未�
   assert.equal((await first.send(next)).result, 'accepted');
   assert.equal((await second.send({ ...next, operationId: 'third-request' })).reason, 'cage_rate_limit_exceeded');
   assert.equal(f.calls.filter(call => call.method === 'POST').length, 2);
+});
+
+test('Cage 目录移除已归档的新回复，保留截断、同步失败和待回执会话', async t => {
+  let listing = { sessions: [] };
+  const f = await fixture(t, ({ route }) => route === api ? listing : detail());
+  const cage = f.make();
+  const before = initialSnapshot(undefined, [target]);
+  const recent = { sessionId: session, workspacePath: workspace, target, state: 'idle',
+    outcome: 'completed', outcomeAt: now, unread: { kind: 'completed', at: now } };
+  before.targets[target].sessions = [recent];
+  const sample = async () => {
+    const value = await cage.heartbeat({ previousSessions: before.targets[target].sessions, limit: 1 });
+    return applySamples(before, [[target, value]], now + 1).state.targets[target].sessions;
+  };
+  assert.deepEqual(await sample(), []);
+  listing = { sessions: [row(other), row(session)] };
+  assert.equal((await sample()).length, 2);
+  listing = { sessions: [] };
+  recent.pendingReturns = [{ acceptedAt: now, turnId: turn, source: { dispatchId: 'pending' } }];
+  const [retained] = await sample();
+  assert.equal(retained.pendingReturns.length, 1);
+  assert.equal(retained.cageMissing, true);
+  before.targets[target].sessions = [retained];
+  listing = { sessions: [row()] };
+  assert.equal((await sample())[0].cageMissing, undefined);
+  listing = { error: new Error('offline') };
+  await assert.rejects(sample);
+  assert.equal(applySamples(before, [[target, { error: 'offline' }]], now + 2).state.targets[target].sessions.length, 1);
+});
+
+test('Cage 某个工作区读取失败时不能把该区的会话当成已归档', async t => {
+  const otherWorkspace = '/home/jay/cage/projects/other';
+  const f = await fixture(t, ({ args }) => args.includes(credentialPath)
+    ? { error: new Error('offline') } : { sessions: [] },
+    { workspaces: { [otherWorkspace]: '/home/jay/private/other.json' } });
+  const sample = await f.make().heartbeat({ previousSessions: [
+    { workspacePath: workspace, sessionId: session }, { workspacePath: otherWorkspace, sessionId: other }
+  ] });
+  assert.deepEqual(sample.missingSessionIds, [other]);
 });
 
 test('创建后工作区和开通状态复核，发送首条消息，中断只作用于指定在途轮次', async t => {

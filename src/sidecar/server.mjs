@@ -782,7 +782,7 @@ export async function startSidecar({
         return { ...row, ...(autoTitle && { title: entry.displayTitle }),
           discussion: { id, title, archived, attention: attention || Boolean(inUse), ...(grouped && { grouped }) } };
       };
-      if (info.sessions) info.sessions = info.sessions.map(describe);
+      if (info.sessions) info.sessions = info.sessions.filter(row => !row.cageMissing).map(describe);
       if (info.catalog?.sessions) info.catalog = { ...info.catalog, sessions: info.catalog.sessions.map(describe) };
       const known = new Set([...(info.sessions ?? []), ...(info.catalog?.sessions ?? [])].map(row => row.sessionId));
       for (const [key, pref] of Object.entries(prefs.sessions)) {
@@ -802,6 +802,7 @@ export async function startSidecar({
     return {
       ...state, prefs: visiblePrefs, mode: hostView ? 'antigravity' : mode, cageDestinations: cageDestinations(),
       antigravityConnected: hasHost(), currentInitiator, cageQuotaResetAvailable: typeof cage?.resetDispatchWindow === 'function',
+      cageDispatchLimit: cage?.config?.maxSendsPer5h,
       ...(hasDsh && { dshUsage: { ...dshUsage, pricingTier: getDeepSeekPricingTier(now) } }),
       targets: visibleTargets, dispatchQueue: queue
     };

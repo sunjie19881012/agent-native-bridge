@@ -36,7 +36,7 @@
       "credentialPath": "/home/jay/.claude-cage-wsl/private/agent-native-bridge.json",
       "workspacePath": "/home/jay/cage/projects/myWork",
       "requestTimeoutMs": 20000,
-      "maxSendsPer5h": 10,
+      "maxSendsPer5h": 50,
       "approvalTimeoutMs": 900000
     }
   },
