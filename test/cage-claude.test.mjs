@@ -548,10 +548,66 @@ test('可选 Cage 目标、严格配置和新旧状态目录优先级', async ()
   assert.equal(config.cage[target].requestTimeoutMs, 20_000);
   assert.equal(config.cage[target].approvalTimeoutMs, 900_000);
   for (const invalid of [{ credentialPath: 'C:/credential' }, { workspacePath: 'relative' },
-    { wslDistro: '--exec' }, { maxSendsPer5h: 201 }, { maxSendsPer5h: 0 }, { approvalTimeoutMs: 0 }, { killSwitchPath: 'relative' }, { other: 1 }]) {
+    { wslDistro: '--exec' }, { maxSendsPer5h: 201 }, { maxSendsPer5h: 0 }, { approvalTimeoutMs: 0 }, { killSwitchPath: 'relative' },
+    { localQuotaConfigPath: 'relative' }, { other: 1 }]) {
     assert.throws(() => validateConfig({ cage: { [target]: { credentialPath, workspacePath: workspace, ...invalid } } }), { code: 'INVALID_CONFIG' });
   }
   assert.throws(() => validateConfig({ cage: { '101-codex': { credentialPath, workspacePath: workspace } } }), { code: 'INVALID_CONFIG' });
+});
+
+test('Claude 额度过期后仅刷新桥接账号，再从同一桥接读取，不采信工作台账号列表', async t => {
+  const localQuotaConfigPath = '/home/jay/.claude-cage-wsl/config.json';
+  let observed_at = now / 1000 - 86400;
+  const f = await fixture(t, call => {
+    if (call.method === 'claude-accounts.change') {
+      observed_at = now / 1000;
+      return { packet: { status: 'completed', data: { accounts: [{ id: 'unrelated', email: 'private' }] } } };
+    }
+    return { accounts: [{ account_id: 'bound', quota: { observed_at,
+      five_hour: { used_percentage: 24, resets_at: observed_at + 600 },
+      seven_day: { used_percentage: 4, resets_at: observed_at + 3600 } } }] };
+  }, { wslDistro: 'Ubuntu-26.04' });
+  await f.make().rateLimits({ refresh: true });
+  const cage = f.make({ localQuotaConfigPath });
+  await cage.rateLimits();
+  assert.deepEqual(f.calls.map(c => c.route), ['/api/bridge/quota', '/api/bridge/quota']);
+  const value = await cage.rateLimits({ refresh: true });
+  assert.equal(value.observedAt, new Date(now).toISOString());
+  assert.equal(value.rateLimits.primary.usedPercent, 24);
+  assert.equal(value.rateLimits.secondary.usedPercent, 4);
+  assert.doesNotMatch(JSON.stringify(value), /private|unrelated|bound/);
+  assert.deepEqual(f.calls[3].args.slice(4), ['agent', 'call', 'claude-accounts.change',
+    '--config', localQuotaConfigPath, '--scope', 'local', '--input', '-']);
+  assert.deepEqual(f.calls[3].body, { action: 'refresh', id: 'bound' });
+  assert.deepEqual(f.calls[2].args, f.calls[4].args);
+  await f.make({ localQuotaConfigPath }).rateLimits({ refresh: true });
+  assert.equal(f.calls.length, 6);
+});
+
+test('Claude 单个窗口已重置时尝试更新，未取得新读数不会改写时间或反复查询', async t => {
+  const old = now / 1000 - 10;
+  const f = await fixture(t, call => call.method === 'claude-accounts.change'
+    ? { packet: { status: 'completed', data: {} } }
+    : { accounts: [{ account_id: 'current', quota: { observed_at: old,
+      five_hour: { used_percentage: 100, resets_at: old + 5 },
+      seven_day: { used_percentage: 35, resets_at: old + 86400 } } }] },
+  { localQuotaConfigPath: '/local/config.json' });
+  const cage = f.make();
+  for (const offset of [0, 2000, 309999]) {
+    f.clock(now + offset);
+    const value = await cage.rateLimits({ refresh: true });
+    assert.equal(value.observedAt, new Date(old * 1000).toISOString());
+  }
+  assert.equal(f.calls.filter(c => c.method === 'claude-accounts.change').length, 2);
+});
+
+test('Claude 刷新时桥接账号变化，不沿用原读数也不展示其他账号', async t => {
+  let account_id = 'first';
+  const f = await fixture(t, call => {
+    if (call.method === 'claude-accounts.change') account_id = 'other';
+    return { accounts: [{ account_id, quota: { observed_at: now / 1000 - 500, five_hour: { used_percentage: 80 } } }] };
+  }, { localQuotaConfigPath: '/local/config.json' });
+  await assert.rejects(f.make().rateLimits({ refresh: true }), { code: 'CAGE_FORBIDDEN' });
 });
 
 test('精确 WSL argv、仅取在途详情、审批脱敏与缓存配额', async t => {

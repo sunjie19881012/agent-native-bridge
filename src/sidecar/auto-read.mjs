@@ -75,9 +75,11 @@ function approvalMessage(event) {
     + '\n请提醒老板到原窗口确认。当前轮次需要人工审批，请停止后续派发。';
 }
 
+const verificationFailure = /^核验失败、未执行(?:[\s。；，：:！!]|$)/;
+
 function terminalMessage(event, messages) {
   const final = messages.findLast(message => message.role === 'assistant' && message.phase === 'final_answer');
-  const verificationFailed = /^核验失败、未执行(?:[\s。；，：:！!]|$)/.test(final?.text.trimStart() ?? '');
+  const verificationFailed = verificationFailure.test(final?.text.trimStart() ?? '');
   const introduction = [
     '【本次派单回执】' + (verificationFailed ? '核验失败、未执行'
       : event.reason === 'antigravity_start_unconfirmed' ? 'Antigravity 未确认开始，投递失败'
@@ -125,15 +127,23 @@ export function desktopReceiptKey(source, page, message) {
   return createHash('sha256').update(JSON.stringify(identity)).digest('hex');
 }
 
+// 审批、失败和中断由原会话状态判断。答卷中的业务术语或问号不代表请示。
+function requestsDecision(answer) {
+  const text = answer.replace(/[ \t*_~]/g, '');
+  return /(?:待|需要?|请|等待?|交由|留给|由)(?:老板|用户|您|你|人工)(?:来)?(?:决策|决定|拍板|选择|裁定|确认|批准|审批|授权|回复|答复|定夺|介入|输入)/.test(text)
+    || /(?:^|[。！？；，\n])(?:老板[，,])?(?:请(?:确认|批准|授权|选择|决定|拍板|指示)|是否(?:同意|批准|允许)|需要(?:批准|授权))/.test(text)
+    || /^(?:[#>【-]+)?(?:待决策|待拍板|待审批|待授权|待确认|需要确认|请示)(?:事项|问题|清单)?(?:[：:】·]|$)/m.test(text)
+    || /\b(?:approval|decision|confirmation) (?:required|needed)\b|\bplease (?:confirm|approve|choose)\b/i.test(answer);
+}
+
 function ordinaryReceipt(event, messages) {
   if (event.kind !== 'completed' || event.reason) return;
   const finals = messages.filter(m => m.role === 'assistant' && m.phase === 'final_answer');
-  if (finals.length !== 1) return;
-  const [final] = finals;
+  // DSH 将整轮的完成状态附在每条助手消息上，只核对同轮最后一条答卷。
+  if (finals.length !== 1 && !dshTargets.includes(event.target)) return;
+  const final = finals.at(-1);
   const key = desktopReceiptKey(event.source, event, final);
-  const text = final.text.replace(/[\s*_~]/g, '');
-  if (!key || /(?:待|需(?:要)?|请|等(?:待)?|交由|由|留给)(?:老板|用户|您|你|人工)?(?:来)?(?:决策|决定|拍板|选择|裁定|确认|批准|授权|回复|答复|定夺|介入|输入)|待决|请示|审批|是否同意|失败|未执行|受阻|阻塞|中断|[?？]/.test(text)
-      || /\b(?:approval|decision|blocked|failed|confirmation required)\b/i.test(final.text)) return;
+  if (!key || verificationFailure.test(final.text.trimStart()) || requestsDecision(final.text)) return;
   return { key, sessionKey: event.target + ':' + event.sessionId, dispatchId: event.source.dispatchId, turnId: event.turnId };
 }
 

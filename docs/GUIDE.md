@@ -213,6 +213,8 @@ Windows 需要能通过 WSL 访问已更新并解锁的 Super-Cage。`cage.cage-
 
 多个项目可填在 `cage.cage-claude.workspaces` 中。键是 WSL 项目绝对路径，值是该项目的专用凭据 JSON 绝对路径。原有的 `workspacePath` 和 `credentialPath` 配置仍可使用，也可和 `workspaces` 一起写。
 
+独立指挥中心每 5 分 10 秒读取一次 Claude 额度。桥接接口只提供已有样本。需要在终端空闲时更新读数，可由本机工作台所有者在 `cage.cage-claude.localQuotaConfigPath` 填写同一 WSL 实例的 Cage 配置绝对路径。该选项默认关闭。启用后，样本超过 5 分钟、窗口重置或缺失时，指挥中心用本机工作台权限对桥接返回的账号执行一次额度刷新，随后只显示原项目桥接接口重新核对的读数。手动刷新与自动查询共用 5 分钟的主动刷新间隔。
+
 ```json
 {
   "cage": {

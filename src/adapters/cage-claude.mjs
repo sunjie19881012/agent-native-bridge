@@ -178,9 +178,19 @@ function reconcileFailure(turns, prior) {
   return { outcome: 'completed', turnId: work.id };
 }
 
+const quotaTime = value => value < 1e12 ? value * 1000 : value;
+
+function quotaNeedsRefresh(snapshot, now) {
+  return [snapshot.five_hour, snapshot.seven_day].some(row => {
+    const observed = quotaTime(row?.observed_at || snapshot.observed_at);
+    return !Number.isFinite(row?.used_percentage) || observed > now || now - observed >= 300_000
+      || (row.resets_at > 0 && quotaTime(row.resets_at) <= now);
+  });
+}
+
 function window(row, minutes) {
   if (!Number.isFinite(row?.used_percentage)) return null;
-  const observed = new Date(row.observed_at < 1e12 ? row.observed_at * 1000 : row.observed_at);
+  const observed = new Date(quotaTime(row.observed_at));
   return { usedPercent: Math.min(100, Math.max(0, row.used_percentage)), windowDurationMins: minutes,
     ...(row.observed_at > 0 && Number.isFinite(observed.getTime()) && { observedAt: observed.toISOString() }),
     resetsAt: Number.isFinite(row.resets_at) && row.resets_at > 0 ? row.resets_at : null };
@@ -393,21 +403,38 @@ export class CageClaude {
 
   heartbeat(options) { return this.sample(options); }
 
-  async rateLimits() {
+  async rateLimits({ refresh = false } = {}) {
     const catalogs = await Promise.allSettled([...this.workspaces.keys()].map(async workspace => {
       const value = await this.request('GET', quota, undefined, workspace);
       if (!Array.isArray(value.accounts)) throw invalid();
-      return value.accounts;
+      return value.accounts.map(account => ({ ...account, workspace }));
     }));
     if (catalogs.every(result => result.status === 'rejected')) throw catalogs[0].reason;
     const accounts = catalogs.flatMap(result => result.status === 'fulfilled' ? result.value : [])
       .filter(account => account?.quota && Number.isFinite(account.quota.observed_at))
-      .sort((left, right) => right.quota.observed_at - left.quota.observed_at);
-    const latest = accounts[0]?.quota;
-    if (!latest) return null;
+      .sort((left, right) => quotaTime(right.quota.observed_at) - quotaTime(left.quota.observed_at));
+    const selected = accounts[0];
+    if (!selected) return null;
+    const { localQuotaConfigPath, cageBin, wslDistro, requestTimeoutMs } = this.config;
+    const now = this.clock();
+    let latest = selected.quota;
+    // 只有独立看板明确配置本机工作台时才主动刷新。账号必须来自已授权的桥接查询。
+    if (refresh && localQuotaConfigPath && typeof selected.account_id === 'string' && selected.account_id
+        && quotaNeedsRefresh(latest, now) && now - (this.lastQuotaAttempt ?? -Infinity) >= 300_000) {
+      this.lastQuotaAttempt = now;
+      const { error } = await execute(this.exec, [
+        ...(wslDistro ? ['--distribution', wslDistro] : []), '--exec', cageBin, 'agent', 'call',
+        'claude-accounts.change', '--config', localQuotaConfigPath, '--scope', 'local', '--input', '-'
+      ], requestTimeoutMs, JSON.stringify({ action: 'refresh', id: selected.account_id }));
+      // 不使用、保存或展示工作台的账号列表。即便 CLI 超时，也只采信原项目重新授权返回的读数。
+      const verified = await this.request('GET', quota, undefined, selected.workspace);
+      latest = verified.accounts?.find(row => row?.account_id === selected.account_id)?.quota;
+      if (!latest) throw forbidden();
+      if (error && quotaNeedsRefresh(latest, this.clock())) throw responseError(null, 'GET', null, error);
+    }
     const primary = window(latest.five_hour, 300);
     const secondary = window(latest.seven_day, 10080);
-    const at = latest.observed_at < 1e12 ? latest.observed_at * 1000 : latest.observed_at;
+    const at = quotaTime(latest.observed_at);
     return (primary || secondary) && at > 0 && at <= this.clock()
       ? { observedAt: new Date(at).toISOString(), rateLimits: { primary, secondary } } : null;
   }

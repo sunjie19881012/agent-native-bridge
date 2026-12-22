@@ -62,7 +62,7 @@ function dshEndpoints(raw) {
 function cageEndpoints(raw) {
   if (!object(raw)) throw new BridgeError('INVALID_CONFIG', 'cage 必须是目标与连接配置的映射。');
   const keys = new Set(['wslDistro', 'cageBin', 'credentialPath', 'workspacePath', 'workspaces', 'requestTimeoutMs',
-    'maxSendsPer5h', 'killSwitchPath', 'approvalTimeoutMs']);
+    'maxSendsPer5h', 'killSwitchPath', 'approvalTimeoutMs', 'localQuotaConfigPath']);
   return Object.fromEntries(Object.entries(raw).map(([target, entry]) => {
     const invalid = () => new BridgeError('INVALID_CONFIG', '请核对 Cage 目标、WSL 路径、限频和审批等待配置。');
     if (!cageTargets.includes(target) || !object(entry) || Object.keys(entry).some(key => !keys.has(key))) throw invalid();
@@ -70,6 +70,7 @@ function cageEndpoints(raw) {
       maxSendsPer5h: 10, approvalTimeoutMs: 900_000, ...entry };
     const hasLegacy = config.workspacePath !== undefined || config.credentialPath !== undefined;
     if (!absoluteRemotePath(config.cageBin) || !timeout(config.requestTimeoutMs)
+        || (config.localQuotaConfigPath !== undefined && !absoluteRemotePath(config.localQuotaConfigPath))
         || (hasLegacy && (!absoluteRemotePath(config.credentialPath) || !absoluteRemotePath(config.workspacePath)))
         || (config.workspaces !== undefined && !object(config.workspaces))
         || (config.wslDistro !== undefined && (typeof config.wslDistro !== 'string'

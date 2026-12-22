@@ -210,7 +210,7 @@ export async function startSidecar({
     if (cageQuotaInFlight) return cageQuotaInFlight;
     if (!force && now - cageQuotaCheckedAt < cageQuotaPeriodMs) return;
     cageQuotaCheckedAt = now;
-    cageQuotaInFlight = Promise.resolve().then(() => cage.rateLimits()).then(value => {
+    cageQuotaInFlight = Promise.resolve().then(() => cage.rateLimits({ refresh: independent })).then(value => {
       const next = quotaSummary(value, new Date(now).toISOString());
       if (next) cageQuota = next;
       cageQuotaError = next ? null : 'Cage 未提供额度';

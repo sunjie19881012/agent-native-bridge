@@ -1016,13 +1016,19 @@ test('Sidecar 对 Cage 显示待解锁、放行空会话新建并传递上次审
 const autoReadKey = target + ':' + id;
 const autoReadSetting = (f, values) => f.request('POST', '/api/prefs', { target, sessionId: id, ...values });
 const autoReadPref = f => f.files.get('prefs.json')?.sessions[autoReadKey];
-for (const scenario of ['先读', '排队后读', '未读', '待决策', '失败']) {
+for (const scenario of ['先读', '排队后读', '未读', '待决策', '失败', '业务用语', '执行失败', '明确请示', '决策标题']) {
   test('普通回执只认派单主会话完整读到的同轮最终答复 ' + scenario, async t => {
     const desktopSource = { target: 'win-codex', sessionId: randomUUID() };
     const received = [];
     let busy = true, workspacePath = 'E:/test';
-    const final = { role: 'assistant', phase: 'final_answer', turnId: lastTurn,
-      text: scenario === '待决策' ? '已完成，待**老板**决定是否发布' : scenario === '失败' ? '核验失败、未执行' : '结果已提交' };
+    const samples = {
+      待决策: '已完成，待**老板**决定是否发布',
+      失败: '核验失败、未执行',
+      业务用语: '我判断需确认现场满足该恢复段前提。测试题：审批失败后如何处理？未执行真实交易。',
+      明确请示: '测试已完成。请老板确认是否发布。',
+      决策标题: '测试已完成。\n## 待决策事项\n选择 A 或 B'
+    };
+    const final = { role: 'assistant', phase: 'final_answer', turnId: lastTurn, text: samples[scenario] ?? '结果已提交' };
     let visible = final;
     const f = await fixture(t, {}, undefined, { mode: 'standalone', adapterMethods: {
       'win-codex': {
@@ -1050,7 +1056,8 @@ for (const scenario of ['先读', '排队后读', '未读', '待决策', '失败
     };
     await probe(f);
     if (scenario === '先读') await read();
-    f.conclude();
+    if (scenario === '执行失败') f.observe('idle', lastTurn, 'failed');
+    else f.conclude();
     await probe(f);
     if (scenario === '未读') {
       await read({}, { ...desktopSource, sessionId: randomUUID() });
@@ -1065,11 +1072,59 @@ for (const scenario of ['先读', '排队后读', '未读', '待决策', '失败
     busy = false;
     await probe(f);
     await probe(f);
-    const handled = ['先读', '排队后读'].includes(scenario);
+    const handled = ['先读', '排队后读', '业务用语'].includes(scenario);
     assert.equal(received.length, handled ? 0 : 1);
     const job = f.files.get('dispatch-queue.json').jobs.find(row => row.notice?.desktopReturn);
     assert.equal(job.result.result, handled ? 'handled' : 'accepted');
-    if (['待决策', '失败'].includes(scenario)) assert.equal(job.notice.receipt, undefined);
+    if (!handled && scenario !== '未读') assert.equal(job.notice.receipt, undefined);
+  });
+}
+
+for (const scenario of ['已读答卷', '只读进度', '截断答卷', '待拍板']) {
+  test('DSH 同轮四条进度和答卷均标记为最终答复 ' + scenario, async t => {
+    const desktopSource = { target: 'win-codex', sessionId: randomUUID() };
+    const dsh = '101-dsh';
+    const row = { target: dsh, sessionId: 'session-test', workspacePath: '/mock', state: 'idle',
+      latestTurn: { id: '4', status: 'completed' } };
+    const messages = ['核对版本', '开始预览', '工具结果已取齐', '已确认两条对照候选',
+      scenario === '待拍板' ? '需要您拍板选择哪个版本。' : '工具决策/分支，10 道业务判断全部正确。']
+      .map(text => ({ role: 'assistant', phase: 'final_answer', turnId: '4', text }));
+    const received = [];
+    let busy = true;
+    const f = await fixture(t, {}, dsh, { mode: 'standalone', adapterMethods: {
+      'win-codex': {
+        status: async () => ({ ...desktopSource, workspacePath: 'E:/test', state: 'active' }),
+        send: async input => {
+          if (busy) return { result: 'not_sent', reason: 'queue_waiting_for_idle' };
+          received.push(input);
+          return { result: 'accepted' };
+        }
+      },
+      [dsh]: {
+        send: async () => ({ result: 'accepted', turnId: '4' }),
+        read: async (_, options) => {
+          if (options.turnId) return { ...row, messages };
+          const visible = scenario === '只读进度' ? messages.slice(0, -1) : messages.slice(-1);
+          if (scenario === '截断答卷') return { ...row, messages: [{ ...visible[0], truncated: true }] };
+          return { ...row, messages: visible };
+        }
+      }
+    } });
+    f.extraSessions.push(row);
+    const result = await f.request('POST', '/api/dispatch-queue', { target: dsh, sessionId: row.sessionId,
+      operationId: randomUUID(), expectedWorkspace: row.workspacePath, desktopSource, prompt: '独立验证' });
+    assert.equal(result.status, 200);
+    await probe(f);
+    const answer = await f.request('POST', '/api/desktop-read', { name: 'bridge_read',
+      arguments: { target: dsh, sessionId: row.sessionId }, desktopSource });
+    assert.equal(answer.status, 200);
+    busy = false;
+    await probe(f);
+    await probe(f);
+    const job = f.files.get('dispatch-queue.json').jobs.find(item => item.notice?.desktopReturn);
+    assert.equal(job.result.result, scenario === '已读答卷' ? 'handled' : 'accepted');
+    assert.equal(received.length, scenario === '已读答卷' ? 0 : 1);
+    if (scenario === '待拍板') assert.equal(job.notice.receipt, undefined);
   });
 }
 
