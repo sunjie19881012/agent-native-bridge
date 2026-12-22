@@ -19,7 +19,7 @@ import { cageTargets, codexTargets, dshTargets, optionalTargets } from '../share
 import { cleanPairText, validHostId } from '../shared/pairing.mjs';
 import { antigravityCatalogTarget, createAntigravityCatalog } from './antigravity-catalog.mjs';
 import { agyPollMs, readAntigravityQuota } from './antigravity-quota.mjs';
-import { cageAutoReadSources, cageReturnOperation, cageUnknownPrefix, createAutoRead, priorCageQuotaError, sendHostMessage } from './auto-read.mjs';
+import { cageAutoReadSources, cageReturnOperation, cageUnknownPrefix, createAutoRead, desktopReceiptKey, priorCageQuotaError, sendHostMessage } from './auto-read.mjs';
 import { listRunningConversations, readConversationInfo } from './conversation-title.mjs';
 import { createDispatchQueue } from './dispatch-queue.mjs';
 import { mainNotificationJob, discussionSummaryJob, checkMainNotification, deliverMainNotification } from './main-notification.mjs';
@@ -247,6 +247,7 @@ export async function startSidecar({
 
   const commit = next => { state = next; return save('state.json', next); };
   const dispatchQueue = createDispatchQueue({ previous: savedQueue,
+    wasRead: receipt => preference(receipt.sessionKey).desktopReads?.includes(receipt.key),
     save: value => save('dispatch-queue.json', value),
     checkNotification: job => checkMainNotification(job, { preference, adapters, hostConversation, clock, currentSummary: discussions.currentSummary }),
     async deliverCageReturn(job) {
@@ -379,9 +380,10 @@ export async function startSidecar({
     read: (target, id, options) => adapters[target].read(id, options), markRead,
     sendMessage: (id, message, options) => callHost('send', sendMessage, [id, message, options], true),
     sendCage: cage && (args => typeof cage.sendReturn === 'function' ? cage.sendReturn(args) : cage.send(args)),
-    sendDesktop: (source, prompt, operationId) => enqueueDiscussion(
+    desktopResult: operationId => dispatchQueue.desktopResult(operationId),
+    sendDesktop: (source, prompt, operationId, receipt) => enqueueDiscussion(
       { target: source.target, sessionId: source.sessionId, workspacePath: source.expectedWorkspace },
-      prompt, operationId, { desktopReturn: true }),
+      prompt, operationId, { desktopReturn: true, ...(receipt && { receipt }) }),
     sendModerator: (source, prompt, operationId) => enqueueDiscussion(
       { target: source.memberTarget, sessionId: source.sessionId, workspacePath: source.expectedWorkspace }, prompt, operationId),
     approvalPending: event => state.targets[event.target]?.sessions.some(row => row.sessionId === event.sessionId
@@ -792,7 +794,7 @@ export async function startSidecar({
     const currentInitiator = Object.values(prefs.sessions).reduce((latest, row) => row?.mainSession
       && (!latest || compareDispatch(dispatchRank(row.mainSession), dispatchRank(latest)) > 0) ? row.mainSession : latest, null);
     const queue = dispatchQueue.view();
-    const visiblePrefs = { ...prefs, sessions: Object.fromEntries(Object.entries(prefs.sessions).map(([key, { unknownReturns, ...pref }]) => {
+    const visiblePrefs = { ...prefs, sessions: Object.fromEntries(Object.entries(prefs.sessions).map(([key, { unknownReturns, desktopReads, ...pref }]) => {
       if (pref.returnError === priorCageQuotaError) return [key, { ...pref, returnError: null, returnNotice: historicalCageQuotaNotice }];
       if (pref.returnError?.endsWith('，30 秒后重新检查') && queue.some(job => job.returnFor === key)) pref.returnError = null;
       return [key, pref];
@@ -851,6 +853,38 @@ export async function startSidecar({
   }
 
   const desktopUnavailable = { error: 'desktop_source_unavailable', message: '无法核对来源会话或目标与来源相同，本次操作未执行' };
+
+  async function trackDesktopRead(body, page, response) {
+    const reader = body.desktopSource;
+    if (body.name !== 'bridge_read' || !codexTargets.includes(reader?.target) || !Array.isArray(page?.messages)
+        || page.target !== body.arguments.target || page.sessionId !== body.arguments.sessionId) return;
+    const session = state.targets[page.target]?.sessions.find(row => row.sessionId === page.sessionId);
+    const routes = returnRoutes(session).filter(({ source, workspacePath }) => source.returnEnabled
+      && source.target === reader.target && source.sessionId === reader.sessionId
+      && workspaceKey(page.target, workspacePath) === workspaceKey(page.target, page.workspacePath));
+    if (!routes.length) return;
+    const hashes = [];
+    for (const route of routes) {
+      for (const message of page.messages) {
+        // 心跳可能还没绑定轮次。最终投递时还要用实际轮次和正文重新计算并比对。
+        if (route.turnId ? message?.turnId !== route.turnId : message?.turnId === route.beforeTurnId) continue;
+        const hash = desktopReceiptKey(route.source, page, message);
+        if (hash) hashes.push({ hash, workspace: workspaceKey(reader.target, route.source.expectedWorkspace) });
+      }
+    }
+    if (!hashes.length) return;
+    const caller = await desktopDestination({ ...body, target: page.target, sessionId: page.sessionId }, true);
+    if (!caller) return;
+    const confirmed = hashes.filter(row => row.workspace === workspaceKey(reader.target, caller.expectedWorkspace));
+    if (!confirmed.length) return;
+    response.once('finish', () => {
+      void updatePreference(page.target + ':' + page.sessionId, prior => {
+        const previous = prior.desktopReads ?? [];
+        const added = confirmed.map(row => row.hash).filter(hash => !previous.includes(hash));
+        return added.length ? { ...prior, desktopReads: [...new Set([...previous, ...added])].slice(-128) } : prior;
+      }).catch(() => {});
+    });
+  }
 
   async function notifyMain(body, viaMcp, fromDashboard) {
     const refused = (reason, message) => ({ result: 'not_sent', reason, message });
@@ -1186,7 +1220,9 @@ export async function startSidecar({
       if (url.pathname === '/api/desktop-read') {
         if (!fromDashboard) return answer(403, { error: 'desktop_only' });
         try {
-          return answer(200, await desktopRead(body.name, body.arguments));
+          const page = await desktopRead(body.name, body.arguments);
+          await trackDesktopRead(body, page, response);
+          return answer(200, page);
         } catch (error) {
           const detail = errorDetails(error);
           return answer(detail.code === 'INVALID_ARGUMENTS' ? 400 : 503, detail);

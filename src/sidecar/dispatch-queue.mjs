@@ -6,7 +6,7 @@ const fingerprint = (target, input, source, notice) => createHash('sha256')
     notice?.reviewer, notice?.gitSummary, notice?.autoReadOnFinish])).digest('hex');
 const resultFor = job => job.result ?? { result: 'queued', operationId: job.operationId };
 
-export function createDispatchQueue({ previous, save, deliver, accepted, deliverCageReturn, checkNotification }) {
+export function createDispatchQueue({ previous, save, deliver, accepted, deliverCageReturn, checkNotification, wasRead }) {
   const jobs = Array.isArray(previous?.jobs) ? previous.jobs.filter(job => job?.operationId) : [];
   for (const job of jobs) {
     if (job.status === 'sending') {
@@ -17,6 +17,29 @@ export function createDispatchQueue({ previous, save, deliver, accepted, deliver
   }
   const active = new Map();
   const persist = () => save({ jobs: structuredClone(jobs) });
+
+  // 只合并同一个收件会话连续积压的普通完成通知，遇到其他类型时保持原队列顺序。
+  function desktopBatch(first) {
+    const workspace = first.input.expectedWorkspace;
+    const batch = [];
+    let prompt = '【合并派单回执】以下各轮均已完成。请一次汇报尚未处理的结果，已核对的内容不重复汇报。';
+    for (const row of jobs.slice(jobs.indexOf(first))) {
+      if (!belongs(first, row) || row.status !== 'queued') continue;
+      const receipt = row.notice?.receipt;
+      if (!row.notice?.desktopReturn || !receipt || row.input.expectedWorkspace !== workspace) break;
+      if (wasRead?.(receipt)) {
+        row.status = 'done';
+        row.result = { result: 'handled', operationId: row.operationId };
+        delete row.input;
+        continue;
+      }
+      const block = '\n\n派单编号 ' + receipt.dispatchId + '\n' + row.input.prompt;
+      if (batch.length && Buffer.byteLength(JSON.stringify(prompt + block)) > 96 * 1024) break;
+      batch.push(row);
+      prompt += block;
+    }
+    return { batch, prompt };
+  }
 
   async function flushAccepted(job) {
     await accepted(job);
@@ -52,17 +75,37 @@ export function createDispatchQueue({ previous, save, deliver, accepted, deliver
         if (job.status !== 'queued' || result?.result === 'queued'
             || jobs.find(row => belongs(row, job) && row.status === 'queued') !== job) return;
       }
+      let batch = [job];
+      let outgoing = job;
+      if (job.notice?.desktopReturn && job.notice.receipt) {
+        const group = desktopBatch(job);
+        batch = group.batch;
+        if (!batch.length) return persist();
+        outgoing = batch[0];
+        if (batch.length > 1) outgoing = { ...outgoing, input: { ...outgoing.input, prompt: group.prompt } };
+      }
       if (!result) {
-        job.status = 'sending';
+        for (const row of batch) row.status = 'sending';
         await persist();
         try {
-          result = await deliver(job);
+          result = await deliver(outgoing);
         } catch {
           result = { result: 'unknown', reason: 'dispatch_receipt_unknown' };
         }
       }
       if (result?.result === 'not_sent' && ['queue_waiting_for_idle', 'state_changed_before_send', 'waiting_approval'].includes(result.reason)) {
-        job.status = 'queued';
+        for (const row of batch) row.status = 'queued';
+        await persist();
+        return;
+      }
+      if (job.notice?.desktopReturn) {
+        // 一次投递的所有成员一起落盘。进程中断时整组保持 unknown，不能单独重发。
+        for (const row of batch) {
+          row.result = { ...(result ?? { result: 'unknown' }), operationId: row.operationId };
+          row.status = result?.result === 'accepted' ? 'done' : result?.result === 'not_sent' ? 'failed' : 'unknown';
+          if (batch.length > 1) row.result.batchOperationId = outgoing.operationId;
+          delete row.input;
+        }
         await persist();
         return;
       }
@@ -77,6 +120,10 @@ export function createDispatchQueue({ previous, save, deliver, accepted, deliver
   }
 
   return {
+    desktopResult(operationId) {
+      const job = jobs.find(row => row.operationId === operationId && row.notice?.desktopReturn);
+      return job && resultFor(job);
+    },
     async enqueue({ target, input, source, notice, recallAttempt }) {
       const signature = fingerprint(target, input, source, notice);
       const prior = jobs.find(row => row.operationId === input.operationId);

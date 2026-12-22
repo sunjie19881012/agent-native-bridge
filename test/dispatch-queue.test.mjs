@@ -2,6 +2,39 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createDispatchQueue } from '../src/sidecar/dispatch-queue.mjs';
 
+test('主会话忙时连续完成的回执重启后消除已读、合并未读，保留单独通知和工作区边界', async () => {
+  let previous, busy = true;
+  const sent = [];
+  const deps = {
+    save(value) { previous = value; },
+    wasRead: receipt => !busy && receipt.key === 'a',
+    async deliver(job) {
+      if (busy) return { result: 'not_sent', reason: 'queue_waiting_for_idle' };
+      sent.push(job.input.prompt);
+      return { result: 'accepted' };
+    }
+  };
+  let queue = createDispatchQueue(deps);
+  for (const key of ['a', 'b', 'c', 'approval', 'd', 'e']) {
+    const receipt = { key, dispatchId: 'dispatch-' + key, turnId: 'turn-' + key };
+    await queue.enqueue({ target: 'win-codex', input: { sessionId: 'main', operationId: key,
+      expectedWorkspace: key === 'e' ? 'E:/other' : 'E:/main', prompt: '正文-' + key + ' turn-' + key },
+      notice: { desktopReturn: true, ...(key !== 'approval' && { receipt }) } });
+  }
+  await queue.tick();
+  busy = false;
+  queue = createDispatchQueue({ ...deps, previous });
+  for (let i = 0; i < 6; i++) await queue.tick();
+  assert.equal(sent.length, 4);
+  assert.match(sent[0], /dispatch-b.*正文-b turn-b.*dispatch-c.*正文-c turn-c/s);
+  assert.deepEqual(sent.slice(1), ['正文-approval turn-approval', '正文-d turn-d', '正文-e turn-e']);
+  assert.equal(queue.desktopResult('a').result, 'handled');
+  assert.equal(queue.desktopResult('c').batchOperationId, 'b');
+  assert.ok(previous.jobs.every(job => job.status === 'done' && !job.input));
+  await createDispatchQueue({ ...deps, previous }).tick();
+  assert.equal(sent.length, 4);
+});
+
 test('AGY 召回使用新派单号时保留旧轮次和召回次数，重启后只投递一次', async () => {
   let previous;
   const deliveries = [];

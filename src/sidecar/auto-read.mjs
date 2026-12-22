@@ -5,6 +5,7 @@ import { matchesWorkspace } from '../shared/creation.mjs';
 import { validHostId } from '../shared/pairing.mjs';
 import { antigravityTarget, codexTargets, dshTargets } from '../shared/targets.mjs';
 import { originTrackingMs } from './snapshot.mjs';
+import { workspaceKey } from '../shared/state.mjs';
 export { validHostId };
 
 const cooldownMs = 30_000;
@@ -105,16 +106,42 @@ function readPublicTurn(page, event) {
     if (row.role === 'user') return publicMessage({ turnId: row.turnId,
       item: { type: 'userMessage', content: [{ type: 'text', text: row.text }] } });
     if (row.role === 'assistant') return publicMessage({ turnId: row.turnId,
-      item: { type: 'agentMessage', phase: row.phase ?? 'final_answer', text: row.text } });
+      item: { type: 'agentMessage', phase: row.phase ?? 'final_answer', text: row.text,
+        truncated: !row.phase || row.truncated === true || row.offset > 0 } });
     return null;
   }).filter(Boolean);
+}
+
+// 只有能核对到完整最终答复的普通成功回执，才能合并或按主会话的读取记录消除。
+export function desktopReceiptKey(source, page, message) {
+  if (!source?.dispatchId || !source.expectedWorkspace || !page.workspacePath || !message?.turnId
+      || message.role !== 'assistant' || message.phase !== 'final_answer' || message.truncated || message.offset
+      || typeof message.text !== 'string' || !message.text.trim()) return null;
+  const origin = workspaceKey(source.target, source.expectedWorkspace);
+  const destination = workspaceKey(page.target, page.workspacePath);
+  if (!origin || !destination) return null;
+  const identity = [source.target, source.sessionId, origin, source.dispatchId,
+    page.target, page.sessionId, destination, message.turnId, message.text];
+  return createHash('sha256').update(JSON.stringify(identity)).digest('hex');
+}
+
+function ordinaryReceipt(event, messages) {
+  if (event.kind !== 'completed' || event.reason) return;
+  const finals = messages.filter(m => m.role === 'assistant' && m.phase === 'final_answer');
+  if (finals.length !== 1) return;
+  const [final] = finals;
+  const key = desktopReceiptKey(event.source, event, final);
+  const text = final.text.replace(/[\s*_~]/g, '');
+  if (!key || /(?:待|需(?:要)?|请|等(?:待)?|交由|由|留给)(?:老板|用户|您|你|人工)?(?:来)?(?:决策|决定|拍板|选择|裁定|确认|批准|授权|回复|答复|定夺|介入|输入)|待决|请示|审批|是否同意|失败|未执行|受阻|阻塞|中断|[?？]/.test(text)
+      || /\b(?:approval|decision|blocked|failed|confirmation required)\b/i.test(final.text)) return;
+  return { key, sessionKey: event.target + ':' + event.sessionId, dispatchId: event.source.dispatchId, turnId: event.turnId };
 }
 
 const deliveredTags = preference => Array.isArray(preference.returnHistory) ? preference.returnHistory : [];
 
 export function createAutoRead({
   getPreference, updatePreference, read, sendMessage, sendCage, cageQueue, sendModerator, sendDesktop, allowHost, approvalPending,
-  markRead, complete, clock, timers, paused
+  markRead, complete, clock, timers, paused, desktopResult
 }) {
   const jobs = new Map();
   const quotaTimers = new Map();
@@ -162,6 +189,13 @@ export function createAutoRead({
       if (!approval) await complete?.(event);
       return;
     }
+    const desktop = dshTargets.includes(source.target) || codexTargets.includes(source.target);
+    const desktopId = desktop && 'desktop-return-' + createHash('sha256').update(job.key).digest('hex');
+    const prior = desktopId && desktopResult?.(desktopId);
+    if (prior) {
+      if (prior.result === 'queued') return retry(job, '主会话忙，回推正在排队');
+      return record(job, ['accepted', 'handled'].includes(prior.result) ? null : '回推未确认，请查看主会话和派单队列');
+    }
     let messages = [];
     if (!approval) {
       try {
@@ -180,11 +214,10 @@ export function createAutoRead({
     if (approval && event.kind === 'waiting_approval' && approvalPending && !approvalPending(event)) return;
     if (stopped || paused()) return { result: 'queued' };
     const prompt = approval ? approvalMessage(event) : terminalMessage(event, messages);
-    if (dshTargets.includes(source.target) || codexTargets.includes(source.target)) {
-      const id = 'desktop-return-' + createHash('sha256').update(job.key).digest('hex');
-      const result = await sendDesktop(source, prompt.slice(0, 128_000), id);
+    if (desktop) {
+      const result = await sendDesktop(source, prompt.slice(0, 128_000), desktopId, ordinaryReceipt(event, messages));
       if (result?.result === 'queued') return retry(job, '主会话忙，回推正在排队');
-      if (result?.result !== 'accepted') return record(job, '回推未确认，请查看主会话和派单队列');
+      if (!['accepted', 'handled'].includes(result?.result)) return record(job, '回推未确认，请查看主会话和派单队列');
       await record(job, null);
     } else if (source.target === 'discussion-moderator') {
       const id = 'e8-return-' + createHash('sha256').update(job.key).digest('hex');

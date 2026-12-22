@@ -253,7 +253,9 @@ export function createPanelServer({ port = 17788, request = fetch, html, target 
         return reply(await dispatch(args, threadId));
       }
       try {
-        const { status, data } = await dashboardRequest('/api/desktop-read', { name: tool.name, arguments: args });
+        const reader = tool.name === 'bridge_read' && typeof threadId === 'string' && uuid.test(threadId)
+          ? { desktopSource: { target, sessionId: threadId } } : {};
+        const { status, data } = await dashboardRequest('/api/desktop-read', { name: tool.name, arguments: args, ...reader });
         if (status === 404) return reply({ message: '请先更新并重启指挥中心后端' }, true);
         return reply(data, status !== 200);
       } catch {

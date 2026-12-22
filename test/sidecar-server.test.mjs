@@ -1016,6 +1016,63 @@ test('Sidecar 对 Cage 显示待解锁、放行空会话新建并传递上次审
 const autoReadKey = target + ':' + id;
 const autoReadSetting = (f, values) => f.request('POST', '/api/prefs', { target, sessionId: id, ...values });
 const autoReadPref = f => f.files.get('prefs.json')?.sessions[autoReadKey];
+for (const scenario of ['先读', '排队后读', '未读', '待决策', '失败']) {
+  test('普通回执只认派单主会话完整读到的同轮最终答复 ' + scenario, async t => {
+    const desktopSource = { target: 'win-codex', sessionId: randomUUID() };
+    const received = [];
+    let busy = true, workspacePath = 'E:/test';
+    const final = { role: 'assistant', phase: 'final_answer', turnId: lastTurn,
+      text: scenario === '待决策' ? '已完成，待**老板**决定是否发布' : scenario === '失败' ? '核验失败、未执行' : '结果已提交' };
+    let visible = final;
+    const f = await fixture(t, {}, undefined, { mode: 'standalone', adapterMethods: {
+      'win-codex': {
+        status: async sessionId => ({ target: 'win-codex', sessionId, workspacePath, state: 'active' }),
+        send: async input => {
+          if (busy) return { result: 'not_sent', reason: 'queue_waiting_for_idle' };
+          received.push(input);
+          return { result: 'accepted' };
+        }
+      },
+      [target]: {
+        send: async () => ({ result: 'accepted', turnId: lastTurn }),
+        read: async (_, options) => ({ target, sessionId: id, workspacePath: '/mock',
+          messages: [options.turnId ? final : visible] })
+      }
+    } });
+    const dispatch = await f.request('POST', '/api/dispatch-queue', { target, sessionId: id,
+      operationId: randomUUID(), expectedWorkspace: '/mock', desktopSource, prompt: '测试' });
+    assert.equal(dispatch.status, 200);
+    const read = async (changes = {}, reader = desktopSource) => {
+      visible = { ...final, ...changes };
+      const result = await f.request('POST', '/api/desktop-read', { name: 'bridge_read',
+        arguments: { target, sessionId: id }, desktopSource: reader });
+      assert.equal(result.status, 200);
+    };
+    await probe(f);
+    if (scenario === '先读') await read();
+    f.conclude();
+    await probe(f);
+    if (scenario === '未读') {
+      await read({}, { ...desktopSource, sessionId: randomUUID() });
+      await read({ truncated: true });
+      await read({ offset: 1 });
+      await read({ phase: 'commentary' });
+      await read({ turnId: 'previous' });
+      await read({ text: '旧版答复' });
+      workspacePath = 'E:/other';
+      await read();
+    } else if (scenario !== '先读') await read();
+    busy = false;
+    await probe(f);
+    await probe(f);
+    const handled = ['先读', '排队后读'].includes(scenario);
+    assert.equal(received.length, handled ? 0 : 1);
+    const job = f.files.get('dispatch-queue.json').jobs.find(row => row.notice?.desktopReturn);
+    assert.equal(job.result.result, handled ? 'handled' : 'accepted');
+    if (['待决策', '失败'].includes(scenario)) assert.equal(job.notice.receipt, undefined);
+  });
+}
+
 async function probe(f) {
   const result = await f.request('POST', '/api/refresh?reason=manual', {});
   assert.equal(result.status, 200);

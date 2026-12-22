@@ -98,6 +98,25 @@ test('本机和 101 的插件包都带有 Codex 专用技能和四个原生工�
   }
 });
 
+test('主动读取只带入宿主提供的当前 Codex 对话身份', async () => {
+  for (const target of ['win-codex', '101-codex']) {
+    const calls = [];
+    const { handle } = await fixture(async (url, options) => {
+      if (url.includes('dashboard-session')) return Response.json({ token: 'a'.repeat(64), desktopBinding: true, remoteBinding: true });
+      calls.push(JSON.parse(options.body));
+      return Response.json({ messages: [] });
+    }, 'test', target);
+    const threadId = randomUUID();
+    const args = { target: '101-codex', sessionId: randomUUID() };
+    const read = (id, extra) => handle({ jsonrpc: '2.0', id: 3, method: 'tools/call',
+      params: { name: 'bridge_read', arguments: { ...args, ...extra }, _meta: { threadId: id } } });
+    await read(threadId);
+    await read(null);
+    assert.equal((await read(threadId, { desktopSource: {} })).error.code, -32602);
+    assert.deepEqual(calls.map(body => body.desktopSource), [{ target, sessionId: threadId }, undefined]);
+  }
+});
+
 test('直接派单拒绝冒用来源、无绑定、自发和越权参数，掉线后不换号再发', async () => {
   const writes = [];
   const { handle } = await fixture(async (url, options) => {
