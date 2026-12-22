@@ -1165,13 +1165,16 @@ export async function startSidecar({
         if (!selected) return answer(404, { error: 'session_not_found' });
         const event = selected.unread;
         const reader = url.searchParams.get('view') === 'reader';
+        const dsh = target.endsWith('-dsh');
+        const cursor = dsh && reader ? url.searchParams.get('cursor') : null;
         const page = await adapters[target].read(id, selected.cli ? { limit: 20, maxChars: 12_000 }
-          : reader ? { limit: 6, maxChars: 12_000, preserveBudget: true } : { limit: 6, maxChars: 1600 });
+          : reader ? { limit: 6, maxChars: dsh ? 50_000 : 12_000, preserveBudget: true, ...(cursor && { cursor }) }
+            : { limit: 6, maxChars: dsh ? 500 : 1600 });
         const turnId = selected.cli ? page.messages.at(-1)?.turnId ?? selected.latestTurn?.id
           : selected.latestTurn?.id ?? page.messages.at(-1)?.turnId;
         const messages = reader ? page.messages : page.messages.filter(message => message.turnId === turnId);
         if (event && messages.some(message => message.turnId === turnId)) await markRead({ target, sessionId: id, turnId }, event);
-        return answer(200, { messages, truncated: page.pageTruncated, ...(selected.cli && { turnId }),
+        return answer(200, { messages, truncated: page.pageTruncated, ...(dsh && reader && { nextCursor: page.nextCursor }), ...(selected.cli && { turnId }),
           ...(page.steps && { steps: page.steps, cli: page.cli }),
           ...(page.toolCalls && { toolCalls: page.toolCalls }) });
       }

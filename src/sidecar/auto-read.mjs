@@ -25,7 +25,7 @@ const cageErrors = {
   CAGE_AUTH_FAILED: 'Cage 桥接凭据不可用'
 };
 export const cageAutoReadSources = [...codexTargets, ...dshTargets, antigravityTarget];
-const maxChars = 4000;
+const receiptLimit = event => event.target.endsWith('-dsh') ? 6000 : 4000;
 const terminalLabels = { completed: '已完成', failed: '执行失败', interrupted: '已中断' };
 export function sendHostMessage(conversationId, message, { projectId, env = process.env, exec = execFile } = {}) {
   if (!validHostId(conversationId) || (projectId !== undefined && !validHostId(projectId))) {
@@ -91,7 +91,7 @@ function terminalMessage(event, messages) {
     const text = message.text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '');
     return (message.role === 'user' ? '用户' : '会话回复') + '：\n' + text;
   }).join('\n\n');
-  return clip(summary ? introduction + '\n\n' + summary : introduction, maxChars);
+  return clip(summary ? introduction + '\n\n' + summary : introduction, receiptLimit(event));
 }
 
 function readPublicTurn(page, event) {
@@ -168,7 +168,7 @@ export function createAutoRead({
         const seen = new Set();
         let cursor;
         for (let scan = 0; scan < 4; scan++) {
-          const page = await read(event.target, event.sessionId, { limit: 20, maxChars, turnId: event.turnId, ...(cursor && { cursor }) });
+          const page = await read(event.target, event.sessionId, { limit: 20, maxChars: receiptLimit(event), turnId: event.turnId, ...(cursor && { cursor }) });
           messages = readPublicTurn(page, event);
           cursor = page.nextCursor;
           if (messages.length || !cursor || seen.has(cursor)) break;

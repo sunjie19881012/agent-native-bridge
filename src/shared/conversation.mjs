@@ -48,7 +48,7 @@ export function publicMessage({ turnId, item }) {
 }
 
 export function formatConversation({ target, sessionId, workspacePath, messages, nextCursor, pageTruncated }, maxChars) {
-  let remaining = Math.min(maxChars, 24_000);
+  let remaining = Math.min(maxChars, target?.endsWith('-dsh') ? 50_000 : 24_000);
   const selected = [];
   for (const message of messages) {
     if (remaining === 0) {

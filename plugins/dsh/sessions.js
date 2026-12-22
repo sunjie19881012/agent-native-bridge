@@ -39,6 +39,7 @@ function conversation({ header, events }, { cursor, limit = 20 }) {
     } catch { reject('INVALID_CURSOR'); }
   }
   const completed = new Set(), messages = [];
+  let size = 0;
   let nextCursor = null;
   for (let i = events.length - 1; i >= 0; i--) {
     const { seq, type, data } = events[i];
@@ -49,12 +50,15 @@ function conversation({ header, events }, { cursor, limit = 20 }) {
     const content = user ? data.content : data.message?.content;
     const text = content?.filter(p => p.type === 'text' && typeof p.text === 'string').map(p => p.text).join('\n');
     if (!text) continue;
-    if (messages.length === limit) {
+    if (messages.length === limit || size >= 100_000) {
       nextCursor = Buffer.from(JSON.stringify({ key, before: Number(messages.at(-1).id) })).toString('base64url');
       break;
     }
-    messages.push({ id: String(seq), role: user ? 'user' : 'assistant', text: text.slice(0, 6000),
-      truncated: text.length > 6000, operationId: user ? operation(data) : null,
+    size += text.length;
+    messages.push({ id: String(seq), role: user ? 'user' : 'assistant', text,
+      // 续读从这条消息开始，新增消息不会改变分页位置。脱敏后再按字符切分。
+      resumeCursor: Buffer.from(JSON.stringify({ key, before: seq + 1 })).toString('base64url'),
+      truncated: false, operationId: user ? operation(data) : null,
       turnId: user ? null : String(data.turn), completed: !user && completed.has(data.turn) && !data.interrupted });
   }
   return { messages: messages.reverse(), nextCursor };

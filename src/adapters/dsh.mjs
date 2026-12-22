@@ -227,11 +227,18 @@ export class DshAdapter {
     return (await this.inspect(sessionId)).status;
   }
 
-  async read(sessionId, { limit = 3, cursor, maxChars = 12_000, turnId, includeTurnStatus = false } = {}) {
+  async read(sessionId, { limit = 3, cursor, maxChars = 50_000, turnId, includeTurnStatus = false } = {}) {
     const identity = this.identity(sessionId, await this.directory());
     const selected = [];
     const completed = new Set();
     const seen = new Set();
+    let offset = 0;
+    if (typeof cursor === 'string' && cursor.startsWith('part:')) {
+      const match = /^part:(\d+):([A-Za-z0-9_-]+)$/.exec(cursor);
+      if (!match || !Number.isSafeInteger(Number(match[1]))) throw invalid();
+      offset = Number(match[1]);
+      cursor = match[2];
+    }
     let nextCursor = cursor;
     let response;
     let observedMessages;
@@ -267,9 +274,29 @@ export class DshAdapter {
       if (selected.length >= limit || !nextCursor || seen.has(nextCursor)) break;
       seen.add(nextCursor);
     }
+    const messages = [];
+    let remaining = Math.min(maxChars, 50_000);
+    for (const row of selected.slice(0, limit)) {
+      const message = toPublicMessage(row, text => this.conceal(text));
+      if (!message) continue;
+      if (offset > message.text.length || (offset && /[\uDC00-\uDFFF]/.test(message.text.charAt(offset)))) throw invalid();
+      const total = message.text.length;
+      let end = Math.min(total, offset + remaining);
+      if (end < total && /[\uD800-\uDBFF]/.test(message.text[end - 1])) end--;
+      if (end === offset && !messages.length && total > offset) throw new BridgeError('INVALID_LIMIT', '请将 maxChars 提高到至少 2。');
+      if (end > offset) messages.push({ ...message, text: message.text.slice(offset, end),
+        truncated: message.truncated || end < total,
+        ...((offset || end < total) && { offset, totalChars: total }) });
+      if (end < total) {
+        if (row.resumeCursor) nextCursor = 'part:' + end + ':' + row.resumeCursor;
+        break;
+      }
+      remaining -= end - offset;
+      offset = 0;
+    }
     const view = formatConversation({
       target: this.target, sessionId, workspacePath: identity.workspacePath,
-      messages: selected.slice(0, limit).map(row => toPublicMessage(row, text => this.conceal(text))).filter(Boolean),
+      messages,
       nextCursor,
       pageTruncated: response.pageTruncated === true || response.messages.length > limit
     }, maxChars);

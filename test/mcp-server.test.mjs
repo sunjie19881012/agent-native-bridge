@@ -159,7 +159,7 @@ test('MCP 工具校验、公开结果与派发参数边界', () => {
     tool(6, 'bridge_send', { ...send, notifyOnFinish: true, autoReadOnFinish: true }), tool(7, 'bridge_interrupt', { ...writeSession, expectedTurnId: 'old' }),
     tool(8, 'bridge_send', { ...send, model: 'x'.repeat(129) }), tool(9, 'bridge_send', { ...send, reasoningEffort: 'invalid' }),
     tool(10, 'bridge_send', { ...send, sandbox: 'invalid' }), tool(11, 'bridge_read', { ...session, limit: 21 }),
-    tool(12, 'bridge_read', { ...session, maxChars: 24_001 }), tool(13, 'bridge_status', { ...session, target: 'invalid' }),
+    tool(12, 'bridge_read', { ...session, maxChars: 50_001 }), tool(13, 'bridge_status', { ...session, target: 'invalid' }),
     tool(14, 'bridge_interrupt', writeSession), tool(15, 'reconcile', session),
     tool(16, 'bridge_send', { ...send, autoReadOnFinish: 'true' }),
     tool(undefined, 'bridge_send', { ...send, prompt: 'notification' })

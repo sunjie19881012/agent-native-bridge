@@ -55,8 +55,8 @@ function defineTools(targetNames, autoWake, cageOriginStdin, hostId) {
         roomId: text(80), memberId: text(80)
       }, ['roomId', 'memberId'], false)
     ] : []),
-    toolDefinition('bridge_read', '分页读取原会话的公开问答。派发回执未知时，用 operationId 核对历史。', {
-      ...session, cursor: text(16_384), limit: number(20, 3), maxChars: number(24_000, 12_000)
+    toolDefinition('bridge_read', 'DSH 每页默认 50000 字符，传 nextCursor 到 cursor 续读同一条长消息，按消息 id 和 offset 拼接。分页读取原会话的公开问答。派发回执未知时，用 operationId 核对历史。', {
+      ...session, cursor: text(16_384), limit: number(20, 3), maxChars: number(50000, 50000)
     }, sessionKeys, true),
     toolDefinition('bridge_send', '向现有原生会话提交一次消息。收到 unknown 时先核对原会话。', {
       ...writeSession, prompt: text(128_000), ...overrides,

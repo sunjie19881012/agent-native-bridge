@@ -83,6 +83,25 @@ function fixture(target = '101-dsh') {
 }
 
 for (const target of ['win-dsh', '101-dsh']) {
+  test(target + ' 长回复按原文续读，新增消息不干扰历史分页', async () => {
+    const { adapter, original, send } = fixture(target);
+    await adapter.send(send);
+    const text = '甲'.repeat(49999) + '😀' + '乙'.repeat(52000);
+    const push = (seq, text) => original.session.events.push({ seq, type: 'assistant/message',
+      data: { turn: 1, message: { content: [{ type: 'text', text }] } } });
+    push(3, text);
+    const first = await adapter.read(original.id);
+    assert.equal(first.messages[0].text.length, 49999);
+    push(4, '新消息');
+    const second = await adapter.read(original.id, { cursor: first.nextCursor });
+    assert.equal(second.messages[0].offset, 49999);
+    const last = await adapter.read(original.id, { cursor: second.nextCursor });
+    assert.equal(first.messages[0].text + second.messages[0].text + last.messages.at(-1).text, text);
+    const older = await adapter.read(original.id, { cursor: last.nextCursor });
+    assert.equal(older.messages[0].operationId, send.operationId);
+    assert.equal(older.nextCursor, null);
+  });
+
   test(target + ' 指挥中心独立提供列表、状态、模型、创建和会话级设置', async () => {
     const { adapter, original, agents, cwd } = fixture(target);
     assert.equal((await adapter.list(10))[0].sessionId, original.id);

@@ -53,8 +53,8 @@ const bridgeTools = [
     fresh: { type: 'boolean' }, limit: countField(100, 30)
   }, []),
   bridgeTool('bridge_status', '实时核对会话、工作区、当前轮次和审批状态。派单前先核对。', session),
-  bridgeTool('bridge_read', '分页读取会话公开记录。用 operationId 核对派单，下一页传 nextCursor。', {
-    ...session, cursor: textField(16384), limit: countField(20, 3), maxChars: countField(24000, 12000)
+  bridgeTool('bridge_read', 'DSH 每页默认 50000 字符，传 nextCursor 到 cursor 续读同一条长消息，按消息 id 和 offset 拼接。分页读取会话公开记录。用 operationId 核对派单，下一页传 nextCursor。', {
+    ...session, cursor: textField(16384), limit: countField(20, 3), maxChars: countField(50000, 50000)
   }),
   bridgeTool('bridge_send', '按用户授权向已核对的会话派单，忙时排队，结果回到当前对话。每次新派单用唯一 operationId，回执不明时先查记录，禁止换号重发。', {
     ...session, expectedWorkspace: { ...textField(4096), description: 'bridge_status 返回的目标工作区绝对路径' },
