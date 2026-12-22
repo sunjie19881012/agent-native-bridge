@@ -80,6 +80,49 @@ test('Codex 更新保留面板，失败可重试，看板及讨论室均不刷�
   }
 });
 
+test('本机和 101 的插件包都带有 Codex 专用技能和四个原生工具，通用请求仅供面板', async () => {
+  for (const home of [undefined, '/home/test']) {
+    const root = await mkdtemp(path.join(tmpdir(), 'codex-bridge-'));
+    await buildMarketplace(root, home);
+    const dir = path.join(root, 'plugins', 'agent-command-center');
+    const skill = await readFile(path.join(dir, 'skills/native-bridge/SKILL.md'), 'utf8');
+    const { createPanelServer } = await import(pathToFileURL(path.join(dir, 'server.mjs')));
+    const handle = createPanelServer({ target: home ? '101-codex' : 'win-codex', request: assert.fail });
+    await handle({ jsonrpc: '2.0', id: 1, method: 'initialize' });
+    const { result: { tools } } = await handle({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
+    assert.deepEqual(tools.filter(tool => tool._meta?.ui?.visibility?.includes('app')).map(t => t.name), ['panel_request']);
+    for (const name of ['bridge_list', 'bridge_status', 'bridge_read', 'bridge_send']) {
+      assert.ok(skill.includes(name));
+      assert.equal(tools.find(t => t.name === name).annotations.readOnlyHint, name !== 'bridge_send');
+    }
+  }
+});
+
+test('直接派单拒绝冒用来源、无绑定、自发和越权参数，掉线后不换号再发', async () => {
+  const writes = [];
+  const { handle } = await fixture(async (url, options) => {
+    if (url.includes('dashboard-session')) return Response.json({ token: 'a'.repeat(64), desktopBinding: true, remoteBinding: true });
+    writes.push(JSON.parse(options.body));
+    throw new Error('response lost');
+  }, 'test', '101-codex');
+  const threadId = randomUUID();
+  const args = { target: 'win-codex', sessionId: randomUUID(), expectedWorkspace: 'E:/test', prompt: '测试', operationId: randomUUID() };
+  const call = (changes, id = threadId) => handle({ jsonrpc: '2.0', id: 3, method: 'tools/call',
+    params: { name: 'bridge_send', arguments: { ...args, ...changes }, _meta: { threadId: id } } });
+  for (const change of [{ desktopSource: {} }, { approvalMode: 'auto' }, { mode: 'steer' }, { path: '/api/create' },
+    { expectedWorkspace: ' ' }, { operationId: '' }, { operationId: 'a/b' }]) {
+    assert.equal((await call(change)).error.code, -32602);
+  }
+  assert.equal((await call({}, null)).error.code, -32602);
+  const receipt = async changes => JSON.parse((await call(changes)).result.content[0].text);
+  assert.equal((await receipt({ target: '101-codex', sessionId: threadId })).reason, 'same_session');
+  assert.equal(writes.length, 0);
+  assert.equal((await receipt({})).result, 'unknown');
+  assert.deepEqual(await receipt({ operationId: randomUUID() }), {
+    result: 'not_sent', reason: 'duplicate_send', operationId: args.operationId });
+  assert.deepEqual(writes, [{ ...args, desktopSource: { target: '101-codex', sessionId: threadId } }]);
+});
+
 test('Codex 本地市场包含线程入口、内置看板和讨论室，面板请求工具不向模型开放', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'codex-market-'));
   await buildMarketplace(root);

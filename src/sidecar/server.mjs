@@ -13,6 +13,7 @@ import { hasDispatchedTurn } from '../shared/conversation.mjs';
 import { supportsApproval, supportsThinking, workspaceProjects } from '../shared/creation.mjs';
 import { getDeepSeekPricingTier, readDshUsageSummary } from '../shared/dsh-usage.mjs';
 import { errorDetails } from '../shared/errors.mjs';
+import { createDesktopReader } from '../mcp/server.mjs';
 import { workspaceKey } from '../shared/state.mjs';
 import { cageTargets, codexTargets, dshTargets, optionalTargets } from '../shared/targets.mjs';
 import { cleanPairText, validHostId } from '../shared/pairing.mjs';
@@ -129,6 +130,7 @@ export async function startSidecar({
   const hasDsh = targets.some(target => dshTargets.includes(target));
   const isTarget = value => targets.includes(value);
   let state = initialSnapshot(previous, targets);
+  const desktopRead = createDesktopReader(adapters, targets, () => state, clock);
   let prefs = asPrefs(savedPrefs);
   const migrated = savedPrefs && JSON.stringify(prefs) !== JSON.stringify(savedPrefs);
   let activeConversation;
@@ -1178,6 +1180,15 @@ export async function startSidecar({
         : ['/api/dispatch-queue', '/api/acp', '/api/temporary-create'].includes(url.pathname) ? 800 * 1024 : undefined;
       const body = await bodyJson(request, bodyLimit);
       if (!object(body)) return answer(400, { error: 'invalid_json' });
+      if (url.pathname === '/api/desktop-read') {
+        if (!fromDashboard) return answer(403, { error: 'desktop_only' });
+        try {
+          return answer(200, await desktopRead(body.name, body.arguments));
+        } catch (error) {
+          const detail = errorDetails(error);
+          return answer(detail.code === 'INVALID_ARGUMENTS' ? 400 : 503, detail);
+        }
+      }
       if (url.pathname === '/api/temporary-create') {
         const origin = body.proof === undefined ? null : await verifyOrigin(body.proof);
         if (body.proof !== undefined && !origin) return answer(200, { result: 'not_sent', reason: 'cage_origin_unavailable' });

@@ -36,6 +36,9 @@ export async function buildMarketplace(root, remoteHome) {
   for (const file of ['plugin.json', 'mcp.json', 'server.mjs']) {
     await copyFile(new URL(file, source), path.join(plugin, file));
   }
+  const skill = path.join(plugin, 'skills', 'native-bridge');
+  await mkdir(skill, { recursive: true });
+  await copyFile(new URL('skills/native-bridge/SKILL.md', source), path.join(skill, 'SKILL.md'));
   if (remoteHome) {
     if (!/^\/home\/[a-z_][a-z0-9_-]*$/.test(remoteHome)) throw new Error('请提供 101 用户主目录');
     const config = JSON.parse(await readFile(new URL('mcp.json', source), 'utf8'));

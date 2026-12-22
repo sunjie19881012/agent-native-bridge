@@ -108,6 +108,20 @@ function validateArgs(tool, args) {
   }
 }
 
+// Only the three public reads are available here. Desktop writes go through
+// the sidecar queue, which resolves the return destination from the thread.
+export function createDesktopReader(adapters, targets, loadState, clock) {
+  const reads = defineTools(targets, false, false)
+    .filter(tool => ['bridge_list', 'bridge_status', 'bridge_read'].includes(tool.name));
+  const invoke = createToolInvoker(adapters, { clock, loadState, autoWake: false, post: null, env: {} });
+  return (name, args) => {
+    const tool = reads.find(row => row.name === name);
+    if (!tool) throw new BridgeError('INVALID_ARGUMENTS', '仅支持查询会话、状态和公开记录。');
+    validateArgs(tool, args);
+    return invoke(name, args);
+  };
+}
+
 export function createToolInvoker(adapters, {
   clock = Date.now, loadState = () => readLocalJson('state.json'), post = postSidecar, launchWatcher, env = process.env,
   excludedTargets = new Set(), autoWake = true, cageOrigin, acpKey,

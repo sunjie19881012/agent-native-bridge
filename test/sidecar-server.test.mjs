@@ -13,6 +13,7 @@ import { cageReturnOperation, sendHostMessage } from '../src/sidecar/auto-read.m
 import { listRunningConversations, readConversationInfo, readConversationTitle } from '../src/sidecar/conversation-title.mjs';
 import { recentUnreadMs } from '../src/sidecar/heartbeat.mjs';
 import { startSidecar } from '../src/sidecar/server.mjs';
+import { createPanelServer } from '../plugins/codex/server.mjs';
 
 const target = '101-codex';
 const id = 'fixture-session';
@@ -138,6 +139,59 @@ async function fixture(t, saved = {}, configuredDsh, {
       { 'X-Sidecar-Token': token, ...headers })
   };
 }
+
+test('Codex 无需打开面板即可查询、分页和派单，回执只绑定原线程', async t => {
+  const threadId = randomUUID();
+  const row = { target, sessionId: id, workspacePath: '/mock', state: 'idle', title: '测试' };
+  const sends = [];
+  const f = await fixture(t, {}, undefined, { mode: 'standalone', adapterMethods: {
+    'win-codex': {
+      status: async () => ({ target: 'win-codex', sessionId: threadId, workspacePath: 'E:/test', state: 'active' }),
+      send: async () => assert.fail('测试不应回写来源')
+    },
+    [target]: {
+      list: async limit => limit === 2 ? [row] : [],
+      status: async sessionId => sessionId === id ? row : null,
+      send: async input => {
+        if (input.expectedWorkspace !== row.workspacePath) return { result: 'not_sent', reason: 'session_identity_mismatch' };
+        sends.push(input);
+        return { result: 'accepted', turnId: lastTurn };
+      }
+    }
+  } });
+  const handle = createPanelServer({ request: async (url, options) => {
+    const { pathname, search } = new URL(url);
+    const response = await endpointRequest(f.app, options.method ?? 'GET', pathname + search,
+      options.body && JSON.parse(options.body), options.headers);
+    return Response.json(response.body, { status: response.status });
+  } });
+  await handle({ jsonrpc: '2.0', id: 1, method: 'initialize' });
+  async function call(name, args) {
+    const { result } = await handle({ jsonrpc: '2.0', id: 2, method: 'tools/call',
+      params: { name, arguments: args, _meta: { threadId } } });
+    assert.equal(result.isError, false, result.content[0].text);
+    return JSON.parse(result.content[0].text);
+  }
+  const session = { target, sessionId: id };
+  assert.deepEqual((await call('bridge_list', { target, fresh: true, limit: 2 })).targets[target].sessions, [row]);
+  assert.deepEqual(await call('bridge_status', session), row);
+  const page = await call('bridge_read', { ...session, cursor: 'next', limit: 2, maxChars: 120 });
+  assert.equal(page.messages[0].text, 'safe answer');
+  assert.equal(f.reads.at(-1)[1].cursor, 'next');
+  const input = { ...session, expectedWorkspace: '/mock', operationId: randomUUID(), prompt: 'test', gitSummary: false };
+  assert.equal((await call('bridge_send', { ...input, expectedWorkspace: '/wrong', operationId: randomUUID() })).reason, 'session_identity_mismatch');
+  assert.equal((await call('bridge_send', input)).result, 'accepted');
+  assert.equal((await call('bridge_send', input)).result, 'accepted');
+  assert.equal((await call('bridge_send', { ...input, prompt: 'other' })).reason, 'operation_id_conflict');
+  assert.equal(sends.length, 1);
+  assert.equal(autoReadPref(f).mainSession.sessionId, threadId);
+  assert.equal(autoReadPref(f).mainSession.returnEnabled, true);
+  for (const payload of [{ name: 'bridge_send', arguments: input }, { name: 'bridge_read', arguments: { ...session, limit: 300 } }]) {
+    assert.equal((await f.request('POST', '/api/desktop-read', payload)).status, 400);
+  }
+  assert.equal((await f.request('POST', '/api/desktop-read', { name: 'bridge_list', arguments: {} },
+    { 'X-Sidecar-Token': 'wrong' })).status, 401);
+});
 
 test('临时会话只在当前任务完成后归档，重启后仍能阅读、转为普通会话', async t => {
   const f = await fixture(t, {}, undefined, { adapterMethods: { [target]: {

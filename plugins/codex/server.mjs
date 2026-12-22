@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { join } from 'node:path';
@@ -39,6 +39,43 @@ const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 const readRoutes = ['/api/state', '/api/summary', '/api/projects'];
 const writeRoutes = ['/api/refresh', '/api/prefs', '/api/create', '/api/dispatch-queue', '/api/dispatch-queue/edit', '/api/notify-main',
   '/api/review-triage', '/api/answer', '/api/agy-cli', '/api/discussions', '/api/cage-quota/reset'];
+const destinations = ['win-codex', '101-codex', 'win-dsh', '101-dsh', 'cage-claude', 'win-antigravity'];
+const textField = maxLength => ({ type: 'string', minLength: 1, maxLength });
+const countField = (maximum, defaultValue) => ({ type: 'integer', minimum: 1, maximum, default: defaultValue });
+const session = { target: { type: 'string', enum: destinations }, sessionId: textField(200) };
+const bridgeTool = (name, description, properties, required = ['target', 'sessionId']) => ({
+  name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false },
+  annotations: { readOnlyHint: name !== 'bridge_send', destructiveHint: false }
+});
+const bridgeTools = [
+  bridgeTool('bridge_list', '查询各端会话。默认使用缓存，fresh=true 实时查询。', {
+    target: { type: 'string', enum: ['all', ...destinations], default: 'all' },
+    fresh: { type: 'boolean' }, limit: countField(100, 30)
+  }, []),
+  bridgeTool('bridge_status', '实时核对会话、工作区、当前轮次和审批状态。派单前先核对。', session),
+  bridgeTool('bridge_read', '分页读取会话公开记录。用 operationId 核对派单，下一页传 nextCursor。', {
+    ...session, cursor: textField(16384), limit: countField(20, 3), maxChars: countField(24000, 12000)
+  }),
+  bridgeTool('bridge_send', '按用户授权向已核对的会话派单，忙时排队，结果回到当前对话。每次新派单用唯一 operationId，回执不明时先查记录，禁止换号重发。', {
+    ...session, expectedWorkspace: { ...textField(4096), description: 'bridge_status 返回的目标工作区绝对路径' },
+    prompt: textField(128000), operationId: { ...textField(128), pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$' },
+    gitSummary: { type: 'boolean' }, autoReadOnFinish: { type: 'boolean', default: true }
+  }, ['target', 'sessionId', 'expectedWorkspace', 'prompt', 'operationId'])
+];
+
+function validArguments({ properties, required }, args) {
+  if (!args || typeof args !== 'object' || Array.isArray(args) || !required.every(k => Object.hasOwn(args, k))) return false;
+  return Object.entries(args).every(([key, value]) => {
+    if (!Object.hasOwn(properties, key)) return false;
+    const field = properties[key];
+    if (field.enum) return field.enum.includes(value);
+    if (field.type === 'integer') return Number.isSafeInteger(value) && value >= field.minimum && value <= field.maximum;
+    if (field.type === 'boolean') return typeof value === 'boolean';
+    return typeof value === 'string' && value.trim() && value.length <= field.maxLength
+      && (!field.pattern || new RegExp(field.pattern).test(value));
+  });
+}
+
 const panelTools = resourceUri => [
   {
     name: 'command_center', title: panelName, description: '在当前对话打开 Agent 指挥中心。',
@@ -61,7 +98,8 @@ const panelTools = resourceUri => [
       operationId: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$' }
     }, required: ['message'], additionalProperties: false },
     annotations: { readOnlyHint: false, destructiveHint: false }
-  }
+  },
+  ...bridgeTools
 ];
 
 // Keep the dashboard token in the local stdio process. Never fetch a URL supplied by the app.
@@ -70,6 +108,7 @@ export function createPanelServer({ port = 17788, request = fetch, html, target 
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('本机指挥中心端口无效');
   const base = 'http://127.0.0.1:' + port;
   const panels = new Map();
+  const recentSends = new Map();
   const resumes = new Map();
   let lastVersion, lastCheck = 0;
   const readPanel = () => html ?? readFileSync(new URL('panel.html', import.meta.url), 'utf8');
@@ -148,6 +187,35 @@ export function createPanelServer({ port = 17788, request = fetch, html, target 
     return { status: response.status, data: await response.json() };
   }
 
+  async function dispatch(args, threadId) {
+    const { operationId, sessionId, prompt } = args;
+    if (target === args.target && threadId === sessionId) {
+      return { result: 'not_sent', reason: 'same_session', operationId };
+    }
+    // The queue owns operationId idempotency across reconnects. Also catch a
+    // second call using a different ID for the same message in this thread.
+    const key = createHash('sha256').update(JSON.stringify([threadId, args.target, sessionId, prompt])).digest('hex');
+    for (const [id, entry] of recentSends) if (entry.until <= Date.now()) recentSends.delete(id);
+    const previous = recentSends.get(key);
+    if (previous && previous.operationId !== operationId) {
+      return { result: 'not_sent', reason: 'duplicate_send', operationId: previous.operationId };
+    }
+    const current = { operationId, until: Date.now() + 60000 };
+    recentSends.set(key, current);
+    let receipt;
+    try {
+      const { status, data } = await dashboardRequest('/api/dispatch-queue', {
+        ...args, desktopSource: { target, sessionId: threadId }
+      });
+      if (status === 200 && data?.result) receipt = { ...data, operationId };
+      else if ([400, 401, 403, 404, 409].includes(status)) {
+        receipt = { result: 'not_sent', reason: data?.error, message: data?.message, operationId };
+      }
+    } catch { /* Never infer failure or retry a write from a transport error. */ }
+    if (receipt?.result === 'not_sent' && !previous) recentSends.delete(key);
+    return receipt ?? { result: 'unknown', operationId, message: '未确认送达，请用 bridge_read 核对原操作编号，不要重发。' };
+  }
+
   let initialized = false;
   return async function handle(message) {
     const { method, params, id } = message ?? {};
@@ -175,6 +243,23 @@ export function createPanelServer({ port = 17788, request = fetch, html, target 
     }
     if (method !== 'tools/call') return error(-32601, 'Method not found');
     const threadId = params?._meta?.threadId;
+    const tool = bridgeTools.find(row => row.name === params?.name);
+    if (tool) {
+      const args = params.arguments ?? {};
+      if (!validArguments(tool.inputSchema, args)) return error(-32602, '请按工具定义提供参数');
+      const reply = (value, isError = false) => ok({ isError, content: [{ type: 'text', text: JSON.stringify(value) }] });
+      if (tool.name === 'bridge_send') {
+        if (typeof threadId !== 'string' || !uuid.test(threadId)) return error(-32602, '无法核对当前 Codex 对话');
+        return reply(await dispatch(args, threadId));
+      }
+      try {
+        const { status, data } = await dashboardRequest('/api/desktop-read', { name: tool.name, arguments: args });
+        if (status === 404) return reply({ message: '请先更新并重启指挥中心后端' }, true);
+        return reply(data, status !== 200);
+      } catch {
+        return reply({ message: '无法读取指挥中心，请检查本机服务和 101 连接。' }, true);
+      }
+    }
     if (params?.name === 'bridge_notify_main') {
       const args = params.arguments ?? {};
       const { message, operationId = randomUUID() } = args;
