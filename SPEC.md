@@ -73,7 +73,7 @@
 
 ### 3.4 微信通知与 DSH Bridge
 - Server酱请求：POST `https://sctapi.ftqq.com/${SCT_KEY}.send`（表单字段 `title` / `desp` / `noip=1`，校验 `code === 0`），SendKey 由远端守望进程从本机读取。
-- DSH Bridge 2.10 认证：通过 `GET /?auth=<bridgeToken>` 换取 `dsh_bridge_auth` Cookie 并携带 `X-Collab-Token` 访问 `/api/agent-collaboration`。
+- DSH Bridge 启用访问认证时，通过 `GET /?auth=<bridgeToken>` 换取 `dsh_bridge_auth` Cookie。指挥中心独立使用 `X-Command-Center-Token` 访问 `POST /api/agent-command-center`，校验目标端、主机、环境及会话工作区。
 
 ---
 
@@ -174,7 +174,7 @@ MCP 协议遵循 stdio JSON-RPC（兼容 `2024-11-05` / `2025-03-26` / `2025-11-
   5. 若发生超时或连接中途断开，**必须返回 `result: 'unknown'` 并提示先调 `bridge_read`（B 路可用 `reconcile`）核对，严禁内部自动重试**；P2 另加 60 秒同 `sessionId + prompt` 防手抖重投保护；
   6. 若 `Sidecar` 已启用（P2），发送成功后读取 `sidecar-runtime.json` 触发 `/api/nudge`（即时 + 5s + 15s 补探），通知失败静默忽略，不影响派活返回；
   7. 仅在 `101-codex` 派发获原生 `accepted` 且 `notifyOnFinish === true` 时，单条短 SSH 在 101 脱离启动一次性守望。回执额外报告 `notifyWatcher: { started, reason? }`，守望失败不改变原派发结果。守望沿原传输只读检查目标轮次，每 15 秒探测，审批等待提醒最多一次，完成、失败、中断或超时提醒后退出。默认 4 小时，配置上限 8 小时。SendKey 仅在 101 从 `SCT_KEY`、`~/.sct-key` 或 `remote.notifyKeyPath` 依次读取，微信内容只含状态及任务标识。
-  8. DSH 使用协作插件原生操作，写入前核对目标主机、工作区和会话。只有明确鉴权拒绝才可换取 Bridge 2.10 Cookie，写入回执不明时返回 `unknown`。
+  8. DSH 由 `dsh-agent-command-center` 直接调用原生会话控制器。仅 Bridge 返回 401 时换取 Cookie，插件鉴权失败返回 403 并停止。写入回执不明时返回 `unknown`。
   9. 收到 `accepted` 后在 nudge 带上宿主环境提供的对话 ID、项目 ID 及可选 `autoReadOnFinish`。已识别的发起对话默认接收本轮回推。
 
 #### 5. `bridge_interrupt`（写操作）

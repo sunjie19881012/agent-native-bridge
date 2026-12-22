@@ -49,7 +49,7 @@ function dshEndpoints(raw) {
         || !nonblank(endpoint.id) || !nonblank(endpoint.environmentId) || !nonblank(endpoint.token)
         || endpoint.token.length < 32 || (endpoint.bridgeToken !== undefined && !nonblank(endpoint.bridgeToken))
         || (endpoint.requestTimeoutMs !== undefined && !timeout(endpoint.requestTimeoutMs))) {
-      throw new BridgeError('INVALID_CONFIG', 'DSH 需要 Bridge 根地址、主机和环境标识，以及至少 32 字符的协作密钥。');
+      throw new BridgeError('INVALID_CONFIG', 'DSH 需要 Bridge 根地址、主机和环境标识，以及至少 32 字符的指挥中心令牌。');
     }
     return [target, {
       baseUrl: url.origin, id: endpoint.id, environmentId: endpoint.environmentId,

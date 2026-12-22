@@ -80,14 +80,14 @@ export class DshAdapter {
 
   async call(action, input = {}) {
     if (!actions.has(action)) throw new BridgeError('NATIVE_TOOL_UNAVAILABLE', 'DSH 不支持此桥接操作。');
-    const { baseUrl, token, bridgeToken, requestTimeoutMs } = this.endpoint;
-    const body = JSON.stringify({ action, input });
+    const { baseUrl, token, bridgeToken, requestTimeoutMs, id, environmentId } = this.endpoint;
+    const body = JSON.stringify({ action, input, hostId: id, environmentId, target: this.target });
     if (Buffer.byteLength(body) > 128 * 1024) throw new BridgeError('DSH_REQUEST_TOO_LARGE', 'DSH 请求超过 128 KiB。');
     const post = async cookie => {
       try {
-        return await this.fetch(new URL('/api/agent-collaboration', baseUrl), {
+        return await this.fetch(new URL('/api/agent-command-center', baseUrl), {
           method: 'POST', redirect: 'error', signal: AbortSignal.timeout(requestTimeoutMs),
-          headers: { 'Content-Type': 'application/json', 'X-Collab-Token': token, ...(cookie && { Cookie: cookie }) }, body
+          headers: { 'Content-Type': 'application/json', 'X-Command-Center-Token': token, ...(cookie && { Cookie: cookie }) }, body
         });
       } catch (error) {
         if (['TimeoutError', 'AbortError'].includes(error?.name)) throw new BridgeError('NATIVE_TIMEOUT', 'DSH Bridge 请求超时。');
@@ -101,13 +101,14 @@ export class DshAdapter {
       const cookie = this.cookie && this.cookie !== used ? this.cookie : await this.exchangeCookie();
       response = await post(cookie);
     }
-    if (response.status === 401) throw new BridgeError('DSH_UNAUTHORIZED', 'DSH 协作插件连接未授权。');
-    if (response.status === 404) throw new BridgeError('DSH_PLUGIN_NOT_LOADED', 'DSH 协作插件路由未加载。');
+    if (response.status === 401 || response.status === 403) throw new BridgeError('DSH_UNAUTHORIZED', 'DSH 指挥中心连接未授权。');
+    if (response.status === 404) throw new BridgeError('DSH_PLUGIN_NOT_LOADED', '请检查 DSH 指挥中心插件版本及配对配置。');
     let envelope;
     try { envelope = await response.json(); } catch { throw invalid(); }
     if (!response.ok || envelope?.ok !== true) {
       const rejected = new BridgeError('DSH_REJECTED', 'DSH Bridge 拒绝了请求。');
       if (envelope?.error?.code === 'BINDING_MISMATCH') throw mismatch();
+      if (envelope?.error?.code === 'OPERATION_CONFLICT') throw new BridgeError('OPERATION_CONFLICT', '该操作编号已用于其他消息。');
       if (['MODEL_UNSUPPORTED', 'APPROVAL_MODE_UNSUPPORTED', 'UNKNOWN_ACTION', 'MODEL_BUSY'].includes(envelope?.error?.code)) {
         throw new BridgeError(envelope.error.code, 'DSH 未应用会话设置');
       }
@@ -295,6 +296,7 @@ export class DshAdapter {
       return { result: 'accepted', operationId, sessionId, turnId: null, beforeTurnId: observed.status.latestTurn?.id ?? null };
     } catch (error) {
       if (error.code === 'MODEL_BUSY') return notSent(mode === 'queue' ? 'queue_waiting_for_idle' : 'state_changed_before_send');
+      if (error.code === 'OPERATION_CONFLICT') return notSent('operation_conflict');
       if (error.code === 'APPROVAL_MODE_UNSUPPORTED' || approvalMode && error.code === 'UNKNOWN_ACTION') return notSent('approval_mode_unsupported');
       if (['MODEL_UNSUPPORTED', 'UNKNOWN_ACTION'].includes(error.code)) return notSent('model_unsupported');
       if (['DSH_REQUEST_TOO_LARGE', 'DSH_UNAUTHORIZED', 'DSH_BRIDGE_AUTH_FAILED', 'SESSION_IDENTITY_MISMATCH'].includes(error.code)) {
@@ -319,11 +321,15 @@ export class DshAdapter {
   }
 
   async create({ workspacePath, title, prompt, operationId, model, thinking, approvalMode }) {
-    const sessionId = 'session-collab-' + (operationId
-      ? nativeRequestId(this.target, 'create:' + workspaceKey(this.target, workspacePath), operationId) : randomUUID());
+    const suffix = operationId
+      ? nativeRequestId(this.target, 'create:' + workspaceKey(this.target, workspacePath), operationId) : randomUUID();
+    let sessionId = 'session-command-center-' + suffix;
     let anchor, view;
     try {
       const tasks = await this.directory();
+      // 升级前已受理的同一操作沿用原会话，避免重试时重复创建。
+      if (operationId && !tasks.some(entry => entry.nativeTaskId === sessionId)
+          && tasks.some(entry => entry.nativeTaskId === 'session-collab-' + suffix)) sessionId = 'session-collab-' + suffix;
       if (operationId && tasks.some(entry => entry.nativeTaskId === sessionId)) {
         const existing = await this.inspect(sessionId, workspacePath, tasks);
         view = existing.status;

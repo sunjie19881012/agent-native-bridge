@@ -1,7 +1,7 @@
 {
   "name": "dsh-agent-command-center",
-  "version": "0.1.2",
-  "description": "在 DSH 桌面端的 Better Sidebar 中显示当前会话的 Agent 指挥中心",
+  "version": "0.2.0",
+  "description": "Agent 指挥中心的 DSH 会话控制和侧栏面板",
   "type": "module",
   "main": "./index.js",
   "exports": {

@@ -3,8 +3,9 @@ import { readFile } from 'node:fs/promises';
 import { request } from 'node:http';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { registerSessions } from './sessions.js';
 
-export const inject = ['tools', 'agents'];
+export const inject = ['tools', 'agents', 'connection', 'sessionController', 'workspaceRegistry', 'llm'];
 
 // On 101 the desktop panel runs in a Windows browser, but tools execute on Linux.
 // Use the same private reverse socket as the 101 Codex plugin.
@@ -60,4 +61,15 @@ export function registerNotification(ctx, { platform = process.platform, send = 
   });
 }
 
-export function apply(ctx) { registerNotification(ctx); }
+export async function apply(ctx) {
+  registerNotification(ctx);
+  const target = process.platform === 'win32' ? 'win-dsh' : '101-dsh';
+  const file = join(homedir(), '.dsh', 'agent-command-center', target + '.json');
+  let pairing;
+  try { pairing = JSON.parse(await readFile(file, 'utf8')); }
+  catch {
+    ctx.logger.warn('Agent 指挥中心未能读取 ' + target + ' 配对文件，未启用会话控制。');
+    return;
+  }
+  registerSessions(ctx, pairing, target);
+}

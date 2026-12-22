@@ -32,9 +32,9 @@ function fixture(target, { auth = false, writes, createResponse, chat, inspected
       assert.equal(options.redirect, 'manual');
       return new Response(null, { status: 302, headers: { Location: '/', 'Set-Cookie': cookie + '; HttpOnly; SameSite=Strict' } });
     }
-    assert.equal(url.pathname, '/api/agent-collaboration');
+    assert.equal(url.pathname, '/api/agent-command-center');
     assert.equal(options.redirect, 'error');
-    assert.equal(options.headers['X-Collab-Token'], token);
+    assert.equal(options.headers['X-Command-Center-Token'], token);
     const { action, input } = JSON.parse(options.body);
     calls.push({ action, input });
     if (auth && options.headers.Cookie !== cookie) return new Response(null, { status: 401 });
@@ -151,7 +151,8 @@ async function doctorFixture(timeouts = {}, errors = {}) {
       DshAdapter: class extends DshAdapter {
         constructor(target, actualConfig) {
           super(target, actualConfig, { fetch: async (_url, options) => {
-            assert.deepEqual(JSON.parse(options.body), { action: 'list', input: {} });
+            assert.deepEqual(JSON.parse(options.body), { action: 'list', input: {}, target,
+              hostId: target + '-fixture', environmentId: 'fixture-environment' });
             return response({ hostId: target + '-fixture', tasks: [] });
           } });
           assert.deepEqual(actualConfig.dsh, { ...config.dsh, [target]: {
@@ -268,7 +269,7 @@ test('DSH 两个端都能新建，校验同工作区锚点和返回的原生身�
       result: 'created', target, sessionId: f.calls.at(-1).input.sessionId, workspacePath: f.workspacePath,
       title: args.title, reminder: '请在原窗口核对新会话的模型、思考强度与审批策略。'
     });
-    assert.match(empty.sessionId, /^session-collab-[a-f0-9-]{36}$/);
+    assert.match(empty.sessionId, /^session-command-center-[a-f0-9-]{36}$/);
     assert.equal(f.calls.at(-1).input.nativeTaskId, original);
     assert.deepEqual(Object.keys(f.calls.at(-1).input).sort(), ['nativeTaskId', 'preferAuto', 'sessionId', 'title', 'workspacePath']);
     assert.equal(f.calls.at(-1).input.preferAuto, true);

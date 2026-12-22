@@ -14,7 +14,7 @@
       "baseUrl": "http://127.0.0.1:8000",
       "id": "win-dsh-host",
       "environmentId": "office",
-      "token": "REPLACE_WITH_WINDOWS_COLLAB_TOKEN_32_CHARS",
+      "token": "REPLACE_WITH_WINDOWS_COMMAND_CENTER_TOKEN",
       "bridgeToken": "REPLACE_IF_BRIDGE_ACCESS_IS_ENABLED",
       "requestTimeoutMs": 15000
     },
@@ -22,7 +22,7 @@
       "baseUrl": "https://dsh-101.example.invalid",
       "id": "101-dsh-host",
       "environmentId": "development",
-      "token": "REPLACE_WITH_101_COLLAB_TOKEN_32_CHARS",
+      "token": "REPLACE_WITH_101_COMMAND_CENTER_TOKEN",
       "requestTimeoutMs": 15000
     }
   },

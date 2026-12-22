@@ -55,7 +55,12 @@ wsl --distribution Ubuntu-26.04 --exec mkdir -p -m 700 /home/jay/.claude-cage-ws
 
 ## 可选 DSH
 
-每端独立配置 `baseUrl`（Bridge 根地址）、`id`（协作插件主机 ID）、`environmentId`、`token`（协作插件令牌，至少 32 字符）、可选 `bridgeToken` 和 `requestTimeoutMs`。启用了 Bridge 2.10 访问令牌时才填写 `bridgeToken`。实值只填各自电脑的用户配置。跨机连接宜使用受信 HTTPS。未配置的端不会出现在侧栏和 `bridge_list(target="all")` 中。
+从 0.2.0 起，`dsh-agent-command-center` 自己提供会话控制接口。Windows 桌面版安装到 desktop 配置，101 Web 版安装到 web 配置。两端都保留 DSH Bridge 和 Better Sidebar，无需原协作台。
+
+1. 在指挥中心用户配置的 `dsh` 中按目标端填写 `baseUrl`（Bridge 根地址）、`id`（主机 ID）、`environmentId`。首次配置可保留示例的 `token` 占位值。仅在 Bridge 开启访问认证时设置 `bridgeToken`。跨机连接使用受信 HTTPS 或私有隧道。
+2. 在运行指挥中心的电脑执行 `node scripts/pair-dsh.mjs win-dsh win-dsh.json --rotate`。101 改用 `node scripts/pair-dsh.mjs 101-dsh 101-dsh.json --rotate`。首次启用或轮换令牌时使用 `--rotate`，仅补发配对文件时省略。每次只更新所选目标的令牌。
+3. 将对应 JSON 放到各端 DSH 运行用户的 `~/.dsh/agent-command-center/`，保留文件名且仅本人可写。配对文件只含身份和令牌的 SHA-256 校验值。令牌本身只保存在指挥中心配置中。配对文件与配置均不可提交到仓库。
+4. 空闲时重启相应 DSH 和指挥中心，用 `bridge_list` 指定目标和 `fresh=true` 验证可达，再读取已有会话的状态和公开消息。未配置的端不会出现在侧栏和 `bridge_list(target="all")` 中。
 
 ## 主会话与本地接力
 
@@ -66,6 +71,6 @@ wsl --distribution Ubuntu-26.04 --exec mkdir -p -m 700 /home/jay/.claude-cage-ws
 ## 排错
 
 - 101 离线时先核对 SSH 别名、免密和进程归属。Node 不在远端非交互 `PATH` 时会搜索 nvm，也可用 `remote.nodeBin` 指定绝对路径。`remote.socketPath`、`remote.callerThreadId` 可显式固定；该 UUID 必须对应 101 上真实存在的会话。仅无桌面且明确配置 `daemon` 时才走旧控制 Socket。
-- DSH 列表不可达时，检查 Bridge 根地址、协作插件是否加载以及主机、环境和两个令牌是否对应。`DSH_NOT_CONFIGURED` 表示本机用户配置缺少该目标。
+- DSH 列表不可达时，检查 Bridge 根地址、指挥中心插件版本、配对文件的主机和环境，以及两层认证配置。`DSH_NOT_CONFIGURED` 表示本机用户配置缺少该目标。
 - 新建 Codex 桌面会话时，请先在原窗口添加对应的本地项目。当前桌面工具若要求首条消息而未传 `prompt`，回执为 `not_sent / initial_prompt_required`。DSH 新建要求目标工作区有可见的原生会话作为定位依据。
 - 收到 `unknown` 时，按回执给出的会话或操作标识去原窗口核对。守望启动失败时，原派发的 `accepted` 回执仍然有效。
