@@ -37,6 +37,14 @@ export function cageDispatchLedger(directory) {
       const db = await database();
       return db.prepare(`SELECT COUNT(*) AS count FROM sends WHERE ${inWindow}`).get(now - windowMs).count < limit;
     },
+    async usage(now, limit) {
+      const db = await database();
+      const { used, oldest } = db.prepare(`SELECT COUNT(*) AS used, MIN(at_ms) AS oldest FROM sends WHERE ${inWindow}`)
+        .get(now - windowMs);
+      return { windowHours: 5, limit, used, remaining: Math.max(0, limit - used),
+        nextReleaseAt: oldest === null ? null : new Date(oldest + windowMs).toISOString(),
+        cached: false, observedAt: new Date(now).toISOString() };
+    },
     async nextAvailableAt(now, limit) {
       const db = await database();
       const cutoff = now - windowMs;

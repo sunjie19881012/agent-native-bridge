@@ -45,7 +45,7 @@ const countField = (maximum, defaultValue) => ({ type: 'integer', minimum: 1, ma
 const session = { target: { type: 'string', enum: destinations }, sessionId: textField(200) };
 const bridgeTool = (name, description, properties, required = ['target', 'sessionId']) => ({
   name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false },
-  annotations: { readOnlyHint: name !== 'bridge_send', destructiveHint: false }
+  annotations: { readOnlyHint: !['bridge_send', 'bridge_cancel'].includes(name), destructiveHint: name === 'bridge_cancel' }
 });
 const bridgeTools = [
   bridgeTool('bridge_list', '查询各端会话。默认使用缓存，fresh=true 实时查询。', {
@@ -53,6 +53,15 @@ const bridgeTools = [
     fresh: { type: 'boolean' }, limit: countField(100, 30)
   }, []),
   bridgeTool('bridge_status', '实时核对会话、工作区、当前轮次和审批状态。派单前先核对。', session),
+  bridgeTool('bridge_quota', '读取指挥中心的额度和重置时间。按窗口报告缓存时间和距今多久。Cage 主动派单次数单独实时查询。', {
+    target: { type: 'string', enum: ['all', ...destinations], default: 'all' }
+  }, []),
+  bridgeTool('bridge_queue', '仅查看当前对话发出的排队和发送中任务，可按目标端、会话或派单编号筛选。无需操作看板。', {
+    ...session, operationId: textField(128)
+  }, []),
+  bridgeTool('bridge_cancel', '在用户授权下按原编号撤销当前对话发出且仍排队的一单。先用 bridge_queue 核对目标。不会中断已发送的任务。', {
+    ...session, operationId: textField(128)
+  }, ['target', 'sessionId', 'operationId']),
   bridgeTool('bridge_read', 'DSH 每页默认 50000 字符，传 nextCursor 到 cursor 续读同一条长消息，按消息 id 和 offset 拼接。分页读取会话公开记录。用 operationId 核对派单，下一页传 nextCursor。', {
     ...session, cursor: textField(16384), limit: countField(20, 3), maxChars: countField(50000, 50000)
   }),
@@ -78,7 +87,7 @@ function validArguments({ properties, required }, args) {
 
 const panelTools = resourceUri => [
   {
-    name: 'command_center', title: panelName, description: '在当前对话打开 Agent 指挥中心。',
+    name: 'command_center', title: panelName, description: '仅在用户明确要求时打开 Agent 指挥中心。后台协作使用 bridge_* 工具，不操作用户面板。',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: true, openWorldHint: false },
     _meta: { ui: { resourceUri }, 'openai/ui': { entrypoints: [{ type: 'thread' }] } }
@@ -200,7 +209,7 @@ export function createPanelServer({ port = 17788, request = fetch, html, target 
     if (previous && previous.operationId !== operationId) {
       return { result: 'not_sent', reason: 'duplicate_send', operationId: previous.operationId };
     }
-    const current = { operationId, until: Date.now() + 60000 };
+    const current = { operationId, threadId, until: Date.now() + 60000 };
     recentSends.set(key, current);
     let receipt;
     try {
@@ -248,6 +257,25 @@ export function createPanelServer({ port = 17788, request = fetch, html, target 
       const args = params.arguments ?? {};
       if (!validArguments(tool.inputSchema, args)) return error(-32602, '请按工具定义提供参数');
       const reply = (value, isError = false) => ok({ isError, content: [{ type: 'text', text: JSON.stringify(value) }] });
+      if (tool.name === 'bridge_queue' || tool.name === 'bridge_cancel') {
+        if (typeof threadId !== 'string' || !uuid.test(threadId)) return error(-32602, '无法核对当前 Codex 对话');
+        const cancel = tool.name === 'bridge_cancel';
+        try {
+          const { status, data } = await dashboardRequest('/api/desktop-queue', {
+            ...args, action: cancel ? 'cancel' : 'list', desktopSource: { target, sessionId: threadId }
+          });
+          if (status === 404) return reply({ message: '请先更新并重启指挥中心后端' }, true);
+          if (cancel && status === 200 && data.result === 'cancelled') {
+            for (const [key, entry] of recentSends) {
+              if (entry.threadId === threadId && entry.operationId === args.operationId) recentSends.delete(key);
+            }
+          }
+          return reply(data, status !== 200);
+        } catch {
+          return reply(cancel ? { result: 'unknown', operationId: args.operationId, message: '撤单结果未确认，请核对队列和目标会话，不要重发。' }
+            : { message: '无法读取派单队列，请检查指挥中心连接。' }, true);
+        }
+      }
       if (tool.name === 'bridge_send') {
         if (typeof threadId !== 'string' || !uuid.test(threadId)) return error(-32602, '无法核对当前 Codex 对话');
         return reply(await dispatch(args, threadId));

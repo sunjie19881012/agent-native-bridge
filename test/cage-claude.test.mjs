@@ -776,6 +776,8 @@ test('Cage 默认 5 小时共享 50 次主动派单，第 51 次等待，窗口�
     assert.equal((await cage.send(returnArgs('active-' + i))).result, 'accepted');
   }
   const next = returnArgs('active-51');
+  assert.deepEqual(await cage.dispatchUsage(), { windowHours: 5, limit: 50, used: 50, remaining: 0,
+    nextReleaseAt: new Date(now + 5 * 3600_000).toISOString(), cached: false, observedAt: new Date(now).toISOString() });
   const blocked = await f.make().send(next);
   assert.equal(blocked.reason, 'cage_rate_limit_exceeded');
   assert.equal(blocked.retryAtMs, now + 5 * 3600_000);
@@ -836,6 +838,7 @@ test('Cage 限额拒绝后原编号可显式重试，重置不自动派单，重
   assert.equal((await queue.enqueue({ ...job, input: { ...job.input, prompt: 'changed' } })).reason, 'operation_id_conflict');
   await cage.resetDispatchWindow();
   queue = create();
+  assert.equal((await cage.dispatchUsage()).used, 0);
   await queue.tick();
   assert.equal(posts(), 1);
   const [retry, concurrent] = await Promise.all([queue.enqueue(job), queue.enqueue(job)]);

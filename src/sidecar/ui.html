@@ -207,6 +207,8 @@
   .quota-ring::before { mask-image: radial-gradient(transparent 57%, black 60%); }
   .quota-ring::after { content: attr(data-percent); display: grid; place-items: center; font-size: 11px; font-weight: 650; }
   .quota-label { font-weight: 600; }
+  .quota-heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0 5px; }
+  .quota-cache { color: var(--muted); font-size: 10px; white-space: nowrap; }
   .quota-reset { font-size: 11px; }
   [data-client="cage-claude"] { --ring-color: #00ae85; }
   [data-client="win-codex"] { --ring-color: #376bff; }
@@ -1658,10 +1660,17 @@
       }
       if (best) {
         const time = new Date(best.at).toLocaleTimeString('zh-CN', { hour12: false });
-        periods.push([period, best.reading, best.source + (best.offline ? '离线缓存' : '') + ' · 采样于 ' + time]);
+        periods.push([period, best.reading, best.source + (best.offline ? '离线缓存' : '') + ' · 采样于 ' + time, best.at]);
       }
     }
     return periods;
+  }
+
+  function quotaCacheLabel(at, now) {
+    if (!Number.isFinite(at) || at > now) return '缓存时间未知';
+    const date = new Date(at);
+    const day = date.toDateString() === new Date(now).toDateString() ? '' : date.getMonth() + 1 + '/' + date.getDate() + ' ';
+    return '缓存 ' + day + date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
   }
 
   function renderUsage(target) {
@@ -1686,9 +1695,11 @@
       const calls = Number.isFinite(todayCalls) ? todayCalls + '次' : '';
       const text = available || (todayUsage > 0 ? '今日 ' + spent : todayCalls > 0 ? '今日 ' + calls : '本地账本 —');
       const item = el('div', 'quota-pill', text);
+      const cache = (source === 'local' ? '本地账本 · ' : '') + quotaCacheLabel(Date.parse(state.dshUsage?.cachedAt), now);
+      if (available || spent || calls) item.append(el('div', 'quota-cache', cache));
       const sources = { 'deepseek-platform': 'DeepSeek 平台', 'deepseek-api': 'DeepSeek API' };
       item.title = ['余额 ' + (available || '—'), '今日消耗 ' + (spent || '—'), '今日调用 ' + (calls || '—'),
-        '来源 ' + (sources[source] || '本地账本')].join(' · ');
+        '来源 ' + (sources[source] || '本地账本'), cache].join(' · ');
       quota.append(item);
       return;
     }
@@ -1699,7 +1710,9 @@
     for (const id of endpoints) {
       if (!state.targets[id] || (combineCodex && id === '101-codex')) continue;
       const periods = combineCodex && id === 'win-codex'
-        ? sharedCodexPeriods(now) : Object.entries(state.targets[id].rateLimits?.windows ?? {});
+        ? sharedCodexPeriods(now) : Object.entries(state.targets[id].rateLimits?.windows ?? {})
+          .filter(([, reading]) => Number.isFinite(reading?.remainingPercent)
+            && (!Number.isFinite(reading.resetsAt) || quotaResetMs(reading.resetsAt) > now));
       const reason = state.targets[id].quotaError;
       if (!periods.length) {
         const expired = id === 'cage-claude' && reason === 'Cage 额度快照已过期';
@@ -1710,21 +1723,19 @@
         }
         quota.append(placeholder);
       }
-      for (const [period, { remainingPercent, resetsAt, stale, observedAt }, source] of periods) {
-        if (!Number.isFinite(remainingPercent)) continue;
+      for (const [period, { remainingPercent, resetsAt, stale, observedAt }, source, sharedAt] of periods) {
+        const cache = (stale ? '上次' : '') + quotaCacheLabel(sharedAt ?? Date.parse(observedAt ?? state.targets[id].rateLimits?.sampledAt), now);
         const label = names[id] + ' ' + period + ' ' + Math.round(remainingPercent) + '%';
         const reset = Number.isFinite(resetsAt) ? countdown(quotaResetMs(resetsAt), now) : '';
-        const sampled = id === 'cage-claude' && stale && Number.isFinite(Date.parse(observedAt))
-          ? '上次 ' + new Date(observedAt).toLocaleString('zh-CN', {
-            month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false
-          }) : '';
-        const detail = (reset ? ' · ' + reset + '重置' : '') + (sampled ? ' · ' + sampled : '') + (source ? ' · ' + source : '');
+        const detail = (reset ? ' · ' + reset + '重置' : '') + (source ? ' · ' + source : '') + ' · ' + cache;
         const item = el('span', 'quota-pill quota-ring' + (remainingPercent < 15 ? ' low' : ''));
         item.setAttribute('data-percent', Math.round(remainingPercent) + '%');
         item.setAttribute('data-client', id);
         item.setAttribute('aria-label', label + detail);
-        item.append(el('span', 'quota-label', names[id] + ' ' + period));
-        if (sampled || reset) item.append(el('span', 'quota-reset', sampled || reset + '重置'));
+        const heading = el('span', 'quota-heading');
+        heading.append(el('span', 'quota-label', names[id] + ' ' + period), el('span', 'quota-cache', cache));
+        item.append(heading);
+        if (reset) item.append(el('span', 'quota-reset', reset + '重置'));
         item.style.setProperty('--fill', remainingPercent + '%');
         item.title = label + ' 剩余' + detail + (reason ? ' · ' + reason : '');
         quota.append(item);

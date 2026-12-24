@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto';
 
 const belongs = (left, right) => left.target === right.target && left.sessionId === right.sessionId;
+const ownedDispatch = (job, owner) => job.source && belongs(job.source, owner)
+  && job.notice?.operationId === job.operationId && !job.notice.roomId && !job.notice.desktopReturn
+  && !job.notice.mainNotification && !job.notice.cageReturn;
 const fingerprint = (target, input, source, notice) => createHash('sha256')
   .update(JSON.stringify([target, input, source?.target, source?.sessionId,
     notice?.reviewer, notice?.gitSummary, notice?.autoReadOnFinish])).digest('hex');
@@ -51,7 +54,8 @@ export function createDispatchQueue({ previous, save, deliver, accepted, deliver
 
   function run(job) {
     const key = job.target + ':' + job.sessionId;
-    if (active.has(key)) return;
+    // Cancellation can arrive while enqueue is waiting for the initial save.
+    if (active.has(key) || !['queued', 'accepted'].includes(job.status)) return;
     const pending = (async () => {
       if (job.status === 'accepted') return flushAccepted(job);
       if (job.notice?.cageReturn) {
@@ -165,10 +169,11 @@ export function createDispatchQueue({ previous, save, deliver, accepted, deliver
         && (!returnsOnly || job.notice?.cageReturn));
       await Promise.allSettled(ready.map(run));
     },
-    async edit(operationId, action) {
+    async edit(operationId, action, owner) {
       const index = jobs.findIndex(job => job.operationId === operationId && job.status === 'queued');
       if (index < 0) return false;
       const job = jobs[index];
+      if (owner && (action !== 'cancel' || !ownedDispatch(job, owner))) return false;
       if (job.notice?.cageReturn) return false;
       if (action === 'cancel') {
         job.status = 'cancelled';
@@ -183,7 +188,7 @@ export function createDispatchQueue({ previous, save, deliver, accepted, deliver
       await persist();
       return true;
     },
-    view() {
+    view(owner) {
       const positions = new Map();
       const totals = new Map();
       for (const job of jobs) {
@@ -191,7 +196,7 @@ export function createDispatchQueue({ previous, save, deliver, accepted, deliver
         const key = job.target + ':' + job.sessionId;
         totals.set(key, (totals.get(key) ?? 0) + 1);
       }
-      return jobs.filter(row => ['queued', 'sending', 'unknown', 'failed'].includes(row.status)).map(job => {
+      const rows = jobs.filter(row => ['queued', 'sending', 'unknown', 'failed'].includes(row.status)).map(job => {
         const { target, sessionId, operationId, status } = job;
         const key = target + ':' + sessionId;
         let position;
@@ -199,11 +204,13 @@ export function createDispatchQueue({ previous, save, deliver, accepted, deliver
           position = (positions.get(key) ?? 0) + 1;
           positions.set(key, position);
         }
+        if (owner && (!ownedDispatch(job, owner) || !['queued', 'sending'].includes(status))) return null;
         const receipt = job.notice?.cageReturn;
         return { target, sessionId, operationId, status, position, reason: job.result?.reason,
           ...(job.notice?.mainNotification && { notificationFrom: job.notice.mainNotification.key }),
           ...(receipt && { returnFor: receipt.sessionKey, total: totals.get(key), waitReason: job.waitReason }) };
       });
+      return rows.filter(Boolean);
     },
     async close() { await Promise.allSettled(active.values()); }
   };

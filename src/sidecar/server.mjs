@@ -19,6 +19,7 @@ import { cageTargets, codexTargets, dshTargets, optionalTargets } from '../share
 import { cleanPairText, validHostId } from '../shared/pairing.mjs';
 import { antigravityCatalogTarget, createAntigravityCatalog } from './antigravity-catalog.mjs';
 import { agyPollMs, readAntigravityQuota } from './antigravity-quota.mjs';
+import { quotaReport } from './quota-report.mjs';
 import { cageAutoReadSources, cageReturnOperation, cageUnknownPrefix, createAutoRead, desktopReceiptKey, priorCageQuotaError, sendHostMessage } from './auto-read.mjs';
 import { listRunningConversations, readConversationInfo } from './conversation-title.mjs';
 import { createDispatchQueue } from './dispatch-queue.mjs';
@@ -188,7 +189,7 @@ export async function startSidecar({
     if (!hasDsh || closing || usageInFlight || (!force && nowMs - usageCheckedAt < quotaPeriodMs)) return;
     usageCheckedAt = nowMs;
     usageInFlight = Promise.resolve().then(() => readDshUsage({ nowMs, allowLive: true })).then(result => {
-      if (result && !closing) dshUsage = result;
+      if (result && !closing) dshUsage = { ...result, cachedAt: new Date(nowMs).toISOString() };
     }).catch(() => {}).finally(() => { usageInFlight = undefined; });
   }
 
@@ -734,9 +735,8 @@ export async function startSidecar({
       .map(({ sessionId, title, workspacePath }) => ({ sessionId, title, workspacePath }));
   }
 
-  const view = (hostView = false, refreshCatalog = false) => {
+  function quotaSnapshot(now, refreshCatalog = false) {
     refreshDshUsage();
-    const now = clock();
     const visibleTargets = Object.fromEntries(targets.map(target => [
       target, { ...state.targets[target], rateLimits: latestQuota(state, target, now),
         ...(reconnecting.has(target) && { connecting: true }) }
@@ -756,6 +756,12 @@ export async function startSidecar({
         quotaError: agyQuotaError ?? (currentQuota ? null : agyQuota ? 'AGY 额度快照已过期'
           : agyQuotaInFlight ? '正在读取 AGY 额度' : 'agy 未提供额度') };
     }
+    return { targets: visibleTargets, ...(hasDsh && { dshUsage }) };
+  }
+
+  const view = (hostView = false, refreshCatalog = false) => {
+    const now = clock();
+    const { targets: visibleTargets } = quotaSnapshot(now, refreshCatalog);
     const discussionIndex = discussions.sessionIndex();
     const receivingRooms = discussions.recipientIndex();
     for (const [target, info] of Object.entries(visibleTargets)) {
@@ -1218,9 +1224,36 @@ export async function startSidecar({
         : ['/api/dispatch-queue', '/api/acp', '/api/temporary-create'].includes(url.pathname) ? 800 * 1024 : undefined;
       const body = await bodyJson(request, bodyLimit);
       if (!object(body)) return answer(400, { error: 'invalid_json' });
+      if (url.pathname === '/api/desktop-queue') {
+        if (!fromDashboard) return answer(403, { error: 'desktop_only' });
+        const { target, sessionId, operationId, action } = body;
+        if (!['list', 'cancel'].includes(action) || !codexTargets.includes(body.desktopSource?.target)
+            || (target !== undefined && !isTarget(target)) || (sessionId !== undefined && !isSession(sessionId))
+            || (operationId !== undefined && !validOperationId(operationId))
+            || (action === 'cancel' && (!target || !sessionId || !operationId))) {
+          return answer(400, { error: 'invalid_queue_request' });
+        }
+        const owner = await desktopDestination(body, fromDashboard);
+        if (!owner) return answer(409, desktopUnavailable);
+        const jobs = dispatchQueue.view(owner).filter(row => (!target || row.target === target)
+          && (!sessionId || row.sessionId === sessionId) && (!operationId || row.operationId === operationId));
+        if (action === 'list') return answer(200, { jobs });
+        const cancelled = jobs[0]?.status === 'queued' && await dispatchQueue.edit(operationId, 'cancel', owner);
+        return answer(200, { operationId, result: cancelled ? 'cancelled' : 'not_cancelled',
+          ...(!cancelled && { reason: 'no_matching_queued_dispatch' }) });
+      }
       if (url.pathname === '/api/desktop-read') {
         if (!fromDashboard) return answer(403, { error: 'desktop_only' });
         try {
+          if (body.name === 'bridge_quota') {
+            const target = body.arguments?.target ?? 'all';
+            if (!object(body.arguments) || Object.keys(body.arguments).some(key => key !== 'target')
+                || (target !== 'all' && !isTarget(target) && target !== antigravityCatalogTarget)) {
+              return answer(400, { error: 'invalid_quota_request' });
+            }
+            const now = clock();
+            return answer(200, await quotaReport(quotaSnapshot(now), target, now, cage));
+          }
           const page = await desktopRead(body.name, body.arguments);
           await trackDesktopRead(body, page, response);
           return answer(200, page);

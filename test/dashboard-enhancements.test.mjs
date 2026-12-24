@@ -5,6 +5,29 @@ import { sessionView } from '../src/shared/state.mjs';
 import { antigravityQuota, readAntigravityQuota } from '../src/sidecar/antigravity-quota.mjs';
 import { gitDispatchSummary } from '../src/sidecar/git-summary.mjs';
 import { reviewDispatch } from '../src/sidecar/review-dispatch.mjs';
+import { quotaReport } from '../src/sidecar/quota-report.mjs';
+
+test('按窗口标记实际缓存时间，重置后忽略旧额度，单独返回指挥中心实时派单计数', async () => {
+  const now = Date.parse('2026-12-24T13:00:00Z');
+  const observedAt = new Date(now - 60000).toISOString();
+  const snapshot = { targets: {
+    'win-codex': { sessions: [{ title: '不应返回' }], rateLimits: { sampledAt: new Date(now - 1000).toISOString(), windows: {
+      '5h': { remainingPercent: 99, resetsAt: now / 1000 },
+      '7d': { remainingPercent: 42, observedAt, resetsAt: now + 600000 }
+    } } },
+    'cage-claude': { rateLimits: null }
+  } };
+  const cage = { dispatchUsage: async () => ({ remaining: 49, cached: false }) };
+  const report = await quotaReport(snapshot, 'all', now, cage);
+  assert.deepEqual(report.targets['win-codex'], { windows: { '7d': {
+    remainingPercent: 42, cached: true, cachedAt: observedAt, ageSeconds: 60, stale: false,
+    resetsAt: new Date(now + 600000).toISOString()
+  } } });
+  assert.deepEqual(report.cageDispatch, { remaining: 49, cached: false });
+  const single = await quotaReport(snapshot, 'win-codex', now, cage);
+  assert.deepEqual(Object.keys(single.targets), ['win-codex']);
+  assert.equal(single.cageDispatch, undefined);
+});
 
 test('ACP loads desktop session, keeps approval bound to it and exposes completed reply', async () => {
   const requests = [];
@@ -250,16 +273,16 @@ test('Windows 看板只读取 agy-capsule 导出，按快照时间显示剩余�
         { name: 'Antigravity (Gemini)', updated_at, windows: [
           { label: 'Week', used_percentage: 100, resets_at: updated_at + 300 },
           { label: '5h', used_percentage: 80, resets_at: updated_at + 5 }] },
-        { name: 'Antigravity (Claude & GPT)', updated_at, windows: [
+        { name: 'Antigravity (Claude & GPT)', updated_at: updated_at + 10, windows: [
           { label: '5h', used_percentage: 0 }, { label: 'Week', used_percentage: 12.5 }] }
       ] });
     } });
   assert.equal(launches, 0);
   assert.equal(result.sampledAt, new Date(updated_at * 1000).toISOString());
   assert.deepEqual(result.windows, {
-    'gemini 7d': { remainingPercent: 0, resetsAt: (updated_at + 300) * 1000 },
-    'claude-gpt 5h': { remainingPercent: 100, resetsAt: null },
-    'claude-gpt 7d': { remainingPercent: 87.5, resetsAt: null }
+    'gemini 7d': { remainingPercent: 0, resetsAt: (updated_at + 300) * 1000, observedAt: result.sampledAt },
+    'claude-gpt 5h': { remainingPercent: 100, resetsAt: null, observedAt: new Date((updated_at + 10) * 1000).toISOString() },
+    'claude-gpt 7d': { remainingPercent: 87.5, resetsAt: null, observedAt: new Date((updated_at + 10) * 1000).toISOString() }
   });
 });
 

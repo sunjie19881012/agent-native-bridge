@@ -2,6 +2,18 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createDispatchQueue } from '../src/sidecar/dispatch-queue.mjs';
 
+test('首次入队落盘期间撤单也不会发送', async () => {
+  const owner = { target: 'win-codex', sessionId: 'source' };
+  let sends = 0;
+  const queue = createDispatchQueue({ save: async () => {}, deliver: () => { sends++; } });
+  const pending = queue.enqueue({ target: 'win-dsh', source: owner, notice: { operationId: 'early' },
+    input: { sessionId: 'dsh', operationId: 'early', prompt: 'test' } });
+  assert.equal(await queue.edit('early', 'cancel', owner), true);
+  assert.equal((await pending).reason, 'queue_cancelled');
+  await queue.tick();
+  assert.equal(sends, 0);
+});
+
 test('主会话忙时连续完成的回执重启后消除已读、合并未读，保留单独通知和工作区边界', async () => {
   let previous, busy = true;
   const sent = [];

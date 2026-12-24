@@ -91,9 +91,9 @@ test('本机和 101 的插件包都带有 Codex 专用技能和四个原生工�
     await handle({ jsonrpc: '2.0', id: 1, method: 'initialize' });
     const { result: { tools } } = await handle({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
     assert.deepEqual(tools.filter(tool => tool._meta?.ui?.visibility?.includes('app')).map(t => t.name), ['panel_request']);
-    for (const name of ['bridge_list', 'bridge_status', 'bridge_read', 'bridge_send']) {
+    for (const name of ['bridge_list', 'bridge_status', 'bridge_read', 'bridge_send', 'bridge_quota', 'bridge_queue', 'bridge_cancel']) {
       assert.ok(skill.includes(name));
-      assert.equal(tools.find(t => t.name === name).annotations.readOnlyHint, name !== 'bridge_send');
+      assert.equal(tools.find(t => t.name === name).annotations.readOnlyHint, !['bridge_send', 'bridge_cancel'].includes(name));
     }
   }
 });
@@ -115,6 +115,22 @@ test('主动读取只带入宿主提供的当前 Codex 对话身份', async () =
     assert.equal((await read(threadId, { desktopSource: {} })).error.code, -32602);
     assert.deepEqual(calls.map(body => body.desktopSource), [{ target, sessionId: threadId }, undefined]);
   }
+});
+
+test('101 Codex 撤单丢失回执只报未知，不重试也不打开面板', async () => {
+  const writes = [];
+  const { handle } = await fixture(async (url, options) => {
+    if (url.includes('dashboard-session')) return Response.json({ token: 'a'.repeat(64), desktopBinding: true, remoteBinding: true });
+    writes.push([new URL(url).pathname, JSON.parse(options.body)]);
+    throw new Error('response lost');
+  }, 'test', '101-codex');
+  const threadId = randomUUID();
+  const args = { target: 'win-dsh', sessionId: randomUUID(), operationId: randomUUID() };
+  const { result } = await handle({ jsonrpc: '2.0', id: 3, method: 'tools/call',
+    params: { name: 'bridge_cancel', arguments: args, _meta: { threadId } } });
+  assert.equal(result.isError, true);
+  assert.equal(JSON.parse(result.content[0].text).result, 'unknown');
+  assert.deepEqual(writes, [['/api/desktop-queue', { ...args, action: 'cancel', desktopSource: { target: '101-codex', sessionId: threadId } }]]);
 });
 
 test('直接派单拒绝冒用来源、无绑定、自发和越权参数，掉线后不换号再发', async () => {

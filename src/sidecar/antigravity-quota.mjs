@@ -22,7 +22,8 @@ export function antigravityQuota(value, now) {
     if (row?.disabled || !['gemini', 'claude-gpt'].includes(row?.group) || !['5h', '7d'].includes(row.window)) continue;
     const remainingPercent = row.remainingPercent ?? (Number.isFinite(row.usedPercent) ? 100 - row.usedPercent : null);
     if (!Number.isFinite(remainingPercent) || remainingPercent < 0 || remainingPercent > 100) continue;
-    windows[row.group + ' ' + row.window] = { remainingPercent, resetsAt: Number.isFinite(row.resetsAt) && row.resetsAt > 0 ? row.resetsAt : null };
+    windows[row.group + ' ' + row.window] = { remainingPercent, resetsAt: Number.isFinite(row.resetsAt) && row.resetsAt > 0 ? row.resetsAt : null,
+      ...(row.observedAt && { observedAt: row.observedAt }) };
   }
   return Object.keys(windows).length ? { sampledAt: new Date(now).toISOString(), windows } : null;
 }
@@ -51,7 +52,7 @@ async function readCapsuleQuota(env, now, read) {
       const window = row?.label === 'Week' ? '7d' : row?.label;
       const resetsAt = Number.isFinite(row?.resets_at) ? row.resets_at * 1000 : null;
       if (resetsAt !== null && resetsAt <= now) { expired = true; continue; }
-      buckets.push({ group, window, usedPercent: row?.used_percentage, resetsAt });
+      buckets.push({ group, window, usedPercent: row?.used_percentage, resetsAt, observedAt: new Date(observed).toISOString() });
       sampledAt = Math.min(sampledAt, observed);
     }
   }

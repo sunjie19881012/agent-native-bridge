@@ -193,6 +193,54 @@ test('Codex 无需打开面板即可查询、分页和派单，回执只绑定�
     { 'X-Sidecar-Token': 'wrong' })).status, 401);
 });
 
+test('Codex 不打开面板查询额度和排队任务，仅能撤销自己发往指定会话的排队单', async t => {
+  const threadId = randomUUID(), other = randomUUID(), operationId = randomUUID();
+  const dsh = 'win-dsh';
+  const f = await fixture(t, {}, dsh, { mode: 'standalone',
+    readDshUsage: async () => ({ balance: 0, currency: 'CNY', source: 'local', todayCalls: 3, private: 'hidden data' }),
+    adapterMethods: {
+      'win-codex': {
+        status: async sessionId => ({ target: 'win-codex', sessionId, workspacePath: 'E:/test', state: 'active' }),
+        send: assert.fail
+      },
+      [target]: { send: async () => ({ result: 'not_sent', reason: 'queue_waiting_for_idle' }) }
+    } });
+  const handle = createPanelServer({ request: async (url, options) => {
+    const { pathname, search } = new URL(url);
+    const response = await endpointRequest(f.app, options.method ?? 'GET', pathname + search,
+      options.body && JSON.parse(options.body), options.headers);
+    return Response.json(response.body, { status: response.status });
+  } });
+  await handle({ jsonrpc: '2.0', id: 1, method: 'initialize' });
+  const invoke = (name, args, origin = threadId) => handle({ jsonrpc: '2.0', id: 2, method: 'tools/call',
+    params: { name, arguments: args, _meta: { threadId: origin } } });
+  async function call(...args) {
+    const { result } = await invoke(...args);
+    assert.equal(result.isError, false, result.content[0].text);
+    return JSON.parse(result.content[0].text);
+  }
+  await flush();
+  const at = new Date(f.now()).toISOString();
+  f.tick(15000);
+  const quota = await call('bridge_quota', { target: dsh });
+  assert.equal(quota.dshUsage.cachedAt, at);
+  assert.equal(quota.dshUsage.cached, true);
+  assert.equal(quota.dshUsage.ageSeconds, 15);
+  assert.equal(quota.dshUsage.balance, 0);
+  assert.ok(!JSON.stringify(quota).includes('hidden data'));
+  assert.equal((await invoke('bridge_queue', {}, null)).error.code, -32602);
+  const job = { target, sessionId: id, operationId };
+  assert.equal((await call('bridge_send', { ...job, expectedWorkspace: '/mock', prompt: 'private' })).result, 'queued');
+  assert.deepEqual((await call('bridge_queue', {})).jobs, [{ ...job, status: 'queued', position: 1 }]);
+  assert.deepEqual((await call('bridge_queue', {}, other)).jobs, []);
+  assert.equal((await call('bridge_cancel', job, other)).result, 'not_cancelled');
+  assert.equal((await call('bridge_cancel', { ...job, sessionId: 'wrong' })).result, 'not_cancelled');
+  assert.equal((await invoke('bridge_cancel', { ...job, desktopSource: {} })).error.code, -32602);
+  assert.equal((await call('bridge_cancel', job)).result, 'cancelled');
+  assert.equal((await call('bridge_cancel', job)).result, 'not_cancelled');
+  assert.deepEqual((await call('bridge_queue', {})).jobs, []);
+});
+
 test('临时会话只在当前任务完成后归档，重启后仍能阅读、转为普通会话', async t => {
   const f = await fixture(t, {}, undefined, { adapterMethods: { [target]: {
     create: async () => ({ result: 'created', target, sessionId: id, workspacePath: '/mock',
@@ -2380,7 +2428,8 @@ test('顶栏跟随目标显示有效 Codex 窗口和重置时间，DSH 按余额
   const dsh = '101-dsh';
   const usage = {
     pricingTier: { isPeak: false, label: '谷价', multiplier: 1, reason: '工作日非峰价时段', nextChangeAt: now + 2 * 3600_000, nextLabel: '峰价' },
-    balance: 0, todayUsage: 2.4, todayCalls: 6, currency: 'USD', usageCurrency: 'CNY', source: 'deepseek-api'
+    balance: 0, todayUsage: 2.4, todayCalls: 6, currency: 'USD', usageCurrency: 'CNY', source: 'deepseek-api',
+    cachedAt: new Date(now).toISOString()
   };
   const snapshot = { prefs: { sessions: {} }, dshUsage: usage, targets: {
     [codex]: { ...panelTarget([]), rateLimits: { windows: { '7d': { remainingPercent: 66, resetsAt: now / 1000 + 53 * 3600 } } } },
@@ -2390,26 +2439,29 @@ test('顶栏跟随目标显示有效 Codex 窗口和重置时间，DSH 按余额
   const quota = () => f.get('usage').children;
   const select = name => f.get('target-tabs').children.find(node => node.textContent === name).events.click();
   assert.deepEqual(quota()[0].children.map(node => [node.className, node.textContent]), [
-    ['quota-label', 'Codex 7d'], ['quota-reset', '约 2天5小时 后重置']
+    ['quota-heading', 'Codex 7d缓存时间未知'], ['quota-reset', '约 2天5小时 后重置']
   ]);
   assert.equal(quota()[0].attributes['data-percent'], '66%');
-  assert.equal(quota()[0].title, 'Codex 7d 66% 剩余 · 约 2天5小时 后重置');
+  assert.equal(quota()[0].title, 'Codex 7d 66% 剩余 · 约 2天5小时 后重置 · 缓存时间未知');
   now += 3600_000;
   await f.timer.poll();
   await flush();
-  assert.equal(quota()[0].title, 'Codex 7d 66% 剩余 · 约 2天4小时 后重置');
+  assert.equal(quota()[0].title, 'Codex 7d 66% 剩余 · 约 2天4小时 后重置 · 缓存时间未知');
   select(dsh);
-  assert.deepEqual(quota().map(node => node.textContent), ['谷价 1×', '$0.00']);
+  assert.equal(quota()[0].textContent, '谷价 1×');
+  assert.match(quota()[1].textContent, /^\$0.00缓存 (?:\d+\/\d+ )?\d+:\d+/);
   assert.match(quota()[0].className, /quota-tier-valley/);
   assert.match(quota()[0].title, /约 1小时 后切换峰价/);
   assert.match(quota()[1].title, /今日消耗 ¥2\.40.*来源 DeepSeek API/);
   const update = overrides => f.update({ ...snapshot, dshUsage: { ...usage, ...overrides } });
+  update({ source: 'local', cachedAt: new Date(now - 86400000).toISOString() });
+  assert.match(quota()[1].textContent, /本地账本 · 缓存 \d+\/\d+ \d+:\d+/);
   update({ balance: null, pricingTier: { ...usage.pricingTier, isPeak: true, label: '峰价', multiplier: 2 } });
   assert.equal(quota()[0].textContent, '峰价 2×');
   assert.match(quota()[0].className, /quota-tier-peak/);
-  assert.equal(quota()[1].textContent, '今日 ¥2.40');
+  assert.match(quota()[1].textContent, /^今日 ¥2.40缓存/);
   update({ balance: null, todayUsage: 0 });
-  assert.equal(quota()[1].textContent, '今日 6次');
+  assert.match(quota()[1].textContent, /^今日 6次缓存/);
   update({ balance: null, todayUsage: null, todayCalls: null });
   assert.equal(quota()[1].textContent, '本地账本 —');
   f.update({ ...snapshot, targets: { [codex]: panelTarget([]), [dsh]: panelTarget([]) } });
@@ -2438,7 +2490,7 @@ test('全部会话按周期合并同账号 Codex 额度，显示最新读数来�
   assert.match(cards()[1].title, /Codex 7d.*重置.*101.*\d+:\d+/);
   select('101-codex');
   assert.deepEqual(cards().map(node => node.attributes['data-percent']), ['78%', '54%']);
-  assert.equal(cards()[1].children[0].textContent, '101 7d');
+  assert.match(cards()[1].children[0].textContent, /^101 7d缓存 \d+:\d+/);
   select('win-codex');
   assert.deepEqual(cards().map(node => node.attributes['data-percent']), ['76%', '55%']);
 });
@@ -2480,8 +2532,15 @@ test('Claude 上次读数直接标出采样时间，悬停仍能查看重置时�
   } }, '', { now: () => now });
   const item = panel.get('usage').children[0];
   assert.equal(item.attributes['data-percent'], '72%');
-  assert.match(item.children[1].textContent, /上次.*\d+:\d+/);
+  assert.match(item.children[0].textContent, /上次缓存.*\d+:\d+/);
+  assert.match(item.children[1].textContent, /重置/);
   assert.match(item.title, /重置.*上次/);
+  panel.update({ prefs: { sessions: {} }, targets: {
+    'cage-claude': { ...panelTarget([]), rateLimits: { windows: {
+      '5h': { remainingPercent: 72, resetsAt: now }
+    } } }
+  } });
+  assert.equal(panel.get('usage').children[0].textContent, 'Claude —');
 });
 
 test('Claude 读数过期时直接显示原因，和 AGY 各自保留悬停说明', async () => {

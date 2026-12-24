@@ -530,6 +530,7 @@ export class CageClaude {
   }
 
   resetDispatchWindow() { return this.ledger.resetWindow(); }
+  dispatchUsage() { return this.ledger.usage(this.clock(), this.config.maxSendsPer5h); }
 
   sendReturn(args) {
     const result = this.returnQueue.then(async () => {
