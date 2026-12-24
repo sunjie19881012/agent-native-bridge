@@ -129,6 +129,14 @@ const turnStatus = status => ({ queued: 'queued', running: 'inProgress', complet
 const phase = turn => turn?.status === 'queued' ? 'accepted' : ['completed', 'failed', 'stopped', 'interrupted'].includes(turn?.status)
   ? 'completed' : turn?.status === 'running' ? 'received' : null;
 const interruptPrompt = /^\[Request interrupted by user(?: for tool use)?\]$/;
+const bridgeIssues = {
+  program_changed: 'Claude 已更新，旧进程无法核验。请在 Cage 退出 Claude 后重新打开原会话',
+  terminal_closed: 'Claude 终端已关闭，请在 Cage 重新打开原会话',
+  channel_offline: '派单通道已断开，请在 Cage 检查 Claude 的 MCP 连接',
+  permission: '派单权限未确认，请在 Cage 检查审批模式和通道权限',
+  session_pending: '正在等待 Claude 会话就绪',
+  identity: '无法核验派单进程身份，请在 Cage 重新打开原会话'
+};
 
 function isInterruptMarker(turn) {
   return Boolean(turn && typeof turn.prompt === 'string' && interruptPrompt.test(turn.prompt.trim())
@@ -326,12 +334,14 @@ export class CageClaude {
     const latest = notification && state === 'idle' ? turns.findLast(turn => !isTaskNotification(turn)) : last;
     const tools = Array.isArray(latest?.tools) ? latest.tools : [];
     const runtime = detailed && turnRuntime(latest);
+    const issue = row.bridge_ready !== true && Object.hasOwn(bridgeIssues, row.bridge_issue) ? row.bridge_issue : null;
     return {
       target, sessionId: row.id, workspacePath: row.workspace,
       title: redact(String(row.custom_title || row.title || 'Claude Code')).slice(0, 200),
       state, updatedAt: row.updated_at ?? null,
       activeTurnId: state !== 'idle' ? latest?.id ?? null : null,
       activeFlags: pending ? ['waiting_approval'] : [],
+      ...(issue && { canSend: false, bridgeIssue: bridgeIssues[issue], bridgeCode: 'CAGE_' + issue.toUpperCase() }),
       ...(notification && { backgroundTurn: true }),
       ...(notification && state === 'idle' && (last.status === 'failed' || /^\s*API Error:/i.test(last.text))
         && { backgroundIssue: last.text?.includes('EAI_AGAIN') ? 'dns' : 'failed' }),
@@ -614,7 +624,8 @@ export class CageClaude {
     if (isDiscussion && resumeAfter && (state.latestTurn?.id !== resumeAfter || state.latestTurn.status !== 'failed')) {
       return notSent('target_execution_changed');
     }
-    if (!state.canSend) return notSent('bridge_not_ready');
+    if (!state.canSend) return { ...notSent('bridge_not_ready', state.bridgeCode),
+      ...(state.bridgeIssue && { message: state.bridgeIssue }) };
     if (oversized) {
       try { text = await discussionExcerpt(this.directory, text); }
       catch (error) {

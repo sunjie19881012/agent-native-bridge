@@ -138,9 +138,9 @@ export function createDispatchQueue({ previous, save, deliver, accepted, deliver
           jobs.push(prior);
           await persist();
         }
-        // Cage 拒绝预留名额时尚未投递。仅在发起方用原编号、原内容重试时重新核对额度。
+        // 只有明确未投递的额度或通道拒绝，才允许发起方用原编号和原内容显式重试。
         if (target !== 'cage-claude' || prior.status !== 'failed' || prior.result?.result !== 'not_sent'
-            || prior.result.reason !== 'cage_rate_limit_exceeded') return resultFor(prior);
+            || !['cage_rate_limit_exceeded', 'bridge_not_ready'].includes(prior.result.reason)) return resultFor(prior);
       }
       if (jobs.filter(row => ['queued', 'sending', 'accepted'].includes(row.status)).length >= 250) {
         return { result: 'not_sent', reason: 'dispatch_queue_full' };

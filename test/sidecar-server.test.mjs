@@ -1837,6 +1837,24 @@ test('独立看板最近派单来源仍可打开，切换到同一 Cage 会话�
   assert.ok(f.get('targets').children[0].events.click);
 });
 
+test('Cage 上轮已完成时仍显示派单故障，通道恢复后列表和详情同步清除提示', async () => {
+  const row = { ...panelRow('cage-claude', randomUUID()), outcome: 'completed' };
+  const bridgeIssue = 'Claude 已更新，旧进程无法核验。请在 Cage 退出 Claude 后重新打开原会话';
+  const snapshot = session => ({ mode: 'standalone', prefs: { sessions: {} },
+    targets: { [row.target]: panelTarget([session]) } });
+  const f = await panelFixture(snapshot({ ...row, bridgeIssue, canSend: false }), '',
+    { grouped: false, webView: true, dashboardToken: 'test', summary: { messages: [] } });
+  const list = f.get('targets');
+  assert.match(list.textContent, /已完成/);
+  assert.ok(list.textContent.includes(bridgeIssue));
+  list.children[0].events.click();
+  await flush();
+  assert.ok(f.get('session-info').textContent.includes(bridgeIssue));
+  f.update(snapshot(row));
+  assert.ok(!list.textContent.includes(bridgeIssue));
+  assert.ok(!f.get('session-info').textContent.includes(bridgeIssue));
+});
+
 test('浏览器看板显示 Cage 授权范围和吉米尼只读来源，只读会话没有派发入口', async () => {
   const target = 'win-antigravity';
   const native = { ...panelRow(target, 'AGY indexed chat'),

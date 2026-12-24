@@ -113,6 +113,7 @@
   .badge.active, .pair-badge.current { color: var(--accent); background: var(--accent-soft); }
   .pair-badge.draft { background: var(--accent-soft); color: var(--accent); border: 1px dashed var(--accent-border); }
   .badge.waiting_approval { color: var(--attention); background: var(--attention-soft); }
+  .bridge-warning { color: var(--attention); font-size: 13px; white-space: normal; overflow-wrap: anywhere; }
   .badge.completed { color: var(--success); background: var(--success-soft); }
   .badge.failed { color: var(--failure); background: var(--failure-soft); }
   .card-meta { min-width: 0; margin-top: 4px; gap: 5px; }
@@ -954,6 +955,7 @@
       meta.append(workspace);
     }
     if (meta.children.length) node.append(meta);
+    if (row.bridgeIssue) node.append(el('div', 'bridge-warning', row.bridgeIssue));
     appendActivity(node, row, key, pref, code);
     const { primary, secondary, panel } = sessionActions(row, key, pref, reachable, code, false, collapse);
     const options = el('div', 'actions');
@@ -1363,6 +1365,7 @@
         if (!['queued', 'accepted'].includes(result?.result)) {
           if (result?.result === 'not_sent') previous = undefined;
           if (notifyMain && result?.message) throw new Error(result.message);
+          if (result?.reason === 'bridge_not_ready') throw new Error(result.message || 'Cage 派单通道未就绪，消息未发送');
           if (result?.reason === 'antigravity_desktop_message_too_long') throw new Error('超过 AGY 桌面消息长度限制，请精简内容或取消附带 Git 摘要');
           if (result?.reason === 'antigravity_desktop_unavailable') throw new Error('未连上 AGY 桌面会话，请打开 AGY 后重试');
           if (result?.reason === 'antigravity_session_read_only') throw new Error('此会话目前仅可查看');

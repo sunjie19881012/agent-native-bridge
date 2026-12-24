@@ -112,10 +112,15 @@ function sessionButton(item, selected) {
   control.append(portrait(row.target), title, subtitle, badge, el('time', '', shortTime(row.updatedAt)));
   if (own) return control;
   const reply = summaries.get(key)?.messages?.findLast(m => m.role === 'assistant')?.text;
-  const preview = row.question?.summary || pref.returnError || (queued && '回推排队中 · 第 ' + queued.position + ' 位')
+  const preview = row.question?.summary || row.bridgeIssue || pref.returnError || (queued && '回推排队中 · 第 ' + queued.position + ' 位')
     || pref.returnNotice || backgroundWarning(row) || reply || (pref.mainSession && '主会话：' + mainSessionLabel(pref.mainSession))
     || [row.runtime?.model, row.runtime?.thinking, (!notice || mode === 'codex-auto') && approvalLabel(mode), row.runtime?.stage].filter(Boolean).join(' · ') || row.workspacePath;
-  if (preview) control.append(el('span', 'session-preview', preview));
+  if (preview) {
+    const warning = preview === row.bridgeIssue;
+    const line = el('span', warning ? 'session-preview bridge-warning' : 'session-preview', preview);
+    if (warning) line.title = preview;
+    control.append(line);
+  }
   return control;
 }
 
@@ -217,6 +222,7 @@ function sessionDetail(item) {
   const duration = elapsedTime(row.runtime);
   if (duration) meta.append(el('span', '', duration));
   head.append(identity, title, meta);
+  if (row.bridgeIssue) head.append(el('div', 'bridge-warning', row.bridgeIssue));
   const notice = codexApprovalNotice(row.runtime?.approvalMode);
   if (notice && row.runtime.approvalMode !== 'codex-auto') head.append(el('div', 'codex-approval-warning', notice));
   const footer = el('footer', 'reader-footer');

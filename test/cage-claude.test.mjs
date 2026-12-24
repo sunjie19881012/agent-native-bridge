@@ -783,6 +783,43 @@ test('Cage 默认 5 小时共享 50 次主动派单，第 51 次等待，窗口�
   assert.equal((await cage.send(next)).result, 'accepted');
 });
 
+test('Cage 更新后目录、详情和未派单回执说明原因，恢复后只接受原单显式重试一次', async t => {
+  let issue = 'program_changed';
+  const f = await fixture(t, ({ method, route, body }) => {
+    if (method === 'POST') return detail(session, { acknowledged_request_id: body.request_id });
+    if (route === api) return { sessions: [row(session, { bridge_issue: issue })] };
+    return detail(session, { bridge_ready: !issue, can_send: !issue, bridge_issue: issue });
+  });
+  const cage = f.make();
+  const [listed] = await cage.list();
+  assert.equal(listed.canSend, false);
+  assert.match(listed.bridgeIssue, /Claude 已更新.*重新打开原会话/);
+  assert.equal((await cage.status(session)).bridgeIssue, listed.bridgeIssue);
+  let previous;
+  const create = () => createDispatchQueue({ previous, save: value => { previous = value; },
+    deliver: job => cage.send(job.input), accepted: async () => {} });
+  const job = { target, input: returnArgs('retry-bridge'), source: { target: 'win-codex', sessionId: 'owner' } };
+  const blocked = await create().enqueue(job);
+  assert.equal(blocked.result, 'not_sent');
+  assert.equal(blocked.reason, 'bridge_not_ready');
+  assert.equal(blocked.code, 'CAGE_PROGRAM_CHANGED');
+  assert.equal(blocked.message, listed.bridgeIssue);
+  issue = 'channel_offline';
+  assert.match((await cage.status(session)).bridgeIssue, /通道已断开/);
+  issue = 'unrecognized private diagnostic';
+  assert.equal((await cage.status(session)).bridgeIssue, undefined);
+  issue = '';
+  const queue = create();
+  await queue.tick();
+  assert.equal((await cage.status(session)).canSend, true);
+  assert.equal((await cage.list())[0].bridgeIssue, undefined);
+  assert.equal((await queue.enqueue({ ...job, input: { ...job.input, prompt: 'changed' } })).reason, 'operation_id_conflict');
+  assert.equal(f.calls.filter(call => call.method === 'POST').length, 0);
+  assert.equal((await queue.enqueue(job)).result, 'accepted');
+  assert.equal((await create().enqueue(job)).result, 'accepted');
+  assert.equal(f.calls.filter(call => call.method === 'POST').length, 1);
+});
+
 test('Cage 限额拒绝后原编号可显式重试，重置不自动派单，重启和并发重试只送一次', async t => {
   const f = await fixture(t, ({ method, body }) => method === 'GET' ? detail()
     : detail(session, { acknowledged_request_id: body.request_id }), { maxSendsPer5h: 1 });
