@@ -135,12 +135,24 @@ function isInterruptMarker(turn) {
     && !turn.text && !turn.approval);
 }
 
+// Claude Code 把本地命令和输出分别记为用户轮次。只跳过独立记录，
+// 保留引用标签的提问、已排队的派单和真正调用了模型的斜杠命令。
+function isLocalCommand(turn) {
+  if (typeof turn?.prompt !== 'string' || turn.status === 'queued' || turn.approval || turn.text
+      || turn.model || turn.pending_request || turn.tools?.length || turn.tokens) return false;
+  const prompt = turn.prompt.trim();
+  if (/^<local-command-(stdout|stderr|caveat)>[\s\S]*<\/local-command-\1>$/.test(prompt)) return true;
+  return /<command-name>\/[^<]+<\/command-name>/.test(prompt)
+    && /^(?:<command-(name|message)>[^<]*<\/command-\1>\s*)+(?:<command-args>[\s\S]*<\/command-args>)?$/.test(prompt);
+}
+
 // Claude Code logs tool-approval denial as a trailing user interrupt record with
 // a new UUID instead of an assistant reply. Fold it back into the dispatched turn
 // so Sidecar tracking, card outcome, and auto-read match the original turnId.
 function normalizeTurns(rawTurns) {
   const result = [];
   for (const turn of rawTurns ?? []) {
+    if (isLocalCommand(turn)) continue;
     if (isInterruptMarker(turn) && result.length > 0) {
       const previous = result.at(-1);
       const note = turn.prompt.trim();
@@ -164,8 +176,7 @@ function isTaskNotification(turn) {
 }
 
 function reconcileFailure(turns, prior) {
-  const work = turns.findLast(turn => !isTaskNotification(turn)
-    && !/^\s*<(?:command-name|local-command-stdout|local-command-stderr)>/.test(turn.prompt ?? ''));
+  const work = turns.findLast(turn => !isTaskNotification(turn));
   const failedId = prior.outcomeTurnId ?? prior.unread?.turnId;
   const failure = failedId ? turns.find(turn => turn.id === failedId)
     : turns.findLast(turn => turn.status === 'failed' || /^\s*API Error:/i.test(turn.text));
@@ -304,10 +315,12 @@ export class CageClaude {
   }
 
   summary(row, detailed = false) {
-    const turns = detailed ? normalizeTurns(row.turns) : row.turns;
+    const turns = normalizeTurns(row.turns);
     const last = turns?.at(-1);
     const pending = turns?.findLast(turn => turn.approval)?.approval;
-    const active = row.active === true || (detailed && ['queued', 'stopping'].includes(last?.status));
+    // 本地操作短暂占用终端时，不能把上一轮任务重新标为运行中并再次报完成。
+    const localBusy = row.active === true && isLocalCommand(row.turns?.at(-1)) && last?.status !== 'running';
+    const active = (row.active === true && !localBusy) || (detailed && ['queued', 'stopping'].includes(last?.status));
     const state = pending ? 'waiting_approval' : active ? 'active' : 'idle';
     const notification = detailed && isTaskNotification(last);
     const latest = notification && state === 'idle' ? turns.findLast(turn => !isTaskNotification(turn)) : last;
@@ -331,7 +344,7 @@ export class CageClaude {
         toolCount: tools.length, finishedTools: tools.filter(tool => tool?.status !== 'called').length,
         replyLength: latest.text?.length ?? 0
       } }),
-      ...(detailed && { canSend: row.bridge_ready === true && row.can_send !== false,
+      ...(detailed && { canSend: !localBusy && row.bridge_ready === true && row.can_send !== false,
         ...(phase(latest) && { receipt: phase(latest) }) }),
       ...(pending && { approval: { tool: /^[a-z0-9._:-]{1,128}$/i.test(pending.tool ?? '') ? pending.tool : '工具',
         preview: pending.preview === true } })

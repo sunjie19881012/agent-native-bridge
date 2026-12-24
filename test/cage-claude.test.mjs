@@ -955,6 +955,61 @@ async function cageSamples(t, prior, turns) {
   } };
 }
 
+const localCommands = [
+  '<command-name>/mcp</command-name>\n <command-message>mcp</command-message> <command-args></command-args>',
+  '<local-command-stdout>Reconnected to openviking.</local-command-stdout>',
+  '<command-message>model</command-message>\n<command-name>/model</command-name>\n<command-args>opus</command-args>',
+  '<local-command-stdout>Set model to Opus 5.6\nand saved as default</local-command-stdout>',
+  '<local-command-stderr>Cancelled</local-command-stderr>'
+].map((prompt, i) => ({ id: 'local-' + i, prompt, text: '', status: 'completed' }));
+
+test('Cage 本地命令不挤占聊天分页，保留真实对话、引用标签和有模型答复的命令', async t => {
+  const question = { id: turn, prompt: '请解释 ' + localCommands[1].prompt, text: '这是重连结果', status: 'completed' };
+  const skill = { id: other, prompt: '<command-name>/review</command-name>', text: '评审结果', status: 'completed' };
+  const f = await cageSamples(t, {}, [question, ...localCommands.slice(0, -1), skill, localCommands.at(-1)]);
+  const page = await f.adapter.read(session, { limit: 2 });
+  assert.deepEqual(page.messages.map(m => m.text), [skill.prompt, skill.text]);
+  const older = await f.adapter.read(session, { limit: 2, cursor: page.nextCursor });
+  assert.deepEqual(older.messages.map(m => m.text), [question.prompt, question.text]);
+  assert.equal(older.nextCursor, null);
+  f.view.turns = localCommands;
+  assert.deepEqual((await f.adapter.read(session)).messages, []);
+  assert.equal((await f.adapter.status(session)).latestTurn, null);
+});
+
+test('Cage 本地操作期间及结束后不重放上一轮完成事件，不清除原有未读', async t => {
+  const work = { id: turn, prompt: '任务', text: '完成', status: 'completed', model: 'claude-opus-5-6' };
+  const unread = { kind: 'completed', turnId: turn, at: now - 100 };
+  const f = await cageSamples(t, { outcome: 'completed', outcomeTurnId: turn, unread }, [work, ...localCommands]);
+  f.view.active = true;
+  f.view.turns.push({ id: 'local-live', prompt: '<command-name>/model</command-name>', status: 'running' });
+  const during = await f.tick();
+  assert.equal(during.live.state, 'idle');
+  assert.equal(during.live.canSend, false);
+  assert.equal(during.live.outcome, 'completed');
+  assert.deepEqual(during.live.unread, unread);
+  assert.deepEqual(during.events, []);
+  f.view.active = false;
+  f.view.turns.at(-1).status = 'completed';
+  const after = await f.tick();
+  assert.deepEqual(after.events, []);
+  assert.deepEqual(after.live.unread, unread);
+  const status = await f.adapter.status(session);
+  assert.deepEqual(status.latestTurn, { id: turn, status: 'completed' });
+  assert.equal(status.runtime.model, work.model);
+});
+
+test('Cage 派单后追加本地命令，未读与回执只关联原任务', async t => {
+  const f = await cageSamples(t, { tracking: { turnId: turn, acceptedAt: now },
+    pendingReturns: [{ turnId: turn, source: { operationId: 'real' }, acceptedAt: now }] }, [
+    { id: turn, prompt: '真实任务', text: '执行失败', status: 'failed' }, ...localCommands
+  ]);
+  const { live, events } = await f.tick();
+  assert.equal(live.unread.turnId, turn);
+  assert.equal(live.outcome, 'failed');
+  assert.deepEqual(events.map(e => [e.turnId, e.kind, e.source?.operationId]), [[turn, 'failed', undefined], [turn, 'failed', 'real']]);
+});
+
 test('讨论回复完成后，后台通知的 DNS 错误只保留提示，不产生失败或新回复', async t => {
   const work = { id: turn, status: 'completed', prompt: '评审', text: '评审结论' };
   const notification = { id: other, prompt: backgroundPrompt, status: 'failed', text: dnsError };
