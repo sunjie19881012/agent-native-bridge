@@ -261,6 +261,7 @@ export class DesktopCodex {
   }
 
   async send({ sessionId, expectedWorkspace, prompt, operationId, mode, thinking, model }) {
+    if (mode === 'steer') return notSent('delivery_mode_unsupported');
     try {
       if (!await codexChoiceAllowed(this, model, thinking)) return notSent('model_unsupported');
       return await this.withPipe(async client => {

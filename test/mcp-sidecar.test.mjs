@@ -91,7 +91,8 @@ test('60 秒同内容保护覆盖并发和未知回执，独立任务或明确�
     env: {}, clock: () => now, post: async () => {}
   });
   const first = invoke('bridge_send', { ...args, operationId: 'first' });
-  const duplicate = await invoke('bridge_send', { ...args, operationId: 'second', mode: 'steer' });
+  assert.equal((await invoke('bridge_send', { ...args, operationId: 'second', mode: 'steer' })).reason, 'invalid_turn_control');
+  const duplicate = await invoke('bridge_send', { ...args, operationId: 'second' });
   assert.deepEqual(duplicate, { result: 'not_sent', reason: 'duplicate_send', operationId: 'first' });
   release({ result: 'accepted', operationId: 'first' });
   await first;

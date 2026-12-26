@@ -21,7 +21,7 @@ Antigravity 专注做大脑、轻量顺手活与验收：
 101 默认走 desktop-pipe，经按需 SSH 连到 101 当前用户的 Codex 桌面管道。若管道不可用，报告离线或回执未知。daemon 只用于显式配置的无桌面服务器。
 
 1. 用 bridge_list 找到目标，再用 bridge_status 核对 target、sessionId、标题和工作区。派发和中断都要填写 expectedWorkspace，使用已核对的目标工作区绝对路径。有重名或目标不明确时，请用户确认会话。
-2. 派发前确认用户要求向该会话发送。为每次任务生成并保留一个 operationId。默认使用 queue。会话忙时不会实际排队，工具直接返回 not_sent 和 queue_waiting_for_idle。稍后核对会话已空闲，再重新派发。只有用户明确要求给正在执行的轮次追加输入时才使用 steer。
+2. 派发前确认用户要求向该会话发送。为每次任务生成并保留一个 operationId。默认使用 queue，queued 表示已排队。只有用户明确要求调整正在执行的任务时才用插队。先用 bridge_status 检查 turnControls 包含 steer，再给 bridge_send 传 mode=steer 和 expectedTurnId=activeTurnId，不传模型、审批、审查或回推设置。中断用 bridge_interrupt。原轮次结束后不追发，不自动改为排队。
 3. accepted 表示原生接口已接收。Windows 和 101 默认桌面管道的 beforeTurnId 是派发前的最新轮次 ID，可在原窗口或历史中用它区分新轮次。显式配置 daemon 时，101 回执提供实际的 turnId。
 4. unknown 时停止派发。用 bridge_read 读取公开历史，核对用户消息的 operationId。仅在 101 显式 daemon 模式下，也可用 reconcile 复核。查不到记录时保持 unknown，等待原窗口确认。禁止自动重发或换一个 operationId 再发。
 5. waiting_approval 交给用户在原生窗口处理。派发默认沿用该会话最后一次发送时生效的模型、思考强度和审批设置。用户明确指定时，可为桌面 Codex 的 bridge_create 或 bridge_send 提供 thinking 或 model，需原生工具声明支持。在原窗口切换模型或思考强度后，需要在原窗口发送一次，新设置才会生效。中断前用 bridge_status 获取 activeTurnId，并把用户要停止的同一轮次作为 expectedTurnId。轮次变更时重新核对用户意图。

@@ -23,6 +23,7 @@ const bad = message => Object.assign(new Error(message), { status: 400 });
 const conflict = message => Object.assign(new Error(message), { status: 409 });
 const sameSource = (member, source) => member.target === source?.target && member.sessionId === source?.sessionId;
 const sessionKey = row => row.target + ':' + row.sessionId;
+const preparing = room => ['preparing', 'prepared'].includes(room.phase);
 
 // 以房间的创建记录认领专用会话。任何房间的发起人、沿用会话都优先保留。
 export function discussionSessionIndex(rooms) {
@@ -98,12 +99,15 @@ function publicRoom(room, viewer, full = false, approvalFor, agy) {
     ? new Set(messages.filter(row => row.round === room.round && !row.kind).map(row => row.author)) : null;
   return { id: rest.id, title: rest.title, updatedAt: rest.updatedAt, topic: rest.topic, state: rest.state, round: rest.round,
     sessionMode: room.sessionMode ?? 'hidden', waitingForInput: waitingForInput(room),
+    ...(room.preparation && (owner || member?.role === 'host') && { preparation: room.preparation }),
+    ...(room.preparation?.shared && !owner && member?.role !== 'host' && { preparationReport: room.preparation.report }),
     ...(!viewer && { recipient: room.recipient, delivery: room.delivery, hidden: room.hidden === true,
       continuedFrom: room.continuedFrom, decisions: discussionDecisions(room) }),
     settingsVersion: room.settingsVersion ?? 0, maxRounds: rest.maxRounds, maxMessages: rest.maxMessages, phase: room.phase, summary: room.summary, summaryPath: room.summaryPath,
     summaryError: room.summaryError, backgroundStatus: room.backgroundStatus, hostNote: room.hostNote, attachments: room.attachments, conclusionDirectory: room.conclusionDirectory,
     members: members.map(member => {
-      const { id, name, role, target, model, thinking, approvalMode, workspacePath, sessionId, error, existing, ready } = member;
+      const { id, name, role, target, model, thinking, approvalMode, workspacePath, sessionId, existing, ready } = member;
+      const error = !owner && role === 'host' && preparing(room) && member.error ? '主持人前置任务受阻' : member.error;
       let status = !viewer && member.job?.nativeApproval ? 'waiting_approval' : member.status;
       if (speakers && !member.joining && !member.job && !member.lostJob && !error) {
         if (room.state === 'running' && (member.trigger || member.handoff)) status = 'pending_start';
@@ -351,8 +355,18 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     }
     if (job.kind === 'ready-review') {
       room.phase = 'approve';
-      append(room, member.id, '请确认成员的模型与思考强度后开始第 1 轮。\n\n' + readyList(room),
+      append(room, member.id, (room.preparation ? '请确认模型与思考强度，随后由主持人先完成前置任务。' : '请确认成员的模型与思考强度后开始第 1 轮。') + '\n\n' + readyList(room),
         [], { event: false, round: 0, kind: 'readiness' });
+      return;
+    }
+    if (job.kind === 'preparation') {
+      if (noComment || !text.trim() || /^\s*\[前置受阻\]/.test(text)) {
+        member.status = 'unanswered';
+        member.error = noComment || !text.trim() ? '主持人未提供前置报告' : text.trim();
+        return;
+      }
+      room.preparation.report = text;
+      room.phase = 'prepared';
       return;
     }
     if (job.kind === 'background') {
@@ -444,10 +458,15 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     const original = '议题原文：\n' + room.topic + '\n附件路径及类型（客户端无法查看时可按描述说明）：\n' + attachmentsText(room.attachments, member.target);
     if (job.kind === 'ready') return identity + '\n只确认实际使用的模型与思考强度，暂不开始讨论，也不要调用工具。请回复一行 READY {"model":"实际模型","thinking":"实际思考强度"}。不知道的字段写未报告。';
     if (job.kind === 'ready-review') return identity + '\n以下成员均已返回就绪，请检查后回复 READY，提醒老板确认。\n' + readyList(room);
+    if (job.kind === 'preparation') return [identity, original, '主持人前置任务：\n' + room.preparation.task,
+      '现在只做前置调查，其他成员在等待。只读核对指定资料、会话和已有进展，不改文件、不派单。'
+      + '请在 8000 字内输出可向全员分享的事实、证据来源、已有结论和待讨论问题，去除凭据和无关内容。'
+      + '无法读取关键资料或未能完成时，必须以 [前置受阻] 开头说明原因。'].join('\n\n');
+    const report = room.preparation?.shared ? ['主持人前置报告：\n' + room.preparation.report] : [];
     if (job.kind === 'background') return [identity, original,
       '请基于你这条会话中已有的对话，为新加入的成员撰写简明的背景摘要。包含问题现状、已查到的结论和目前卡点。'
       + '只保留与本议题相关、可以分享的信息，去掉凭据或无关的会话历史。一次回复正文即可，讨论室会把摘要转给成员。'].join('\n\n');
-    if (job.kind === 'initial') return [identity, bounds, original,
+    if (job.kind === 'initial') return [identity, bounds, original, ...report,
       ...(room.background ? ['主持人提供的背景摘要：\n' + room.background] : []),
       '这是第 1 轮，请独立给出你的初步判断。'].join('\n\n');
     if (job.kind === 'followup') {
@@ -465,14 +484,17 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       const assignment = job.kind === 'handoff'
         ? '你已接任主持人。接续当前讨论，跟进未决问题并在收尾时整理纪要。'
         : '你已中途加入讨论，请结合已有意见作第一次补充。';
-      return [identity, bounds, assignment, original, '当前第 ' + job.round + ' 轮。成员：' + roster(room),
+      return [identity, bounds, assignment, original, ...report, '当前第 ' + job.round + ' 轮。成员：' + roster(room),
         '主持人纪要：' + (room.hostNote || '暂无'), '讨论记录：\n' + (cage ? transcript : transcript.slice(-70_000))].join('\n\n');
     }
     if (job.kind === 'summary') {
       const participants = room.members.filter(member => !member.joining);
       const positions = participants.map(member => member.name + '：'
         + (room.messages.findLast(row => row.author === member.id)?.content.slice(0, 1600) ?? '未取得答复')).join('\n');
-      return [identity, original, '各方最后一次发言：\n' + positions, cage ? transcript : transcript.slice(-64_000),
+      const header = [identity, original, ...report, '各方最后一次发言：\n' + positions].join('\n\n');
+      // 留出收尾要求的位置，避免长报告把待决策事项和各方意见的格式要求挤掉。
+      const transcriptLimit = Math.max(1, Math.min(64_000, 118_000 - header.length));
+      return [header, cage ? transcript : transcript.slice(-transcriptLimit),
         '讨论已收尾。请用 Markdown 给出议题原文、共识、分歧、各方最终立场和待老板决定的事项。'
         + (room.recipient ? '开头先写“## 结论摘要”，在 1200 字内说明结论、关键依据、分歧、待拍板事项和已确认的任务与负责人。下一节从二级标题开始。指挥中心会回传摘要和待决策清单，请勿另行发送。' : ''),
         '单独写“## 待老板决定的事项”，按下表逐项列出。保留主持人原表中的各方意见、支持者、分歧和具体建议，不得只列标题或消息编号。未讨论的明确标注。核对之前的清单和老板后续批复，摘要与正文的事项和数量保持一致。没有待决事项时在标题下一行写“无”。'
@@ -744,7 +766,9 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         // READY 可能已被下一轮或后台通知顶掉，只取本次派发的回复元数据。
         const runtime = turn === latest?.id ? session.runtime : undefined;
         const reported = cage && job.kind === 'ready' && /^\s*READY\b/i.test(answer) && answers.at(-1)?.runtime;
-        storeTurn(room, member, job, answer, reported ? { ...runtime, ...reported } : runtime);
+        const incomplete = job.kind === 'preparation' && answers.some(msg => msg.truncated);
+        storeTurn(room, member, job, incomplete ? '[前置受阻] 报告被截断，未向成员分享，请重试前置任务。' : answer,
+          reported ? { ...runtime, ...reported } : runtime);
         if (cage && job.replacing && !member.lostJob) {
           // 新会话已回话并落盘，才尝试释放被替换的专用终端。
           await persist();
@@ -792,7 +816,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
 
   function prepare(room, member, kind) {
     if (member.target === 'win-codex') member.turnApproval = 'codex-unknown';
-    const job = { kind, role: member.role, stage: 'ready', round: kind.startsWith('ready') ? 0 : room.round, through: room.sequence, operationId: op(), deadline: clock() + resultDeadlineMs };
+    const job = { kind, role: member.role, stage: 'ready', round: kind.startsWith('ready') || kind === 'preparation' ? 0 : room.round, through: room.sequence, operationId: op(), deadline: clock() + resultDeadlineMs };
     if (member.target === 'win-antigravity') job.approvalMode = member.approvalMode ?? member.ready?.approvalMode;
     const prompt = promptFor(room, member, job);
     job.prompt = member.target === 'cage-claude' ? prompt : prompt.slice(0, 121_000);
@@ -801,6 +825,12 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     } else member.trigger = false;
     member.job = job;
     member.status = 'thinking';
+  }
+
+  function sharePreparation(room) {
+    room.preparation.shared = true;
+    room.phase = 'discussion';
+    for (const member of room.members) prepare(room, member, 'initial');
   }
 
   async function resolveRecipient(input, viewer, members) {
@@ -870,6 +900,10 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
           await persist();
         }
         continue;
+      }
+      if (room.state === 'running' && room.phase === 'prepared' && !room.preparation.review) {
+        sharePreparation(room);
+        await persist();
       }
       if (room.state === 'running' && room.phase && room.phase !== 'discussion') continue;
       if (room.state === 'running' && room.backgroundStatus === 'pending' && !host(room).job) {
@@ -960,7 +994,8 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     const filename = path.join(where, '讨论纪要-' + room.id + '.md');
     try {
       await mkdir(where, { recursive: true });
-      await writeFile(filename, '# ' + room.title + '\n\n## 议题原文\n\n' + room.topic + '\n\n' + room.summary + '\n', { flag: 'wx' });
+      const report = room.preparation?.shared ? '\n\n## 主持人前置报告\n\n' + room.preparation.report : '';
+      await writeFile(filename, '# ' + room.title + '\n\n## 议题原文\n\n' + room.topic + report + '\n\n' + room.summary + '\n', { flag: 'wx' });
       room.summaryPath = filename;
     } catch (error) {
       if (error.code === 'EEXIST') room.summaryPath = filename;
@@ -990,6 +1025,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
   }
 
   function configure(room, body) {
+    if (preparing(room)) throw conflict('请等前置任务完成、第一轮开始后再修改讨论设置');
     if (!['running', 'paused'].includes(room.state)) throw conflict('讨论已经收尾，不能再修改设置');
     if (body.settingsVersion !== (room.settingsVersion ?? 0)) throw conflict('设置已变化，请重新打开讨论设置');
     const maxRounds = integer(body.maxRounds, room.maxRounds, 40);
@@ -1131,12 +1167,14 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
       if (stopped) throw conflict('讨论室正在停止');
       if (body.action === 'list') {
         return { rooms: rooms.map(room => publicRoom(room, viewer, false, roomApproval)).filter(Boolean)
-          .map(({ id, title, state, round, updatedAt, waitingForInput, hidden, recipient, delivery, members, summaryError, backgroundStatus, decisions }) =>
-            ({ id, title, state, round, updatedAt, waitingForInput, ...(!viewer && {
+          .map(({ id, title, state, phase, preparation, round, updatedAt, waitingForInput, hidden, recipient, delivery, members, summaryError, backgroundStatus, decisions }) =>
+            ({ id, title, state, phase, round, updatedAt, waitingForInput, ...(!viewer && {
+              ...(phase === 'prepared' && { reviewPreparation: preparation.review }),
               hidden, recipient, delivery: delivery?.status, summaryError: Boolean(summaryError),
               ...(decisions && { decisionCount: decisions.items.length }),
               approval: members.some(m => m.status === 'waiting_approval'),
-              attention: state === 'failed' || backgroundStatus === 'failed' || state !== 'finished' && members.some(m => m.error || m.recallAvailable)
+              attention: state === 'failed' || backgroundStatus === 'failed' || (phase === 'prepared' && preparation.review && state === 'running')
+                || state !== 'finished' && members.some(m => m.error || m.recallAvailable)
             }) })).reverse() };
       }
       if (body.action === 'create') {
@@ -1144,6 +1182,9 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         if (prior) return { room: publicRoom(prior, viewer) };
         const title = clean(body.title, 120);
         const topic = clean(body.topic, 24_000);
+        const task = clean(body.preparationTask, 12_000);
+        if ((body.preparationTask !== undefined && !task) || (body.reviewPreparation !== undefined && typeof body.reviewPreparation !== 'boolean')
+            || (body.reviewPreparation && !task)) throw bad('请填写主持人前置任务，最多 12000 字');
         const sessionMode = body.sessionMode ?? 'grouped';
         if (!['grouped', 'hidden'].includes(sessionMode)) throw bad('请选择讨论专用会话的显示方式');
         const maxRounds = integer(body.maxRounds, 6, 40);
@@ -1171,6 +1212,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         const room = { id: randomUUID(), title, topic, sessionMode, state: 'running', round: 1, sequence: 0, eventSequence: 0, members,
           messages: [], phase: 'check', owner: viewer ?? null, maxRounds, maxMessages, conclusionDirectory, updatedAt: clock(),
           requestId: clean(body.requestId, 120), recipient, continuedFrom: body.continuedFrom || undefined };
+        if (task) room.preparation = { task, review: body.reviewPreparation !== false };
         room.attachments = await upload(room, body.attachments, [...new Set(members.map(member => member.target))], viewer);
         const retry = room.requestId && rooms.find(item => item.requestId === room.requestId && canManage(item, viewer));
         if (retry) return { room: publicRoom(retry, viewer) };
@@ -1243,11 +1285,19 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
           admitMember(room, member);
         }
       } else if (body.action === 'confirm-ready' && canManage(room, viewer) && room.phase === 'approve' && room.state === 'running') {
-        room.phase = 'discussion';
-        if (host(room).existing) {
+        room.phase = room.preparation ? 'preparing' : 'discussion';
+        if (room.preparation) {
+          prepare(room, host(room), 'preparation');
+        } else if (host(room).existing) {
           room.backgroundStatus = 'pending';
           prepare(room, host(room), 'background');
         } else for (const member of room.members) prepare(room, member, 'initial');
+      } else if (body.action === 'confirm-preparation' && !viewer && room.phase === 'prepared' && room.state === 'running' && room.preparation?.report) {
+        sharePreparation(room);
+      } else if (body.action === 'retry-preparation' && !viewer && room.phase === 'preparing' && room.state === 'running'
+          && host(room).error && !host(room).job && !host(room).lostJob) {
+        host(room).error = null;
+        prepare(room, host(room), 'preparation');
       } else if (body.action === 'readiness' && canManage(room, viewer) && room.state === 'running') {
         const member = room.members.find(row => row.id === body.memberId);
         requestReadiness(room, member, body);
@@ -1296,6 +1346,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
           deadline: clock() + resultDeadlineMs, operationId: op() };
         restoreAgyTask(room, member, member.job);
       } else if (body.action === 'post') {
+        if (preparing(room)) throw conflict('主持人完成前置任务并开始第一轮后才能发言');
         const sender = room.members.find(member => sameSource(member, viewer));
         const author = sender?.role === 'host' ? sender.id : canManage(room, viewer) ? 'owner' : sender.id;
         if (room.state !== 'running' || room.messages.length >= room.maxMessages) throw conflict('讨论当前不接收新消息');

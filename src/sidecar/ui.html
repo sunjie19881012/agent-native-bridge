@@ -1147,16 +1147,23 @@
         && !row.temporary?.archived && (!row.desktop || row.canSend) && !(row.cli && !row.cli.connected) && !isOwnSession(row)) {
       send = button('直接发消息', () => openMessage(row));
     }
+    const turnActions = [];
+    if (send && row.state === 'active' && row.activeTurnId) {
+      if (row.turnControls?.includes('steer')) turnActions.push(button('插队发送', () => openMessage(row, false, 'steer')));
+      if (row.turnControls?.includes('interrupt') && !row.cli?.canStop) {
+        turnActions.push(button('中断本轮', () => openMessage(row, false, 'interrupt')));
+      }
+    }
     if (reader || !send) {
       if (send) {
         send.className = 'primary';
-        primary.append(send);
+        primary.append(...turnActions, send);
       }
       secondary.append(hide);
       return { primary, secondary };
     }
     const panel = el('div', 'more-panel');
-    panel.append(send, hide);
+    panel.append(send, ...turnActions, hide);
     panel.id = 'card-more-' + encodeURIComponent(key);
     const drawerKey = 'more:' + key;
     panel.hidden = !drawers.has(drawerKey);
@@ -1274,14 +1281,16 @@
     return el('span', 'badge own-badge', '当前会话');
   }
 
-  function openMessage(row, notifyMain = false) {
+  function openMessage(row, notifyMain = false, action) {
     const owner = messageOwner();
     if (!owner) return feedback('尚未识别当前对话，请先打开来源会话');
     const { target, sessionId, workspacePath: expectedWorkspace } = row;
     if (isOwnSession(row)) return feedback('请选择其他会话');
-    const bind = !notifyMain && !!owner.key && !(owner.fields.cageSessionId && target === 'cage-claude');
+    const expectedTurnId = row.activeTurnId;
+    const interrupt = action === 'interrupt';
+    const bind = !action && !notifyMain && !!owner.key && !(owner.fields.cageSessionId && target === 'cage-claude');
     const dialog = byId('direct-message');
-    const heading = el('h2', '', notifyMain ? '联系主会话' : '直接发消息');
+    const heading = el('h2', '', interrupt ? '中断本轮？' : action ? '插队发送' : notifyMain ? '联系主会话' : '直接发消息');
     heading.id = 'message-heading';
     const recipient = el('p', '', '发给 ' + (notifyMain ? mainSessionLabel(row) : target + ' · ' + (row.title || sessionId)));
     recipient.title = notifyMain ? sessionId : expectedWorkspace + ' · ' + sessionId;
@@ -1300,7 +1309,10 @@
     modelLabel.append(model);
     effortLabel.append(thinking);
     options.append(modelLabel, effortLabel);
-    if (row.desktop && !notifyMain) {
+    if (action) {
+      route.textContent = interrupt ? '只请求停止当前轮次。已执行的操作不会撤销，排队任务仍保留。'
+        : '在本轮下一次可接收消息时读入。沿用原设置和回推对象，若本轮已结束则不发送。';
+    } else if (row.desktop && !notifyMain) {
       options.textContent = '沿用 AGY 桌面会话的模型和审批设置';
     } else if (!notifyMain) {
       modelPicker(model, thinking, target, null, row.runtime, '正在读取…');
@@ -1333,14 +1345,16 @@
     const error = el('p');
     error.setAttribute('role', 'alert');
     const cancel = button('取消', () => dialog.close());
-    const send = button(notifyMain ? '发给主会话' : bind ? '发送并绑定' : '仅发送', submit);
+    const send = button(interrupt ? '确认中断' : action ? '插队发送' : notifyMain ? '发给主会话' : bind ? '发送并绑定' : '仅发送', submit);
     send.className = 'primary';
     const actions = el('footer');
     actions.append(cancel, send);
-    dialog.replaceChildren(heading, recipient, route, ...(notifyMain ? [prompt] : [options, prompt, gitLabel, reviewer]), error, actions);
+    const inputs = interrupt ? [] : action || notifyMain ? [prompt] : [options, prompt, gitLabel, reviewer];
+    dialog.replaceChildren(heading, recipient, route, ...inputs, error, actions);
     dialog.oncancel = event => { if (send.disabled) event.preventDefault(); };
     dialog.showModal();
-    prompt.focus();
+    if (interrupt) cancel.focus();
+    else prompt.focus();
     prompt.onkeydown = event => {
       if (event.ctrlKey && event.key === 'Enter' && !event.isComposing) {
         event.preventDefault();
@@ -1350,9 +1364,11 @@
     let previous, operationId;
     async function submit() {
       if (send.disabled) return;
-      if (!prompt.value.trim()) return error.textContent = '请填写消息';
+      if (!interrupt && !prompt.value.trim()) return error.textContent = '请填写消息';
       if (owner.key !== messageOwner()?.key || isOwnSession(row)) return error.textContent = '当前对话已切换，请切回原对话再发送';
-      const body = notifyMain ? { ...owner.fields, dispatchId: row.dispatchId, message: prompt.value }
+      const body = action ? { action, target, sessionId, expectedWorkspace, expectedTurnId,
+        ...(desktopSource && { desktopSource }), ...(!interrupt && { prompt: prompt.value }) }
+        : notifyMain ? { ...owner.fields, dispatchId: row.dispatchId, message: prompt.value }
         : { target, sessionId, expectedWorkspace, directMessage: true, ...modelOverrides(model, thinking),
         ...(bind ? owner.fields : { unbound: true }), prompt: prompt.value, gitSummary: git.checked,
         ...(reviewer.value && JSON.parse(reviewer.value)) };
@@ -1363,7 +1379,19 @@
       controls.forEach(control => { control.disabled = true; });
       error.textContent = '';
       try {
-        const result = await request(notifyMain ? '/api/notify-main' : '/api/dispatch-queue', { ...body, operationId });
+        const result = await request(action ? '/api/turn-control' : notifyMain ? '/api/notify-main' : '/api/dispatch-queue', { ...body, operationId });
+        if (action) {
+          if (result?.result !== 'accepted' || result.turnId !== expectedTurnId) {
+            if (result?.result !== 'not_sent') throw new Error('操作回执不明，请先核对目标会话，不要重复操作');
+            const reasons = { target_execution_changed: '本轮已结束或切换，操作未执行', approval_pending: '目标正在等待审批',
+              session_identity_mismatch: '工作区或会话已变更', delivery_mode_unsupported: '目标端不支持此操作' };
+            throw new Error(reasons[result.reason] || '操作未执行，请刷新后核对目标会话');
+          }
+          dialog.close();
+          feedback(interrupt ? '中断请求已受理，请查看本轮状态' : '目标端已接收本轮插队消息');
+          void readState();
+          return;
+        }
         if (!['queued', 'accepted'].includes(result?.result)) {
           if (result?.result === 'not_sent') previous = undefined;
           if (notifyMain && result?.message) throw new Error(result.message);

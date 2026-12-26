@@ -80,7 +80,7 @@ test('Codex 更新保留面板，失败可重试，看板及讨论室均不刷�
   }
 });
 
-test('本机和 101 的插件包都带有 Codex 专用技能和四个原生工具，通用请求仅供面板', async () => {
+test('本机和 101 的插件包都带有 Codex 专用技能和本轮操作，通用请求仅供面板', async () => {
   for (const home of [undefined, '/home/test']) {
     const root = await mkdtemp(path.join(tmpdir(), 'codex-bridge-'));
     await buildMarketplace(root, home);
@@ -91,9 +91,9 @@ test('本机和 101 的插件包都带有 Codex 专用技能和四个原生工�
     await handle({ jsonrpc: '2.0', id: 1, method: 'initialize' });
     const { result: { tools } } = await handle({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
     assert.deepEqual(tools.filter(tool => tool._meta?.ui?.visibility?.includes('app')).map(t => t.name), ['panel_request']);
-    for (const name of ['bridge_list', 'bridge_status', 'bridge_read', 'bridge_send', 'bridge_quota', 'bridge_queue', 'bridge_cancel']) {
+    for (const name of ['bridge_list', 'bridge_status', 'bridge_read', 'bridge_send', 'bridge_quota', 'bridge_queue', 'bridge_cancel', 'bridge_interrupt']) {
       assert.ok(skill.includes(name));
-      assert.equal(tools.find(t => t.name === name).annotations.readOnlyHint, !['bridge_send', 'bridge_cancel'].includes(name));
+      assert.equal(tools.find(t => t.name === name).annotations.readOnlyHint, !['bridge_send', 'bridge_cancel', 'bridge_interrupt'].includes(name));
     }
   }
 });
@@ -115,6 +115,28 @@ test('主动读取只带入宿主提供的当前 Codex 对话身份', async () =
     assert.equal((await read(threadId, { desktopSource: {} })).error.code, -32602);
     assert.deepEqual(calls.map(body => body.desktopSource), [{ target, sessionId: threadId }, undefined]);
   }
+});
+
+test('Codex 插队和中断只走本轮接口，固定宿主身份，不携带普通派单选项', async () => {
+  const writes = [];
+  const { handle } = await fixture(async (url, options) => {
+    if (url.includes('dashboard-session')) return Response.json({ token: 'a'.repeat(64), desktopBinding: true, remoteBinding: true });
+    writes.push([new URL(url).pathname, JSON.parse(options.body)]);
+    return Response.json({ result: 'accepted', turnId: 'turn-a' });
+  }, 'test', '101-codex');
+  const threadId = randomUUID();
+  const desktopSource = { target: '101-codex', sessionId: threadId };
+  const args = { target: 'win-dsh', sessionId: randomUUID(), expectedWorkspace: 'E:/test', expectedTurnId: 'turn-a' };
+  const call = (name, input) => handle({ jsonrpc: '2.0', id: 3, method: 'tools/call',
+    params: { name, arguments: { ...args, ...input }, _meta: { threadId } } });
+  assert.equal((await call('bridge_send', { prompt: 'test', operationId: 'q' })).error.code, -32602);
+  assert.equal((await call('bridge_interrupt', { operationId: 'i', prompt: 'test' })).error.code, -32602);
+  await call('bridge_send', { mode: 'steer', prompt: '补充', operationId: 's' });
+  await call('bridge_interrupt', { operationId: 'i' });
+  assert.deepEqual(writes, [
+    ['/api/turn-control', { ...args, action: 'steer', desktopSource, prompt: '补充', operationId: 's' }],
+    ['/api/turn-control', { ...args, action: 'interrupt', desktopSource, operationId: 'i' }]
+  ]);
 });
 
 test('101 Codex 撤单丢失回执只报未知，不重试也不打开面板', async () => {

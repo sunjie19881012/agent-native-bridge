@@ -15,6 +15,7 @@ import { getDeepSeekPricingTier, readDshUsageSummary } from '../shared/dsh-usage
 import { errorDetails } from '../shared/errors.mjs';
 import { createDesktopReader } from '../mcp/server.mjs';
 import { workspaceKey } from '../shared/state.mjs';
+import { createTurnControl, turnControls } from '../shared/turn-control.mjs';
 import { cageTargets, codexTargets, dshTargets, optionalTargets } from '../shared/targets.mjs';
 import { cleanPairText, validHostId } from '../shared/pairing.mjs';
 import { antigravityCatalogTarget, createAntigravityCatalog } from './antigravity-catalog.mjs';
@@ -247,6 +248,8 @@ export async function startSidecar({
   }
 
   const commit = next => { state = next; return save('state.json', next); };
+  const controlTurn = createTurnControl({ adapters, receipts: await load('turn-controls.json'),
+    persist: receipts => save('turn-controls.json', receipts) });
   const dispatchQueue = createDispatchQueue({ previous: savedQueue,
     wasRead: receipt => preference(receipt.sessionKey).desktopReads?.includes(receipt.key),
     save: value => save('dispatch-queue.json', value),
@@ -775,6 +778,9 @@ export async function startSidecar({
         if (target === antigravityCatalogTarget && row.desktop) {
           row = { ...row, canSend: Boolean(row.canSend && hasHost() && info.reachable && !info.readOnly) };
         }
+        if (row.state === 'active' || row.turnControls) {
+          row = { ...row, turnControls: info.readOnly || !info.reachable ? [] : turnControls(target, adapters[target], row) };
+        }
         const roomCount = receivingRooms(row);
         if (roomCount) return { ...row, roomCount };
         const entry = discussionIndex.get(target + ':' + row.sessionId);
@@ -1221,7 +1227,7 @@ export async function startSidecar({
       }
       if (request.method !== 'POST') return answer(404, { error: 'not_found' });
       const bodyLimit = url.pathname === '/api/discussions' ? 24 * 1024 * 1024
-        : ['/api/dispatch-queue', '/api/acp', '/api/temporary-create'].includes(url.pathname) ? 800 * 1024 : undefined;
+        : ['/api/dispatch-queue', '/api/turn-control', '/api/acp', '/api/temporary-create'].includes(url.pathname) ? 800 * 1024 : undefined;
       const body = await bodyJson(request, bodyLimit);
       if (!object(body)) return answer(400, { error: 'invalid_json' });
       if (url.pathname === '/api/desktop-queue') {
@@ -1393,7 +1399,26 @@ export async function startSidecar({
         heartbeat.nudge(target);
         return answer(200, { ok: true });
       }
+      if (url.pathname === '/api/turn-control') {
+        const { action, target, sessionId, expectedWorkspace, expectedTurnId, operationId, prompt, desktopSource } = body;
+        if (!authenticatedUi) return answer(401, { error: 'invalid_token' });
+        if (!isTarget(target) || !adapters[target] || !isSession(sessionId) || !isSession(expectedTurnId)
+            || !validOperationId(operationId) || !workspaceKey(target, expectedWorkspace)
+            || !['steer', 'interrupt'].includes(action)
+            || (action === 'steer' ? typeof prompt !== 'string' || !prompt.trim() || prompt.length > 128_000 : prompt !== undefined)
+            || Object.keys(body).some(key => !['action', 'target', 'sessionId', 'expectedWorkspace', 'expectedTurnId',
+              'operationId', 'prompt', 'desktopSource'].includes(key))) return answer(400, { error: 'invalid_turn_control' });
+        if (desktopSource !== undefined && !await desktopDestination(body, fromDashboard)) return answer(409, desktopUnavailable);
+        if (state.targets[target]?.readOnly) return answer(200, { result: 'not_sent', reason: 'delivery_mode_unsupported' });
+        const source = desktopSource ? [desktopSource.target, desktopSource.sessionId] : 'dashboard';
+        const receipt = await controlTurn(body, source);
+        if (receipt.result !== 'not_sent') heartbeat.nudge(target);
+        return answer(200, receipt);
+      }
       if (url.pathname === '/api/dispatch-queue') {
+        if ((body.mode !== undefined && body.mode !== 'queue') || body.expectedTurnId !== undefined) {
+          return answer(400, { error: 'invalid_queued_dispatch' });
+        }
         const { target, sessionId, expectedWorkspace, operationId, prompt, model, thinking, approvalMode, proof,
           conversationId, projectId, dispatchStartedAt, autoReadOnFinish, gitSummary, reviewTarget, reviewSessionId, reviewWorkspace } = body;
         if (!isTarget(target) || !adapters[target]?.send || !isSession(sessionId) || !validOperationId(operationId)

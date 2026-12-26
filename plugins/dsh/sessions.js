@@ -130,7 +130,7 @@ class Sessions {
       nativeTaskId: header.id, workspacePath: header.cwd, independent: true, state, activeExecutionId,
       title: events.findLast(e => e.type === 'session/title')?.data.title || header.id,
       latestTurn: status && last ? { id: String(last.data.turn), status } : null,
-      deliveryModes: ['queue', 'steer', 'interrupt'], approvalCount: pending,
+      deliveryModes: ['queue', 'steer', 'interrupt'], turnBoundSteer: true, approvalCount: pending,
       createdAt: header.createdAt, updatedAt: events.at(-1)?.timestamp,
       model: currentModel({ agent, events }), approvalMode: this.approval(agent)
     };
@@ -219,18 +219,30 @@ class Sessions {
         || typeof prompt !== 'string' || !prompt.trim()) reject('INVALID_SEND');
     const observed = await this.read(input);
     const receipt = { result: 'accepted', receipt: { nativeOperationId: requestId, nativeTaskId: sessionId } };
+    if (mode === 'steer') {
+      const before = this.snapshot(observed);
+      if (before.approvalCount) return { result: 'not_sent', reason: 'approval_pending' };
+      if (!before.activeExecutionId || input.expectedExecutionId !== before.activeExecutionId) {
+        return { result: 'not_sent', reason: 'execution_changed' };
+      }
+      if (input.model || input.thinking || input.approvalMode) reject('INVALID_SEND');
+      receipt.receipt.steeredExecutionId = before.activeExecutionId;
+    }
     const previous = observed.events.find(e => e.type === 'user/message' && operation(e.data) === requestId)?.data
       ?? queued(observed.agent).find(m => operation(m) === requestId);
     if (previous) {
       if (previous.content?.length !== 1 || previous.content[0].text !== prompt) reject('OPERATION_CONFLICT');
       return receipt;
     }
-    const current = currentModel(observed);
-    const selected = await this.selection(input, current);
-    await this.configure(input, selected, input.approvalMode, input.model ? undefined : modelId(current));
-    const before = this.snapshot(await this.read(input));
-    if (before.state === 'approval') return { result: 'not_sent', reason: 'approval_pending' };
-    if (before.state === 'paused') return { result: 'not_sent', reason: 'native_resume_required' };
+    // 插队核对轮次后直接调用原生接口，不切换设置或异步等待。
+    if (mode === 'queue') {
+      const current = currentModel(observed);
+      const selected = await this.selection(input, current);
+      await this.configure(input, selected, input.approvalMode, input.model ? undefined : modelId(current));
+      const before = this.snapshot(await this.read(input));
+      if (before.state === 'approval') return { result: 'not_sent', reason: 'approval_pending' };
+      if (before.state === 'paused') return { result: 'not_sent', reason: 'native_resume_required' };
+    }
     const result = await this.controller.prompt({ sessionId, requestId, mode, content: [{ type: 'text', text: prompt }] },
       new AbortController().signal);
     return result.accepted === true ? receipt : { result: 'unknown' };

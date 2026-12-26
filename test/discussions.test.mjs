@@ -314,6 +314,68 @@ test('就绪卡使用本轮 Cage 实测模型和强度，后续轮次与旧版�
   await engine.close();
 });
 
+test('主持人单独执行前置任务，受阻重试，重启后按设置自动或手动分享报告', async () => {
+  for (const reviewPreparation of [true, false]) {
+    const native = fixture();
+    let saved;
+    const options = { directory: tmpdir(), adapters: native.adapters, save: async data => { saved = structuredClone(data); },
+      dispatch: (member, job) => native.adapters[member.target].send({ sessionId: member.sessionId, ...job }) };
+    let engine = createDiscussions(options);
+    await assert.rejects(engine.action({ ...initial, reviewPreparation: true }), /前置任务/);
+    const task = '先读取指定的 AGY 会话 abc，核实现有改动';
+    const { room } = await engine.action({ ...initial, preparationTask: task, ...(!reviewPreparation && { reviewPreparation }) });
+    const act = (action, viewer) => engine.action({ roomId: room.id, action }, viewer);
+    await engine.tick();
+    for (const member of members) native.finish(member.target, readyAnswer);
+    await engine.tick();
+    await engine.tick();
+    native.finish('cage-claude', 'READY');
+    await engine.tick();
+    await act('confirm-ready');
+    await engine.tick();
+    assert.equal(native.calls.length, 5);
+    assert.equal(native.calls.at(-1).target, 'cage-claude');
+    assert.ok(native.calls.at(-1).prompt.includes(task));
+    native.finish('cage-claude', '[前置受阻] 会话不可读');
+    if (!reviewPreparation) {
+      const reply = native.sessions.get('cage-claude-room').answer;
+      reply.text = '前置报告未读取完整';
+      reply.truncated = true;
+    }
+    await engine.tick();
+    await engine.tick();
+    assert.equal(native.calls.length, 5);
+    assert.match((await act('read')).room.members.find(m => m.role === 'host').error, reviewPreparation ? /会话不可读/ : /截断/);
+    assert.equal((await act('read', { target: 'win-dsh', sessionId: 'win-dsh-room' })).room.members.find(m => m.role === 'host').error, '主持人前置任务受阻');
+    await assert.rejects(act('confirm-preparation'));
+    await act('retry-preparation');
+    await engine.tick();
+    assert.equal(native.calls.length, 6);
+    native.finish('cage-claude', '原始报告：已有实现及核对依据');
+    await engine.tick();
+    await engine.close();
+    engine = createDiscussions({ ...options, previous: saved });
+    if (reviewPreparation) {
+      await engine.tick();
+      assert.equal(native.calls.length, 6);
+      const participant = { target: 'win-dsh', sessionId: 'win-dsh-room' };
+      const view = (await act('read', participant)).room;
+      assert.equal(view.preparation, undefined);
+      assert.equal(view.preparationReport, undefined);
+      await assert.rejects(act('confirm-preparation', participant));
+      await act('confirm-preparation');
+    }
+    await engine.tick();
+    await assert.rejects(act('confirm-preparation'));
+    assert.equal(native.calls.length, 9);
+    assert.ok(native.calls.slice(6).every(c => c.prompt.includes('原始报告') && c.prompt.includes('第 1 轮') && !c.prompt.includes(task)));
+    assert.equal(saved.rooms[0].round, 1);
+    assert.equal(saved.rooms[0].messages.length, 1);
+    assert.equal(saved.rooms[0].preparation.shared, true);
+    await engine.close();
+  }
+});
+
 test('discussion isolates round one, resumes durable member turns and closes with minutes', async () => {
   const directory = await mkdtemp(path.join(tmpdir(), 'e8-discussion-'));
   const native = fixture();

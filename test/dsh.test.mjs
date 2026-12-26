@@ -46,7 +46,7 @@ function fixture(target, { auth = false, writes, createResponse, chat, inspected
     const current = {
       hostId: id, nativeTaskId: row.nativeTaskId, workspacePath: row.workspacePath, title: row.title,
       state: row.nativeTaskId === original ? state : 'idle', independent: true,
-      activeExecutionId: row.running ? activeExecution : null, deliveryModes: ['queue', 'steer', 'interrupt'],
+      activeExecutionId: row.running ? activeExecution : null, deliveryModes: ['queue', 'steer', 'interrupt'], turnBoundSteer: true,
       messages: inspected ?? [{ role: 'assistant', completed: true, turnId: '6' }]
     };
     if (action === 'inspect') return response(current);
@@ -61,7 +61,7 @@ function fixture(target, { auth = false, writes, createResponse, chat, inspected
     });
     if (writes) return writes(action, input);
     if (action === 'send') return response({ result: 'accepted', receipt: {
-      nativeTaskId: input.nativeTaskId, nativeOperationId: input.operationId
+      nativeTaskId: input.nativeTaskId, nativeOperationId: input.operationId, steeredExecutionId: input.expectedExecutionId
     } });
     if (action === 'interrupt') return response({ result: 'accepted', receipt: { stoppedExecutionId: input.expectedExecutionId } });
     if (action === 'create') {
@@ -250,7 +250,10 @@ test('DSH 派发和中断校验工作区、轮次和投递方式，心跳保持�
   assert.equal(native.workspacePath, f.workspacePath);
   f.setState('active');
   assert.equal((await f.adapter.send(args)).reason, 'queue_waiting_for_idle');
-  assert.equal((await f.adapter.send({ ...args, mode: 'steer' })).result, 'accepted');
+  assert.equal((await f.adapter.send({ ...args, mode: 'steer' })).reason, 'target_execution_changed');
+  assert.equal((await f.adapter.send({ ...args, mode: 'steer', expectedTurnId: 'old' })).reason, 'target_execution_changed');
+  assert.equal((await f.adapter.send({ ...args, mode: 'steer', expectedTurnId: activeExecution })).turnId, activeExecution);
+  assert.equal(f.calls.at(-1).input.expectedExecutionId, activeExecution);
   assert.equal(f.calls.at(-1).input.deliveryMode, 'steer');
   const stop = { sessionId: original, expectedWorkspace: f.expectedWorkspace, expectedTurnId: activeExecution };
   assert.equal((await f.adapter.interrupt({ ...stop, expectedTurnId: 'old' })).reason, 'target_execution_changed');
@@ -290,6 +293,29 @@ test('DSH 两个端都能新建，校验同工作区锚点和返回的原生身�
     assert.equal(result.result, 'unknown');
     assert.equal(f.calls.filter(call => call.action === 'create').length, 1);
   }
+});
+
+test('原生 MCP 通过实际轮次插队，不排队、不重新绑定回推，旧插件拒绝插队', async () => {
+  const target = '101-dsh';
+  const f = fixture(target);
+  f.setState('active');
+  const invoke = createToolInvoker({ [target]: f.adapter }, { env: {}, post: assert.fail, queueDispatch: assert.fail, loadState: () => null });
+  const args = { target, sessionId: original };
+  const status = await invoke('bridge_status', args);
+  assert.deepEqual(status.turnControls, ['steer', 'interrupt']);
+  const steer = { ...args, expectedWorkspace: status.workspacePath, expectedTurnId: status.activeTurnId,
+    prompt: '修订目标', mode: 'steer', operationId: 'test-steer' };
+  assert.equal((await invoke('bridge_send', steer)).effectiveDelivery, 'steer');
+  assert.equal((await invoke('bridge_send', steer)).turnId, activeExecution);
+  const call = f.adapter.call.bind(f.adapter);
+  f.adapter.call = async (action, input) => {
+    const result = await call(action, input);
+    if (action === 'inspect') delete result.turnBoundSteer;
+    return result;
+  };
+  assert.deepEqual((await invoke('bridge_status', args)).turnControls, ['interrupt']);
+  assert.equal((await invoke('bridge_send', { ...steer, operationId: 'legacy' })).reason, 'delivery_mode_unsupported');
+  assert.equal(f.calls.filter(row => row.action === 'send').length, 1);
 });
 
 test('DSH 写请求中途断开或超时只提交一次，MCP 在 60 秒内阻止相同正文重投', async () => {

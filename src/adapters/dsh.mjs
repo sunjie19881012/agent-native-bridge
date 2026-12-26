@@ -177,6 +177,10 @@ export class DshAdapter {
     };
     const view = withLatest(sessionView(this.target, thread, null, approval), latest);
     if (typeof row.approvalMode === 'string') view.runtime = { ...view.runtime, approvalMode: row.approvalMode };
+    if (view.state === 'active' && row.activeExecutionId) {
+      const modes = Array.isArray(row.deliveryModes) ? row.deliveryModes : [];
+      view.turnControls = modes.filter(mode => mode === 'interrupt' || (mode === 'steer' && row.turnBoundSteer === true));
+    }
     return { ...view, activeTurnId: row.activeExecutionId ?? null };
   }
 
@@ -303,10 +307,16 @@ export class DshAdapter {
     return includeTurnStatus ? { ...view, recentTurns: [...completed].map(id => ({ id, status: 'completed' })) } : view;
   }
 
-  async send({ sessionId, expectedWorkspace, prompt, operationId = randomUUID(), mode = 'queue', model, thinking, approvalMode }) {
+  async send({ sessionId, expectedWorkspace, prompt, operationId = randomUUID(), mode = 'queue', expectedTurnId, model, thinking, approvalMode }) {
     let observed;
     try { observed = await this.inspect(sessionId, expectedWorkspace ?? null); }
     catch (error) { return preflightFailure(error, operationId); }
+    if (mode === 'steer') {
+      if (!expectedTurnId || observed.status.state !== 'active' || observed.status.activeTurnId !== expectedTurnId) {
+        return notSent('target_execution_changed');
+      }
+      if (!observed.status.turnControls?.includes('steer') || model || thinking || approvalMode) return notSent('delivery_mode_unsupported');
+    }
     const blocked = sendBlocked(observed.status, mode);
     if (blocked) return blocked;
     if (Array.isArray(observed.deliveryModes) && !observed.deliveryModes.includes(mode)) return notSent('delivery_mode_unsupported');
@@ -315,11 +325,16 @@ export class DshAdapter {
       const result = await this.call(approvalMode ? 'sendWithSettings' : model || thinking ? 'sendWithModel' : 'send', {
         ...(approvalMode && { approvalMode }),
         ...(model && { model }), ...(thinking && { thinking }),
+        ...(mode === 'steer' && { expectedExecutionId: expectedTurnId }),
         ...observed.identity, operationId: nativeId, deliveryMode: mode, prompt: '[AGY_BRIDGE_OP:' + operationId + ']\n' + prompt
       });
+      if (result.result === 'not_sent' && result.reason === 'execution_changed') return notSent('target_execution_changed');
       if (result.result === 'not_sent') return notSent(['approval_pending', 'native_resume_required'].includes(result.reason) ? result.reason : 'native_rejected');
       if (result.result !== 'accepted' || result.receipt?.nativeTaskId !== sessionId
           || result.receipt.nativeOperationId !== nativeId) return unknownOutcome(operationId);
+      if (mode === 'steer') return result.receipt.steeredExecutionId === expectedTurnId
+        ? { result: 'accepted', operationId, sessionId, turnId: expectedTurnId, effectiveDelivery: 'steer' }
+        : unknownOutcome(operationId);
       return { result: 'accepted', operationId, sessionId, turnId: null, beforeTurnId: observed.status.latestTurn?.id ?? null };
     } catch (error) {
       if (error.code === 'MODEL_BUSY') return notSent(mode === 'queue' ? 'queue_waiting_for_idle' : 'state_changed_before_send');

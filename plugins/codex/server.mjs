@@ -38,14 +38,15 @@ const panelResource = Object.freeze({
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 const readRoutes = ['/api/state', '/api/summary', '/api/projects'];
 const writeRoutes = ['/api/refresh', '/api/prefs', '/api/create', '/api/dispatch-queue', '/api/dispatch-queue/edit', '/api/notify-main',
-  '/api/review-triage', '/api/answer', '/api/agy-cli', '/api/discussions', '/api/cage-quota/reset'];
+  '/api/review-triage', '/api/answer', '/api/agy-cli', '/api/discussions', '/api/cage-quota/reset', '/api/turn-control'];
 const destinations = ['win-codex', '101-codex', 'win-dsh', '101-dsh', 'cage-claude', 'win-antigravity'];
 const textField = maxLength => ({ type: 'string', minLength: 1, maxLength });
 const countField = (maximum, defaultValue) => ({ type: 'integer', minimum: 1, maximum, default: defaultValue });
 const session = { target: { type: 'string', enum: destinations }, sessionId: textField(200) };
 const bridgeTool = (name, description, properties, required = ['target', 'sessionId']) => ({
   name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false },
-  annotations: { readOnlyHint: !['bridge_send', 'bridge_cancel'].includes(name), destructiveHint: name === 'bridge_cancel' }
+  annotations: { readOnlyHint: !['bridge_send', 'bridge_cancel', 'bridge_interrupt'].includes(name),
+    destructiveHint: ['bridge_cancel', 'bridge_interrupt'].includes(name) }
 });
 const bridgeTools = [
   bridgeTool('bridge_list', '查询各端会话。默认使用缓存，fresh=true 实时查询。', {
@@ -65,8 +66,13 @@ const bridgeTools = [
   bridgeTool('bridge_read', 'DSH 每页默认 50000 字符，传 nextCursor 到 cursor 续读同一条长消息，按消息 id 和 offset 拼接。分页读取会话公开记录。用 operationId 核对派单，下一页传 nextCursor。', {
     ...session, cursor: textField(16384), limit: countField(20, 3), maxChars: countField(50000, 50000)
   }),
-  bridgeTool('bridge_send', '按用户授权向已核对的会话派单，忙时排队，结果回到当前对话。每次新派单用唯一 operationId，回执不明时先查记录，禁止换号重发。', {
+  bridgeTool('bridge_interrupt', '仅在用户明确授权后请求中断当前轮次。先查 bridge_status，turnControls 含 interrupt 时使用 activeTurnId。不撤销排队任务。', {
+    ...session, expectedWorkspace: textField(4096), expectedTurnId: textField(200),
+    operationId: { ...textField(128), pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$' }
+  }, ['target', 'sessionId', 'expectedWorkspace', 'expectedTurnId', 'operationId']),
+  bridgeTool('bridge_send', '按用户授权派单，默认忙时排队并回推。插队修改本轮目标时先查 bridge_status，turnControls 含 steer 时传 mode=steer 和 expectedTurnId=activeTurnId，不改变回推。每次用唯一 operationId，回执不明时先查记录，禁止换号重发。', {
     ...session, expectedWorkspace: { ...textField(4096), description: 'bridge_status 返回的目标工作区绝对路径' },
+    mode: { type: 'string', enum: ['queue', 'steer'] }, expectedTurnId: textField(200),
     prompt: textField(128000), operationId: { ...textField(128), pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$' },
     gitSummary: { type: 'boolean' }, autoReadOnFinish: { type: 'boolean', default: true }
   }, ['target', 'sessionId', 'expectedWorkspace', 'prompt', 'operationId'])
@@ -162,7 +168,7 @@ export function createPanelServer({ port = 17788, request = fetch, html, target 
       throw new Error('无效的面板操作');
     }
     if ((!owner.threadId || !threadId) && body !== undefined) throw new Error('未取得 Codex 线程 ID，面板只读');
-    if (body && ['/api/create', '/api/dispatch-queue', '/api/notify-main'].includes(route)) {
+    if (body && ['/api/create', '/api/dispatch-queue', '/api/turn-control', '/api/notify-main'].includes(route)) {
       if (body.desktopSource && (body.desktopSource.sessionId !== owner.threadId || body.desktopSource.target !== target)) {
         throw new Error('派单来源与当前 Codex 对话不一致');
       }
@@ -276,7 +282,24 @@ export function createPanelServer({ port = 17788, request = fetch, html, target 
             : { message: '无法读取派单队列，请检查指挥中心连接。' }, true);
         }
       }
+      if (tool.name === 'bridge_interrupt' || tool.name === 'bridge_send' && args.mode === 'steer') {
+        if (typeof threadId !== 'string' || !uuid.test(threadId)) return error(-32602, '无法核对当前 Codex 对话');
+        if (!args.expectedTurnId || args.gitSummary !== undefined || args.autoReadOnFinish !== undefined) {
+          return error(-32602, '请使用当前 activeTurnId，本轮操作不支持派单附加设置');
+        }
+        const { mode, ...input } = args;
+        const action = tool.name === 'bridge_interrupt' ? 'interrupt' : 'steer';
+        try {
+          const { status, data } = await dashboardRequest('/api/turn-control', {
+            ...input, action, desktopSource: { target, sessionId: threadId }
+          });
+          if (status === 200 && data?.result) return reply(data);
+          if ([400, 401, 403, 404, 409].includes(status)) return reply({ result: 'not_sent', reason: data?.error, operationId: args.operationId }, true);
+        } catch { /* 不能据此认定未执行。 */ }
+        return reply({ result: 'unknown', operationId: args.operationId, message: '请核对目标会话，不要换号重试。' }, true);
+      }
       if (tool.name === 'bridge_send') {
+        if (args.expectedTurnId !== undefined) return error(-32602, '仅插队发送可指定当前轮次');
         if (typeof threadId !== 'string' || !uuid.test(threadId)) return error(-32602, '无法核对当前 Codex 对话');
         return reply(await dispatch(args, threadId));
       }

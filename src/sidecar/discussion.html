@@ -552,6 +552,14 @@ mark { background: var(--soft); color: var(--blue); border-radius: 4px; padding:
         <small class="muted">仅影响新建的专用会话。AGY 可从侧栏「讨论室」查看，DSH 仅在指挥中心分组。置顶或接管的会话会保留。</small>
       </label>
       <label class="full">原始议题 <textarea name="topic" required maxlength="24000"></textarea></label>
+      <details class="full">
+        <summary>主持人前置任务（可选）</summary>
+        <label>仅主持人收到任务说明
+          <textarea name="preparationTask" maxlength="12000" placeholder="先核对哪些会话、文件或已有进展？可粘贴会话引用。"></textarea>
+        </label>
+        <label class="row"><input type="checkbox" name="reviewPreparation" checked>我确认报告后再开始第一轮</label>
+        <small>留空沿用原流程。取消勾选后，主持人完成调查即向全员分享报告。议题和附件仍然共享。</small>
+      </details>
     </div>
     <div class="recipient" id="create-recipient"></div>
     <div class="drop row" id="create-drop">
@@ -741,6 +749,12 @@ function chip(text, cls = 'chip') { return node('span', text, cls); }
 const deliveryLabels = { queued: '结论排队中', sent: '结论已送达', failed: '回传失败', unknown: '回执待核对' };
 function roomLabel(value) {
   if (value.approval) return '待审批';
+  if (value.state === 'running' && value.phase === 'preparing') {
+    return value.attention || value.members?.some(m => m.error) ? '前置任务待处理' : '主持人前置处理';
+  }
+  if (value.state === 'running' && value.phase === 'prepared') {
+    return (value.preparation?.review ?? value.reviewPreparation) === false ? '准备开始讨论' : '前置报告待确认';
+  }
   if (value.state === 'finished') {
     if (value.summaryError) return '纪要保存异常';
     return deliveryLabels[value.delivery?.status ?? value.delivery] || '已结束';
@@ -1220,6 +1234,24 @@ function renderMinutes(where, value) {
 }
 
 function phaseCard(value) {
+  if (['preparing', 'prepared'].includes(value.phase) && ['running', 'paused'].includes(value.state)) {
+    const card = node('section', undefined, 'phase-card');
+    const host = value.members.find(row => row.role === 'host');
+    const prepared = value.phase === 'prepared';
+    card.append(node('strong', prepared ? '主持人前置报告' : '主持人前置任务'),
+      node('p', value.preparation.task));
+    if (prepared) card.append(renderMarkdown(value.preparation.report));
+    else card.append(node('p', host.error ? readableError(host.error) : '主持人单独核对资料，其他成员等待中。', 'muted'));
+    if (value.state === 'running' && prepared && value.preparation.review) {
+      const approve = button('分享报告并开始第一轮', () => roomAction('confirm-preparation'));
+      approve.className = 'primary';
+      card.append(approve);
+    } else if (value.state === 'running' && host.error && !prepared) {
+      card.append(host.recallAvailable ? button('召回主持人', () => roomAction('recall', { memberId: host.id }))
+        : button('重试前置任务', () => roomAction('retry-preparation')));
+    }
+    return card;
+  }
   const checking = ['check', 'review', 'approve'].includes(value.phase);
   const background = ['pending', 'failed'].includes(value.backgroundStatus);
   if (!checking && !background && value.state !== 'closing') return null;
@@ -1230,12 +1262,13 @@ function phaseCard(value) {
   if (checking) {
     bar.append(node('small', value.members.filter(member => member.ready).length + ' / ' + value.members.length + ' 已就绪'),
       node('span', undefined, 'grow'));
-    const confirm = button('确认模型并开始第一轮', () => roomAction('confirm-ready'));
+    const confirm = button(value.preparation ? '确认模型并开始前置任务' : '确认模型并开始第一轮', () => roomAction('confirm-ready'));
     confirm.className = value.phase === 'approve' ? 'primary' : '';
     confirm.disabled = value.phase !== 'approve' || value.state !== 'running';
     bar.append(confirm);
   }
   card.append(bar);
+  if (checking && value.preparation) card.append(node('p', '主持人先处理 · ' + value.preparation.task));
   if (!checking) {
     card.append(node('p', background ? '主持人交接背景后，其他成员开始第一轮。' : '纪要生成后可从顶部打开。', 'muted'));
     return card;
@@ -1523,7 +1556,8 @@ function renderRoom(value, action) {
   stream.replaceChildren();
   details.replaceChildren();
   $('minutes-content').replaceChildren();
-  $('post').hidden = value?.state !== 'running';
+  const preparing = ['preparing', 'prepared'].includes(value?.phase);
+  $('post').hidden = value?.state !== 'running' || preparing;
   const pickerTitle = value?.title ?? '讨论室';
   $('room-picker').textContent = hostView ? '‹ ' + pickerTitle : pickerTitle + ' ▾';
   $('room-heading').textContent = value?.title ?? '选择讨论或新增讨论';
@@ -1537,10 +1571,10 @@ function renderRoom(value, action) {
   const state = value.state === 'running' && isReadiness ? '就绪确认中' : roomLabel(value);
   const progress = node('progress');
   progress.max = value.maxRounds;
-  progress.value = value.round;
+  progress.value = preparing ? 0 : value.round;
   progress.setAttribute('aria-label', '讨论轮次');
   const badge = chip('● ' + state, 'state-badge ' + (isReadiness ? 'warn' : value.state === 'running' && !value.waitingForInput ? 'ok' : 'info'));
-  toolbar.append(badge, progress, node('span', '第 ' + value.round + ' / ' + value.maxRounds + ' 轮'),
+  toolbar.append(badge, progress, node('span', preparing ? '第一轮尚未开始' : '第 ' + value.round + ' / ' + value.maxRounds + ' 轮'),
     node('span', '消息 ' + value.messages.length + ' / ' + value.maxMessages),
     node('span', value.members.length + ' 位成员', 'member-count'), ...viewControls(value));
   const minutes = button('纪要', () => $('minutes-drawer').showModal());
@@ -1556,8 +1590,8 @@ function renderRoom(value, action) {
       toggle.setAttribute('aria-label', toggle.title);
       controls.append(toggle);
     }
-    menu.replaceChildren(button('讨论设置', () => { menu.hidePopover(); openSettings(value); }),
-      button('结束讨论', () => { menu.hidePopover(); void roomAction('finish'); }));
+    if (!preparing) menu.append(button('讨论设置', () => { menu.hidePopover(); openSettings(value); }));
+    menu.append(button('结束讨论', () => { menu.hidePopover(); void roomAction('finish'); }));
   }
   if (value.state === 'finished') menu.append(button('发起续会', () => { menu.hidePopover(); void openCreate(null, value); }));
   menu.append(button(value.hidden ? '取消隐藏' : '隐藏讨论室', async () => {
@@ -1576,6 +1610,11 @@ function renderRoom(value, action) {
       attachments: [...topic.references, ...(value.attachments ?? [])] });
     first.id = 'discussion-topic';
     stream.append(first);
+    if (value.preparation?.shared) {
+      const details = node('details', undefined, 'phase-card');
+      details.append(node('summary', '主持人前置报告'), renderMarkdown(value.preparation.report));
+      stream.append(details);
+    }
   }
   const phase = phaseCard(value);
   if (phase) stream.append(phase);
@@ -2260,6 +2299,7 @@ async function openCreate(prefill, prior) {
     await refreshTargets();
     if (!localDiscussionTargets.length) throw new Error('没有已配置的本机讨论端');
     $('create').reset();
+    $('create').elements.preparationTask.closest('details').open = false;
     createFiles.clear();
     $('members-form').replaceChildren();
     hostPickers.clear();
@@ -2307,7 +2347,9 @@ $('create').addEventListener('submit', async event => {
   try {
     const members = readMembers($('members-form'));
     const form = new FormData(event.currentTarget);
+    const preparationTask = form.get('preparationTask')?.trim();
     const { room: created } = await discuss({ action: 'create', requestId: createId, sessionMode: form.get('sessionMode'), title: form.get('title'),
+      ...(preparationTask && { preparationTask, reviewPreparation: form.has('reviewPreparation') }),
       topic: form.get('topic'), conclusionDirectory: form.get('conclusionDirectory'), maxRounds: Number(form.get('maxRounds')),
       maxMessages: Number(form.get('maxMessages')), members, recipient: createRecipient.read(members), continuedFrom: continuationId,
       attachments: await createFiles.value() });

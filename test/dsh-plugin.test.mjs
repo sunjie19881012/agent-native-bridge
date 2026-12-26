@@ -83,6 +83,22 @@ function fixture(target = '101-dsh') {
 }
 
 for (const target of ['win-dsh', '101-dsh']) {
+  test(target + ' 预检后换轮，原生插件拒绝将旧指令插入新一轮', async () => {
+    const { adapter, original, send, calls } = fixture(target);
+    original.status = 'running';
+    original.session.events.push({ seq: 1, type: 'turn/start', data: { turn: 1 } });
+    const { activeTurnId } = await adapter.status(original.id);
+    const invoke = adapter.call.bind(adapter);
+    adapter.call = async (action, input) => {
+      if (action === 'send') original.session.events.push({ seq: 2, type: 'turn/start', data: { turn: 2 } });
+      return invoke(action, input);
+    };
+    const ack = await adapter.send({ ...send, mode: 'steer', expectedTurnId: activeTurnId });
+    assert.equal(ack.reason, 'target_execution_changed');
+    assert.deepEqual(calls, []);
+    assert.deepEqual(original.inbox, { nextTurn: [], nextStep: [] });
+  });
+
   test(target + ' 长回复按原文续读，新增消息不干扰历史分页', async () => {
     const { adapter, original, send } = fixture(target);
     await adapter.send(send);
@@ -141,7 +157,10 @@ for (const target of ['win-dsh', '101-dsh']) {
     original.session.events.push({ seq: 6, type: 'turn/start', data: { turn: 2 } });
     assert.equal((await adapter.send({ ...send, operationId: 'queue-test' })).reason, 'queue_waiting_for_idle');
     assert.equal(original.inbox.nextTurn.length, 0);
-    const steer = { ...send, mode: 'steer', operationId: 'steer-test' };
+    const status = await adapter.status(original.id);
+    assert.deepEqual(status.turnControls, ['steer', 'interrupt']);
+    const steer = { ...send, mode: 'steer', operationId: 'steer-test', expectedTurnId: status.activeTurnId };
+    assert.equal((await adapter.send({ ...steer, expectedTurnId: 'old' })).reason, 'target_execution_changed');
     assert.equal((await adapter.send(steer)).result, 'accepted');
     assert.equal((await adapter.send(steer)).result, 'accepted');
     assert.equal(original.inbox.nextStep.length, 1);

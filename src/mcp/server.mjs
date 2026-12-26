@@ -8,6 +8,7 @@ import { startRemoteWatcher } from '../adapters/remote-watcher.mjs';
 import { readConfig } from '../shared/config.mjs';
 import { thinkingLevels, supportsThinking } from '../shared/creation.mjs';
 import { BridgeError, errorDetails } from '../shared/errors.mjs';
+import { createTurnControl, turnControls } from '../shared/turn-control.mjs';
 import { cachedCatalog, postSidecar, readLocalJson } from '../shared/bridge-cache.mjs';
 import { latestQuota } from '../sidecar/snapshot.mjs';
 import { antigravityTarget, cageTargets, optionalTargets, toolTargets } from '../shared/targets.mjs';
@@ -44,6 +45,8 @@ function defineTools(targetNames, autoWake, cageOriginStdin, hostId) {
     ...(cageOriginStdin ? [
       toolDefinition('bridge_discussion_create', '新建讨论室。membersJson 是成员数组，每项含 name、target、role、workspacePath，新会话可选 model、thinking。role 为 host、lead 或 participant。默认给主持人也开独立会话，收尾后自动将结论送回当前发起会话。仅在明确要求沿用现有主持会话时传 existingSessionId，沿用其模型与思考强度。传 self 时使用当前已认证的 Cage 会话主持，不重复回传。', {
         title: text(120), topic: text(24_000), membersJson: text(64_000), requestId: text(120),
+        preparationTask: { ...text(12_000), description: '可选，模型确认后先由主持人单独核对资料，完成后将报告分享给全员。' },
+        reviewPreparation: { type: 'boolean', description: '有前置任务时默认等老板确认报告后再开始第一轮。传 false 自动分享。' },
         sessionMode: { type: 'string', enum: ['grouped', 'hidden'], description: '默认 grouped，讨论期间分组显示。hidden 全程隐藏专用会话，DSH 原生列表除外。' },
         maxRounds: number(40, 6), maxMessages: number(300, 60)
       }, ['title', 'topic', 'membersJson', 'requestId'], false),
@@ -63,6 +66,7 @@ function defineTools(targetNames, autoWake, cageOriginStdin, hostId) {
       gitSummary: { type: 'boolean', description: '追加派单时附上目标仓库的 Git 摘要，默认开启。' },
       reviewTarget: target, reviewSessionId: sessionId, reviewWorkspace: text(4096),
       mode: { type: 'string', enum: ['queue', 'steer'], default: 'queue' },
+      expectedTurnId: { ...text(200), description: '仅插队时必填。先查 bridge_status，turnControls 含 steer 时传 activeTurnId。' },
       operationId: { ...text(128), pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$' },
       ...(autoWake && { notifyOnFinish: { type: 'boolean' } }),
       ...((autoWake || cageOriginStdin) && { autoReadOnFinish: { type: 'boolean', description: cageOriginStdin
@@ -138,6 +142,7 @@ export function createToolInvoker(adapters, {
   } : undefined
 } = {}) {
   const recentSends = new Map();
+  const controlTurn = createTurnControl({ adapters });
   const load = () => Promise.resolve().then(loadState).catch(() => null);
   const notify = body => {
     if (autoWake) {
@@ -206,6 +211,16 @@ export function createToolInvoker(adapters, {
     const dispatchStartedAt = dispatchClock();
     const operationId = args.operationId ?? randomUUID();
     const mode = args.mode ?? 'queue';
+    if (mode === 'steer') {
+      if (!args.expectedTurnId || ['thinking', 'model', 'gitSummary', 'autoReadOnFinish', 'notifyOnFinish',
+        'reviewTarget', 'reviewSessionId', 'reviewWorkspace'].some(key => args[key] !== undefined)) {
+        return { result: 'not_sent', reason: 'invalid_turn_control' };
+      }
+      if (cageOrigin !== undefined && (!hasCageOrigin || !await originRequest('/api/origin-dispatch',
+        { target: args.target, action: 'check', proof: cageOrigin }))) return originUnavailable;
+      return controlTurn({ ...args, operationId, action: 'steer' }, host.conversationId);
+    }
+    if (args.expectedTurnId !== undefined) return { result: 'not_sent', reason: 'invalid_turn_control' };
     if (mode === 'queue' && queueDispatch) {
       const queued = await queueDispatch({ ...args, ...host, operationId, dispatchStartedAt,
         fromCage: cageOrigin !== undefined, ...(hasCageOrigin && { proof: cageOrigin }) });
@@ -357,6 +372,7 @@ export function createToolInvoker(adapters, {
           activeTurnId: null, activeFlags: [], title: null, workspacePath: null, updatedAt: null, error: errorDetails(error)
         };
       }
+      if (status.state === 'active') status = { ...status, turnControls: turnControls(args.target, adapter, status) };
       const rateLimits = latestQuota(await load(), args.target, clock());
       return rateLimits ? { ...status, rateLimits } : status;
     }

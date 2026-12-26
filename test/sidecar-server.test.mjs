@@ -140,6 +140,49 @@ async function fixture(t, saved = {}, configuredDsh, {
   };
 }
 
+test('本轮操作核验会话、工作区、轮次和来源，重启不重发，不写队列与绑定', async t => {
+  const calls = [];
+  const row = { target, sessionId: id, state: 'active', workspacePath: '/mock', activeTurnId: lastTurn };
+  const options = { mode: 'standalone', adapterMethods: {
+    'win-codex': { send: assert.fail, status: async sessionId => ({ sessionId, target: 'win-codex', state: 'active', workspacePath: 'E:/test' }) },
+    [target]: {
+      openDaemon: assert.fail, status: async () => row,
+      send: async input => { calls.push(input); return { result: 'accepted', effectiveDelivery: 'steer', turnId: lastTurn }; },
+      interrupt: async input => { calls.push(input); throw new Error('response lost'); }
+    }
+  } };
+  const f = await fixture(t, {}, undefined, options);
+  const body = { action: 'steer', target, sessionId: id, expectedWorkspace: '/mock', expectedTurnId: lastTurn,
+    operationId: 'steer-1', prompt: '敏感补充', desktopSource: { target: 'win-codex', sessionId: randomUUID() } };
+  const send = async (patch, client = f) => client.request('POST', '/api/turn-control', { ...body, ...patch });
+  assert.equal((await send({ desktopSource: { target, sessionId: id } })).status, 409);
+  assert.equal((await send({ expectedTurnId: '' })).status, 400);
+  assert.equal((await send({ model: 'test' })).status, 400);
+  assert.equal((await send({ expectedWorkspace: '/other' })).body.reason, 'session_identity_mismatch');
+  assert.equal((await send({ expectedTurnId: 'stale' })).body.reason, 'target_execution_changed');
+  row.state = 'waiting_approval';
+  assert.equal((await send({})).body.reason, 'approval_pending');
+  row.state = 'active';
+  assert.equal((await f.request('POST', '/api/dispatch-queue', { ...body, mode: 'steer' })).status, 400);
+  assert.equal(calls.length, 0);
+  assert.equal((await send({})).body.result, 'accepted');
+  assert.equal((await send({})).body.result, 'accepted');
+  assert.equal((await send({ prompt: '不同内容' })).body.reason, 'operation_conflict');
+  const stop = { action: 'interrupt', prompt: undefined, operationId: 'stop-1' };
+  assert.equal((await send(stop)).body.result, 'unknown');
+  assert.equal((await send(stop)).body.result, 'unknown');
+  assert.equal(JSON.stringify(f.files.get('turn-controls.json')).includes(body.prompt), false);
+  const resumed = await fixture(t, { 'turn-controls.json': f.files.get('turn-controls.json') }, undefined, options);
+  assert.equal((await send({}, resumed)).body.result, 'accepted');
+  assert.equal((await send(stop, resumed)).body.result, 'unknown');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].mode, 'steer');
+  assert.ok(calls.every(call => call.expectedTurnId === lastTurn));
+  const view = (await f.request('GET', '/api/state')).body;
+  assert.deepEqual(view.dispatchQueue, []);
+  assert.equal(view.prefs.sessions[autoReadKey]?.mainSession, undefined);
+});
+
 test('Codex 无需打开面板即可查询、分页和派单，回执只绑定原线程', async t => {
   const threadId = randomUUID();
   const row = { target, sessionId: id, workspacePath: '/mock', state: 'idle', title: '测试' };
@@ -3855,6 +3898,39 @@ test('MCP 的 ACP 创建入口保留显式模型与强度，不向其他端传�
   assert.equal(calls[0].thinking, 'high');
   assert.equal((await f.request('POST', '/api/acp', { ...create, thinking: 'off' }, headers)).status, 400);
   assert.equal(calls.length, 1);
+});
+
+test('看板详情仅向运行中的会话提供可用操作，中断需二次确认，插队固定打开时的轮次', async () => {
+  for (const action of ['steer', 'interrupt']) {
+    const row = { ...panelRow('win-dsh', 'demo'), state: 'active', activeTurnId: 'turn-a', turnControls: [action] };
+    const snapshot = { prefs: { sessions: {} }, targets: { [row.target]: panelTarget([row]) } };
+    const sent = [];
+    const f = await panelFixture(snapshot, '', { grouped: false, dashboardToken: 'test', summary: { messages: [] },
+      requestOverride(route, options) {
+        if (route === '/api/turn-control') {
+          sent.push(JSON.parse(options.body));
+          return Response.json({ result: 'accepted', turnId: 'turn-a' });
+        }
+      } });
+    f.get('targets').children[0].events.click();
+    const stop = action === 'interrupt';
+    assert.equal(readerButton(f, stop ? '插队发送' : '中断本轮'), undefined);
+    readerButton(f, stop ? '中断本轮' : '插队发送').events.click();
+    const dialog = f.get('direct-message');
+    const nodes = descendants(dialog);
+    assert.ok(!nodes.some(n => n.tag === 'select'));
+    const prompt = nodes.find(n => n.tag === 'textarea');
+    if (stop) assert.equal(prompt, undefined);
+    else prompt.value = '修改目标';
+    row.activeTurnId = 'turn-b';
+    assert.equal(sent.length, 0);
+    await nodes.find(n => n.textContent === (stop ? '确认中断' : '插队发送') && n.tag === 'button').events.click();
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].action, action);
+    assert.equal(sent[0].expectedTurnId, 'turn-a');
+    assert.equal(sent[0].prompt, stop ? undefined : '修改目标');
+    assert.equal(dialog.open, false);
+  }
 });
 
 test('直接发消息仅传递用户选择的覆盖值，切模型联动强度且不继承旧档位', async () => {

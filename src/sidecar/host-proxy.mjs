@@ -10,7 +10,7 @@ import { findSidecar, runtimeName, runtimeUrl } from './runtime.mjs';
 export const desktopMessageLimit = 12_000;
 const reads = new Set(['/api/state', '/api/summary', '/api/projects']);
 const writes = new Set(['/api/refresh', '/api/prefs', '/api/create', '/api/agy-cli', '/api/answer',
-  '/api/dispatch-queue', '/api/dispatch-queue/edit', '/api/review-triage', '/api/discussions', '/api/cage-quota/reset']);
+  '/api/dispatch-queue', '/api/dispatch-queue/edit', '/api/turn-control', '/api/review-triage', '/api/discussions', '/api/cage-quota/reset']);
 const hostHeaders = ['content-type', 'x-agy-conversation-id', 'x-agy-project-id', 'x-agy-background-poll', 'x-agy-draft-batch'];
 
 // Serve the shared UI only. The standalone process owns all state and workers.

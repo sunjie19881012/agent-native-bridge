@@ -255,7 +255,8 @@ test('101 排队等待空闲，steer 绑定原生轮次，中断仅接受匹配�
   assert.equal((await f.adapter.send(input)).reason, 'queue_waiting_for_idle');
   assert.equal((await f.adapter.interrupt({ sessionId, expectedWorkspace: workspace, expectedTurnId: 'stale' })).reason, 'target_execution_changed');
   assert.deepEqual(f.writes(), []);
-  const steer = await f.adapter.send({ ...input, mode: 'steer' });
+  assert.equal((await f.adapter.send({ ...input, mode: 'steer', expectedTurnId: 'old' })).reason, 'target_execution_changed');
+  const steer = await f.adapter.send({ ...input, mode: 'steer', expectedTurnId: turnId });
   assert.equal(steer.result, 'accepted');
   assert.equal(steer.turnId, turnId);
   await f.windows.at(-1).closed;

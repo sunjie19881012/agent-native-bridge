@@ -190,13 +190,16 @@ export class RemoteCodex {
     });
   }
 
-  async send({ sessionId, expectedWorkspace, prompt, operationId, mode, thinking, model }) {
+  async send({ sessionId, expectedWorkspace, prompt, operationId, mode, thinking, model, expectedTurnId: pinnedTurnId }) {
     if (this.desktop) return this.desktop.send({ sessionId, expectedWorkspace, prompt, operationId, mode, thinking, model });
     if (!await codexChoiceAllowed(this, model, thinking)) return notSent('model_unsupported');
     try {
       return await this.withDaemon(async client => {
         const workspace = expectedWorkspace ?? null;
         let observed = await this.inspect(client, sessionId, workspace);
+        if (mode === 'steer' && (!pinnedTurnId || observed.status.state !== 'active' || observed.status.activeTurnId !== pinnedTurnId)) {
+          return notSent('target_execution_changed');
+        }
         let blocked = sendBlocked(observed.status, mode);
         if (blocked) return blocked;
         if (observed.status.state === 'idle' && (observed.thread.status?.type === 'notLoaded' || observed.status.latestTurn)) {

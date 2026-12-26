@@ -278,10 +278,13 @@ test('Windows 管道使用长度帧派发一次并要求原生会话回执', asy
   f.setTurns([{ id: turnId, status: 'inProgress' }]);
   assert.equal((await f.adapter.send(input)).reason, 'queue_waiting_for_idle');
   assert.equal((await f.adapter.interrupt({ sessionId, expectedWorkspace: workspace, expectedTurnId: turnId })).reason, 'delivery_mode_unsupported');
+  assert.equal((await f.adapter.send({ ...input, mode: 'steer', expectedTurnId: turnId })).reason, 'delivery_mode_unsupported');
+  f.setThread({ status: { type: 'idle' } });
+  f.setTurns([{ id: turnId, status: 'completed' }]);
   f.setSendReply({ threadId: 'wrong-id' });
-  assert.equal((await f.adapter.send({ ...input, mode: 'steer' })).code, 'UNKNOWN_OUTCOME');
+  assert.equal((await f.adapter.send(input)).code, 'UNKNOWN_OUTCOME');
   f.setSendReply('disconnect');
-  assert.equal((await f.adapter.send({ ...input, mode: 'steer' })).result, 'unknown');
+  assert.equal((await f.adapter.send(input)).result, 'unknown');
   writes = f.calls.filter(call => call.params.tool === 'send_message_to_thread');
   assert.equal(writes.length, 3);
   assert.ok(f.calls.every(call => !['interrupt', 'create_thread'].includes(call.params.tool)));
