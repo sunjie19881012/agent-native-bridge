@@ -329,7 +329,7 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     member.lostJob = null;
     if (room.completedOperations?.includes(job.operationId)) return;
     (room.completedOperations ??= []).push(job.operationId);
-    if (room.sessionMode === 'grouped' || member.sectionId) member.discussionTurnId = job.turnId;
+    if (room.sessionMode === 'grouped' || member.sectionId || member.target === 'cage-claude') member.discussionTurnId = job.turnId;
     if (job.kind === 'ready') {
       let report = {};
       try { report = JSON.parse(/^\s*READY\s+(\{[^\r\n]+\})\s*$/i.exec(text)?.[1]); } catch { /* Report the available native metadata. */ }
@@ -745,6 +745,14 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         const runtime = turn === latest?.id ? session.runtime : undefined;
         const reported = cage && job.kind === 'ready' && /^\s*READY\b/i.test(answer) && answers.at(-1)?.runtime;
         storeTurn(room, member, job, answer, reported ? { ...runtime, ...reported } : runtime);
+        if (cage && job.replacing && !member.lostJob) {
+          // 新会话已回话并落盘，才尝试释放被替换的专用终端。
+          await persist();
+          for (const prior of room.replacedSessions ?? []) {
+            if (prior.memberId === member.id && prior.sessionId !== member.sessionId) await archiveMember(room, prior);
+          }
+          return;
+        }
       } else if (job.stage === 'recover' && job.verifyOnly) {
         fail(member, member.error ?? '原会话已变化，未重发，请先核对', job);
       } else if (job.stage === 'recover') {
@@ -934,6 +942,19 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     }));
   }
 
+  async function archiveMember(room, member) {
+    const adapter = adapters[member.target];
+    const cage = member.target === 'cage-claude' && ['cage-hidden', 'cage-grouped'].includes(member.sidebar);
+    if ((!member.sectionId && !cage) || !member.discussionTurnId || member.error || member.lostJob
+        || member.status === 'waiting_approval' || member.job || !adapter?.archiveDiscussion || !dedicated(room, member)) return;
+    const archived = await adapter.archiveDiscussion({
+      sessionId: member.sessionId, workspacePath: member.workspacePath,
+      sectionId: member.sectionId, turnId: member.discussionTurnId
+    }, () => dedicated(room, member)).catch(() => false);
+    if (member.sidebar !== 'cage-visible') member.sidebar = archived ? 'archived' : 'kept';
+    await persist();
+  }
+
   async function finish(room) {
     const where = room.conclusionDirectory;
     const filename = path.join(where, '讨论纪要-' + room.id + '.md');
@@ -950,19 +971,8 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
     if (room.recipient && sendSummary) queueSummary(room);
     touch(room);
     await persist();
-    // 先保存纪要再整理侧栏。只归档本次已分组、最后一轮仍属于本房间的空闲会话。
-    for (const member of room.members) {
-      const adapter = adapters[member.target];
-      if ((!member.sectionId && member.sidebar !== 'cage-grouped') || !member.discussionTurnId
-          || member.error || member.lostJob || member.status === 'waiting_approval'
-          || member.job || !adapter?.archiveDiscussion || !dedicated(room, member)) continue;
-      const archived = await adapter.archiveDiscussion({
-        sessionId: member.sessionId, workspacePath: member.workspacePath,
-        sectionId: member.sectionId, turnId: member.discussionTurnId
-      }, () => dedicated(room, member)).catch(() => false);
-      if (member.sidebar !== 'cage-visible') member.sidebar = archived ? 'archived' : 'kept';
-      await persist();
-    }
+    // 先保存纪要，再核对专用会话。旧版未记录最后一轮的会话保留原状。
+    for (const member of [...room.members, ...(room.replacedSessions ?? [])]) await archiveMember(room, member);
   }
 
   function releaseBackground(room) {
@@ -1261,7 +1271,13 @@ export function createDiscussions({ previous, save, directory, config = {}, adap
         // but do not reuse the operation sent to the previous session.
         if (member.sessionId && !member.existing) {
           const { target, sessionId, workspacePath } = member;
-          (room.replacedSessions ??= []).push({ target, sessionId, workspacePath });
+          const prior = { target, sessionId, workspacePath };
+          if (target === 'cage-claude' && !member.takenOver && !job.nativeApproval) {
+            prior.memberId = member.id;
+            prior.sidebar = member.sidebar;
+            prior.discussionTurnId = job.turnId ?? member.discussionTurnId;
+          }
+          (room.replacedSessions ??= []).push(prior);
         }
         if (member.background) adapter.backgroundDiscussion?.release(member.sessionId);
         delete member.background;

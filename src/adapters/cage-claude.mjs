@@ -115,6 +115,9 @@ function publicResponseError(code, method, native, processError) {
   if (processError?.code === 'ENOENT' || native?.http_status === 503) return new BridgeError(...responses.service_unavailable);
   // The two normal send races are explicit pre-admission rejections.
   if (code === 'state_conflict') {
+    if (/最多保留\s*\d+\s*个终端|Cage 终端已达上限/.test(native.message ?? '')) {
+      return new BridgeError('CAGE_TERMINAL_LIMIT', 'Cage 终端已达上限，请先关闭不用的会话。');
+    }
     if (/尚未确认(?:手动)?审批模式或通道未就绪/.test(native.message ?? '')) {
       return new BridgeError('CAGE_NOT_READY', 'Cage 桥接通道尚未就绪。');
     }
@@ -575,7 +578,7 @@ export class CageClaude {
     await this.checkSwitch();
     const state = await this.detail(sessionId, workspacePath);
     const last = state.turns?.at(-1);
-    if (!state.discussion || !state.discussion_title || state.discussion_visible || state.pinned || state.custom_title
+    if (!state.discussion || state.discussion_visible || state.pinned || state.custom_title || state.tasks?.count || state.running_tasks
         || state.active || last?.id !== turnId || last.status !== 'completed' || last.approval || !stillDedicated()) return false;
     const view = this.verify(await this.request('POST', sessionPath(sessionId) + '/archive-discussion',
       { turn_id: turnId }, workspacePath), sessionId, workspacePath);
@@ -691,6 +694,8 @@ export class CageClaude {
       view = this.verify(await createSession(), id, workspacePath);
     } catch (error) {
       if (['CAGE_LOCKED', 'CAGE_FORBIDDEN', 'CAGE_AUTH_FAILED', 'CAGE_KILL_SWITCH_ACTIVE', 'CAGE_KILL_SWITCH_UNAVAILABLE'].includes(error.code)) throw error;
+      // 旧版 Cage 可能已保存会话，沿用同一创建编号补建终端。
+      if (error.code === 'CAGE_TERMINAL_LIMIT') return { ...unknown(operationId, id), reason: 'cage_terminal_limit' };
       if (isDiscussion) {
         if (error.code === 'CAGE_CREATE_FORMAT') return notSent('cage_discussion_unsupported', error.code);
         if (error.code === 'CAGE_CREATE_INPUT') return notSent('cage_creation_rejected', error.code);
@@ -725,6 +730,7 @@ export class CageClaude {
       const delivery = await this.send({ sessionId: id, expectedWorkspace: workspacePath, prompt, operationId }, { isDiscussion });
       return { ...result, promptDelivery: delivery };
     } catch (error) {
+      if (isDiscussion && error.code === 'CAGE_TERMINAL_LIMIT') return { ...unknown(operationId, id), reason: 'cage_terminal_limit' };
       return { ...result, promptDelivery: notSent('cage_preflight_failed', errorDetails(error).code) };
     }
   }

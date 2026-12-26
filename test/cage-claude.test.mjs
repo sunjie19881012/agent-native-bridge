@@ -290,12 +290,15 @@ test('Cage 归组后只在最后一轮仍属本次讨论时收起，会话已接
   assert.equal(created.sidebar, 'cage-grouped');
   const archive = () => cage.archiveDiscussion({ ...created, turnId: turn }, () => true);
   for (state of [{ active: true }, { pinned: true }, { discussion_visible: true }, { custom_title: '接手' },
+    { tasks: { count: 1 } }, { running_tasks: 1 }, { discussion: false },
     { turns: [{ id: other, status: 'completed' }] }, { turns: [{ id: turn, status: 'completed', approval: {} }] }]) {
     assert.equal(await archive(), false);
   }
   state = {};
   assert.equal(await archive(), true);
-  assert.equal(f.calls.filter(call => call.route.endsWith('/archive-discussion')).length, 1);
+  state = { discussion_title: '' };
+  assert.equal(await archive(), true);
+  assert.equal(f.calls.filter(call => call.route.endsWith('/archive-discussion')).length, 2);
 });
 
 const formatRefusal = () => refusal('request_rejected', 400,
@@ -346,6 +349,9 @@ test('Cage 旧格式回执缺少讨论标记时保留会话编号，不发送就
 
 test('Cage 创建遇到参数错误、超时、服务异常、未知回执或权限不足均不降级重发', async t => {
   for (const [reply, expected, reason] of [
+    [refusal('state_conflict', 409, '最多保留 12 个终端，请先关闭不用的会话'), 'unknown', 'cage_terminal_limit'],
+    [refusal('state_conflict', 409, 'Cage 终端已达上限（24/24）'), 'unknown', 'cage_terminal_limit'],
+    [refusal('state_conflict', 409, '其他冲突'), 'unknown', 'creation_receipt_unavailable'],
     [refusal('request_rejected', 400, 'Claude 模型或思考强度无效'), 'not_sent', 'cage_creation_rejected'],
     [{ error: { killed: true } }, 'unknown', 'cage_creation_timeout'],
     [refusal('service_busy', 503), 'unknown', 'cage_creation_unavailable'],

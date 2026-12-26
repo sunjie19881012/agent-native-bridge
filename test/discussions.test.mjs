@@ -426,12 +426,12 @@ test('新讨论默认分组，Cage 收到分组标题，隐藏模式不加入分
 });
 
 test('Cage 讨论收尾只收起本房间专用会话，接管后留在日常列表', async () => {
-  for (const takeOver of [true, false]) {
+  for (const [mode, takeOver] of [['grouped', true], ['grouped', false], ['hidden', false]]) {
     const { room, adapters, options } = discussionAtRound(3);
-    room.sessionMode = 'grouped';
+    room.sessionMode = mode;
     room.conclusionDirectory = await mkdtemp(path.join(tmpdir(), 'e8-cage-'));
     const host = room.members[0];
-    host.sidebar = 'cage-grouped';
+    host.sidebar = 'cage-' + mode;
     host.discussionTurnId = 'summary-turn';
     const archived = [];
     adapters['cage-claude'].showDiscussion = async () => true;
@@ -450,6 +450,63 @@ test('Cage 讨论收尾只收起本房间专用会话，接管后留在日常列
     if (!takeOver) await show();
     assert.equal(host.sidebar, 'cage-visible');
     assert.equal(discussionSessionIndex([room]).has('cage-claude:' + host.sessionId), false);
+    await engine.close();
+  }
+});
+
+test('Cage 名额已满后补建复用首次创建编号，不收起同一会话', async () => {
+  const native = fixture();
+  const cage = native.adapters['cage-claude'];
+  const attempts = [];
+  const archived = [];
+  cage.createDiscussion = async input => {
+    attempts.push(input.operationId);
+    if (attempts.length === 1) return { result: 'unknown', reason: 'cage_terminal_limit' };
+    return { ...await cage.create(input), sidebar: 'cage-grouped' };
+  };
+  cage.archiveDiscussion = async args => { archived.push(args); return true; };
+  let saved;
+  const engine = createDiscussions({ adapters: native.adapters, directory: tmpdir(), save: async data => { saved = data; } });
+  const { room } = await engine.action(initial);
+  await engine.tick();
+  const host = saved.rooms[0].members[0];
+  assert.equal(host.error, 'cage_terminal_limit');
+  await engine.action({ action: 'recall', roomId: room.id, memberId: host.id });
+  await engine.tick();
+  native.finish('cage-claude', readyAnswer);
+  await engine.tick();
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[0], attempts[1]);
+  assert.equal(saved.rooms[0].members[0].status, 'ready');
+  assert.equal(saved.rooms[0].replacedSessions, undefined);
+  assert.deepEqual(archived, []);
+  await engine.close();
+});
+
+test('Cage 换新会话等回复后才收起旧专用终端，保留接管和无轮次证据的会话', async () => {
+  for (const takenOver of [true, false]) {
+    const { room, adapters, engine, finish } = discussionAtRound(3);
+    room.sessionMode = 'hidden';
+    const host = room.members[0];
+    Object.assign(host, { sessionId: 'old-cage', status: 'unanswered', sidebar: 'cage-hidden', takenOver,
+      lostJob: { kind: 'followup', role: 'host', round: 3, through: 9, stage: 'observe',
+        turnId: 'old-turn', operationId: 'old-operation', prompt: '原问题' } });
+    room.replacedSessions = [{ memberId: host.id, sessionId: 'legacy', target: host.target, workspacePath: shared }];
+    const archived = [];
+    const cage = adapters['cage-claude'];
+    cage.createDiscussion = async input => ({ ...await cage.create(input), sidebar: 'cage-hidden' });
+    cage.archiveDiscussion = async (args, verify) => {
+      archived.push([args.sessionId, args.turnId, verify()]);
+      return true;
+    };
+    await engine.action({ action: 'reinvite', roomId: room.id, memberId: host.id });
+    await engine.tick();
+    assert.deepEqual(archived, []);
+    finish('cage-claude', '已接手');
+    await engine.tick();
+    assert.equal(host.sessionId, 'cage-claude-room');
+    assert.ok(host.discussionTurnId);
+    assert.deepEqual(archived, takenOver ? [] : [['old-cage', 'old-turn', true]]);
     await engine.close();
   }
 });
