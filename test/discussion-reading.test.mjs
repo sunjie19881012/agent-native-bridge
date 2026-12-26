@@ -79,6 +79,25 @@ test('按发言人统计，忽略就绪、背景和召回通知，迟到的回�
   assert.deepEqual(room, before);
 });
 
+test('定向轮次只计算被点名者，后续公开讨论仍按全员统计', () => {
+  const room = {
+    members: [{ id: 'a' }, { id: 'b' }, { id: 'c' }],
+    phase: 'discussion', round: 12, directedRounds: { 12: ['a'] },
+    messages: [{ author: 'owner', round: 11, to: ['a'] }]
+  };
+  const current = participation(room).rounds.at(-1);
+  assert.equal(current.knownRoster, true);
+  assert.deepEqual(current.roster.map(member => member.id), ['a']);
+  assert.equal(current.speakers.size, 0);
+  room.messages.push({ author: 'a', round: 12 });
+  room.round = 13;
+  const { rounds, stats } = participation(room);
+  assert.equal(rounds[1].speakers.size, 1);
+  assert.equal(rounds[1].roster.length, 1);
+  assert.equal(rounds[2].roster.length, 3);
+  assert.equal(stats.get('b').count, 0);
+});
+
 test('精简只自动展开当前轮，手动选择优先，完整和成员筛选可查全部历史', () => {
   const view = readingDefaults();
   for (const current of [1, 6, 20, 40]) {

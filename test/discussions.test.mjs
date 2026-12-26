@@ -765,6 +765,139 @@ test('进度只跟踪本次任务，区分未更新和采样中断，不写入�
   await engine.close();
 });
 
+test('老板在末行只点名主持人，两位主力旁听，主持人中途发言和最终回复都不能再叫人', async () => {
+  const { room, engine, calls, finish, options } = discussionAtRound(11, [
+    { ...members[1], role: 'host' }, { target: 'win-antigravity', name: '吉米尼', role: 'lead', workspacePath: local },
+    { ...members[0], role: 'lead' }
+  ]);
+  const [host, gemini, claude] = room.members;
+  const roomId = room.id;
+  room.sequence = 37;
+  room.eventSequence = 35;
+  const message = 'session-fixture\n\n请用新会话验证，避免记忆污染\n@约翰';
+  await engine.action({ action: 'post', roomId, message });
+  await engine.tick();
+  assert.deepEqual(calls.map(call => call.target), [host.target]);
+  assert.ok(calls[0].prompt.includes(message));
+  assert.deepEqual(host.job.mentions, [38]);
+  const view = (await engine.action({ action: 'read', roomId })).room;
+  assert.deepEqual(view.directedRounds[12], [host.id]);
+  assert.deepEqual(view.members.map(m => m.status), ['thinking', 'listening', 'listening']);
+  assert.equal(gemini.seen, 9);
+  assert.equal(claude.seen, 9);
+  const restored = createDiscussions({ ...options, previous: structuredClone({ rooms: [room] }) });
+  await restored.action({ action: 'post', roomId, message: '提及 @克小姐 的意见' }, host);
+  await restored.tick();
+  finish(host.target, '@All 已核实，谢谢 @吉米尼');
+  await restored.tick();
+  await restored.tick();
+  assert.equal(calls.length, 1);
+  const done = (await restored.action({ action: 'read', roomId })).room;
+  assert.equal(done.waitingForInput, true);
+  assert.equal(done.round, 12);
+  assert.deepEqual(done.messages.map(row => row.to), [[host.id], [], []]);
+  assert.match(done.messages.at(-1).content, /谢谢 @吉米尼/);
+  await restored.action({ action: 'post', roomId, message: '大家继续讨论' });
+  await restored.tick();
+  assert.deepEqual(calls.slice(1).map(call => call.target), room.members.map(m => m.target));
+  assert.ok(calls.slice(2).every(call => call.prompt.includes('大家继续讨论') && !call.prompt.includes('session-fixture')));
+  await restored.close();
+});
+
+test('老板只点名部分成员，回复中的点名、无补充和消息累计均不唤醒主持人', async () => {
+  const { room, engine, calls, finish } = discussionAtRound(6);
+  const [host, lead, participant] = room.members;
+  const post = message => engine.action({ action: 'post', roomId: room.id, message });
+  await post('请先各自看一下');
+  await post('@约翰 ＠小深 请核对');
+  await engine.tick();
+  assert.deepEqual(calls.map(call => call.target), [lead.target, participant.target]);
+  finish(lead.target, '@克小姐 @All 已核对');
+  finish(participant.target, '[无需补充]');
+  await engine.tick();
+  await engine.tick();
+  assert.equal(calls.length, 2);
+  assert.equal(room.messages.at(-1).content, '无补充（回应 #11）');
+  assert.equal(host.job, undefined);
+  await post('@All 恢复全员讨论');
+  await engine.tick();
+  assert.deepEqual(calls.slice(2).map(call => call.target), room.members.map(m => m.target));
+  assert.match(calls[2].prompt, /恢复全员讨论/);
+  assert.doesNotMatch(calls[2].prompt, /已核对/);
+  await engine.close();
+});
+
+test('成员忙时收到连续点名，分别保留待答问题，回复不会再次通知其他人', async () => {
+  const { room, engine, calls, finish } = discussionAtRound(6);
+  const [host, lead, other] = room.members;
+  const post = message => engine.action({ action: 'post', roomId: room.id, message });
+  await post('请先处理第一件事\n@约翰');
+  await engine.tick();
+  await post('补充说明\n@约翰');
+  await post('@小深 请独立复核');
+  await engine.tick();
+  assert.deepEqual(calls.map(c => c.target), [lead.target, other.target]);
+  assert.deepEqual(room.directedRounds[7], [lead.id, other.id]);
+  finish(lead.target, '完成，@克小姐 请留意');
+  finish(other.target, '无补充');
+  await engine.tick();
+  await engine.tick();
+  assert.deepEqual(calls.map(c => c.target), [lead.target, other.target, lead.target]);
+  assert.match(calls[2].prompt, /补充说明/);
+  assert.doesNotMatch(calls[2].prompt, /第一件事|独立复核/);
+  assert.deepEqual(room.directedRounds[8], [lead.id]);
+  assert.ok(!host.job);
+  await engine.close();
+});
+
+test('确认模型前的点名不会被独立作答当作已读，首轮结束后只送达一次', async () => {
+  const { adapters, calls, finish } = fixture();
+  const engine = createDiscussions({ directory: tmpdir(), adapters, save: async () => {},
+    dispatch: (member, job) => adapters[member.target].send({ sessionId: member.sessionId, ...job }) });
+  const { room: { id: roomId } } = await engine.action(initial);
+  await engine.tick();
+  for (const member of members) finish(member.target, readyAnswer);
+  await engine.tick();
+  await engine.tick();
+  finish('cage-claude', 'READY');
+  await engine.tick();
+  await engine.action({ action: 'post', roomId, message: '请单独复核\n@小深' });
+  await engine.action({ action: 'confirm-ready', roomId });
+  await engine.tick();
+  assert.ok(calls.every(call => !call.prompt.includes('请单独复核')));
+  for (const member of members) finish(member.target, '独立观点');
+  await engine.tick();
+  await engine.tick();
+  assert.deepEqual(calls.slice(7).map(call => call.target), ['win-dsh']);
+  assert.match(calls.at(-1).prompt, /请单独复核/);
+  finish('win-dsh', '已复核');
+  await engine.tick();
+  await engine.tick();
+  assert.equal(calls.length, 8);
+  await engine.close();
+});
+
+test('首轮独立作答期间老板点名，等全员交卷后只派给指定成员，迟到的回复不扩大范围', async () => {
+  const { room, engine, calls, finish, adapters } = discussionAtRound(1);
+  const [host, lead, other] = room.members;
+  for (const member of room.members) {
+    const result = await adapters[member.target].send({ sessionId: member.sessionId, operationId: member.id, prompt: '独立作答' });
+    member.job = { ...result, kind: 'initial', stage: 'observe', round: 1, through: 9 };
+  }
+  await engine.action({ action: 'post', roomId: room.id, message: '只有你复核\n@小深' });
+  finish(host.target, '@约翰 之前的建议已看到');
+  finish(lead.target, '独立答复');
+  await engine.tick();
+  await engine.tick();
+  assert.equal(calls.length, 3);
+  finish(other.target, '答复首轮');
+  await engine.tick();
+  await engine.tick();
+  assert.deepEqual(calls.slice(3).map(c => c.target), [other.target]);
+  assert.match(calls[3].prompt, /第 2 轮[\s\S]*只有你复核/);
+  await engine.close();
+});
+
 test('成员卡只认本轮发言，未点名的口头收尾保持开放，明确点名后继续讨论', async () => {
   const { room, engine, calls, finish } = discussionAtRound(4, [
     members[0], { ...members[1], role: 'participant' }, members[2]
@@ -1412,7 +1545,7 @@ test('Codex 只有明确未发送时才允许自动重派，未知回执停在�
   }
 });
 
-test('老板点名未回应的主力仅召回原任务，不再叠加一次旁听派发', async () => {
+test('老板点名未回应的主力仅召回原任务，不额外派给主持人', async () => {
   const { room, engine, calls, finish, adapters } = discussionAtRound(4);
   const [host, lead] = room.members;
   const receipt = await adapters[lead.target].send({ sessionId: lead.sessionId, operationId: 'late', prompt: '原问题' });
@@ -1420,10 +1553,10 @@ test('老板点名未回应的主力仅召回原任务，不再叠加一次旁�
   await engine.action({ action: 'post', roomId: room.id, message: '@约翰' });
   finish(lead.target, '迟到的回复');
   await engine.tick();
-  finish(host.target, '[无需补充]');
   await engine.tick();
   await engine.tick();
-  assert.deepEqual(calls.map(call => call.target), [lead.target, host.target]);
+  assert.deepEqual(calls.map(call => call.target), [lead.target]);
+  assert.ok(!host.job);
   assert.equal(room.messages.at(-1).content, '迟到的回复');
 });
 

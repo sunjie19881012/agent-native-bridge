@@ -28,15 +28,18 @@ export function hostGuide(room, host) {
 // rules as delivery, including aliases, Markdown emphasis and @All.
 function addressedText(row, member, resolve) {
   const blocks = [];
+  const preamble = [];
   for (const line of row.content.split(/\r?\n/)) {
     if (/^\s*(?:#{1,6}\s+|[-*+]\s+|\d+[.)、]\s*)?\*{0,2}[@＠]/u.test(line)) {
       const ids = resolve(line);
       if (ids.length) blocks.push({ ids, lines: [] });
     }
     if (blocks.length) blocks.at(-1).lines.push(line);
+    else if (row.author === 'owner') preamble.push(line);
   }
   const mine = blocks.filter(b => b.ids.includes(member.id)).map(b => b.lines.join('\n').trim());
-  return mine.length ? mine.join('\n\n') : row.content;
+  // 老板常在正文末尾另起一行点名。保留共用正文，仍按人拆分后面的提问。
+  return mine.length ? [...preamble, mine.join('\n\n')].join('\n') : row.content;
 }
 
 function excerpt(text, budget) {
@@ -78,6 +81,8 @@ export function followupContext(room, member, through, resolve, render) {
     const updates = [];
     let left = limit;
     for (const row of rows.reverse()) {
+      // 其他人的定向要求保留在原文里，不作为下次旁听的任务转发。
+      if (row.directed) continue;
       if (row.confirmation && notice) continue;
       if (left < 100) break;
       const text = excerpt(render(row, row.content), left);
@@ -89,7 +94,7 @@ export function followupContext(room, member, through, resolve, render) {
   // The moderator may need an older interval to brief a returning participant.
   const after = member.role === 'host'
     ? Math.min(seen, ...room.members.filter(m => !m.joining).map(m => m.seen ?? 0)) : seen;
-  return { body: body + notice, after, mentions: direct.map(row => row.sequence) };
+  return { body: body + notice, after, mentions: direct.map(row => row.sequence), directed: direct.some(row => row.directed) };
 }
 
 // Snapshots contain room messages only. An immutable path keeps retries and
