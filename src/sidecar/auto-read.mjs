@@ -127,31 +127,77 @@ export function desktopReceiptKey(source, page, message) {
   return createHash('sha256').update(JSON.stringify(identity)).digest('hex');
 }
 
-// 审批、失败和中断由原会话状态判断。答卷中的业务术语或问号不代表请示。
+const decisionHeading = /^【?(?:待决策|待拍板|待审批|待授权|待确认|需要确认|请示)(?:事项|问题|清单)?(?:[：:】·]|$)/;
+const decisionRequest = /^(?:待|需要?|请|等待?|交由|留给|由)(?:老板|用户|您|你|人工)(?:来)?(?:决策|决定|拍板|选择|裁定|确认|批准|审批|授权|回复|答复|定夺|介入|输入)/;
+const directRequest = /^(?:请(?:确认|批准|授权|选择|决定|拍板|指示)|是否(?:同意|批准|允许)|需要(?:批准|授权))/;
+
+// 原生审批单独投递。已完成的答复只识别直接请示，方案分支、引用和代码示例不算。
 function requestsDecision(answer) {
-  const text = answer.replace(/[ \t*_~]/g, '');
-  return /(?:待|需要?|请|等待?|交由|留给|由)(?:老板|用户|您|你|人工)(?:来)?(?:决策|决定|拍板|选择|裁定|确认|批准|审批|授权|回复|答复|定夺|介入|输入)/.test(text)
-    || /(?:^|[。！？；，\n])(?:老板[，,])?(?:请(?:确认|批准|授权|选择|决定|拍板|指示)|是否(?:同意|批准|允许)|需要(?:批准|授权))/.test(text)
-    || /^(?:[#>【-]+)?(?:待决策|待拍板|待审批|待授权|待确认|需要确认|请示)(?:事项|问题|清单)?(?:[：:】·]|$)/m.test(text)
-    || /\b(?:approval|decision|confirmation) (?:required|needed)\b|\bplease (?:confirm|approve|choose)\b/i.test(answer);
+  const lines = answer.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*`/g, '').split(/\r?\n/);
+  for (const line of lines) {
+    if (/^\s*>/.test(line)) continue;
+    const plain = line.replace(/[*_~]/g, '').trim().replace(/^(?:#+|[-+•]|\d+[.、])\s*/, '');
+    if (/^(?:(?:approval|decision|confirmation) (?:required|needed)|please (?:confirm|approve|choose))\b/i.test(plain)) return true;
+    const text = plain.replace(/[ \t]/g, '');
+    if (decisionHeading.test(text)) return true;
+    for (const sentence of text.split(/[。！？；]/)) {
+      for (const clause of sentence.split(/[，,]/)) {
+        if (/^(?:若|如果|如需|假如|一旦|后续|将来|届时|到时|未来|当.+时)/.test(clause)) break;
+        const request = clause.replace(/^(?:我|这里|当前|现在|本次|正在|下一步|目前)?(?:仍|还)?/, '');
+        if (decisionRequest.test(request) || directRequest.test(request)) return true;
+      }
+    }
+  }
+  return false;
 }
 
-function ordinaryReceipt(event, messages) {
-  if (event.kind !== 'completed' || event.reason) return;
-  const finals = messages.filter(m => m.role === 'assistant' && m.phase === 'final_answer');
-  // DSH 将整轮的完成状态附在每条助手消息上，只核对同轮最后一条答卷。
-  if (finals.length !== 1 && !dshTargets.includes(event.target)) return;
-  const final = finals.at(-1);
+function ordinaryReceipt(event, final) {
   const key = desktopReceiptKey(event.source, event, final);
-  if (!key || verificationFailure.test(final.text.trimStart()) || requestsDecision(final.text)) return;
-  return { key, sessionKey: event.target + ':' + event.sessionId, dispatchId: event.source.dispatchId, turnId: event.turnId };
+  if (!key) return;
+  return { key, sessionKey: event.target + ':' + event.sessionId, dispatchId: event.source.dispatchId, turnId: event.turnId,
+    ...(event.source.originTurnId && { originTurnId: event.source.originTurnId }) };
+}
+
+function confirmedFullStop(request, answer) {
+  if (!request || request.truncated || request.operationId || request.offset || answer?.role !== 'assistant'
+      || answer.phase !== 'final_answer' || answer.truncated || answer.offset) return false;
+  const command = request.text.trim().replace(/[ \t]/g, '').replace(/[吧。！!]+$/, '');
+  const clauses = command.replace(/^(?:算了|好了)[，,。]/, '').split(/[，,。]/);
+  const last = clauses.at(-1).replace(/^(?:请|先)/, '');
+  const all = /^(?:全部|全都|都|所有(?:的)?(?:任务|工作))(?:先)?停(?:掉|下|止|工)?$/.test(last)
+    || /^停(?:止|掉|下)(?:所有|全部)(?:的)?(?:任务|工作|活儿?)$/.test(last);
+  const includingOwner = /^(?:你|你这边|你手上)(?:的任务|的工作|的)?也(?:都|全部)?停(?:掉|下|止|工)?$/.test(last)
+    && clauses.slice(0, -1).some(part => /^停(?:止|掉|下)[\p{L}\d]{1,24}(?:全部|所有)(?:的)?(?:任务|工作|活儿?)$/u.test(part));
+  if (!(all && clauses.length === 1) && !includingOwner) return false;
+  const confirmation = answer.text.trim().replace(/[ \t*_]/g, '').replace(/^老板[，,]/, '');
+  return /^(?:已(?:经)?)?(?:全部|全都|都|所有(?:任务|工作))(?:已(?:经)?)?停(?:止|下|掉|工)(?:了)?(?:[。！!\n]|$)/.test(confirmation);
+}
+
+// 只认派单所在轮次最后一条用户指令和随后的明确停工确认。单个成员暂停、引用或问句不关闭整轮。
+export async function checkReceiptOrigin(adapter, { target, sessionId, input, notice }) {
+  const turnId = notice.receipt.originTurnId;
+  if (!turnId || !codexTargets.includes(target)) return;
+  const matches = row => row?.target === target && row.sessionId === sessionId
+    && matchesWorkspace(target, row.workspacePath, input.expectedWorkspace);
+  try {
+    const row = await adapter.status(sessionId, { historyTurnId: turnId });
+    if (!matches(row)) return;
+    const turn = [row.latestTurn, row.historicalTurn].find(item => item?.id === turnId);
+    if (turn?.status === 'interrupted') return 'stopped';
+    if (row.state === 'active' || row.state === 'waiting_approval') return 'busy';
+    if (turn?.status !== 'completed') return;
+    const page = await adapter.read(sessionId, { turnId, limit: 8, maxChars: 4000 });
+    if (!matches(page)) return;
+    const messages = page.messages.filter(m => m.turnId === turnId);
+    if (confirmedFullStop(messages.findLast(m => m.role === 'user'), messages.at(-1))) return 'stopped';
+  } catch { /* 无法确认停工时保留原回执，仍由发送端核对会话和工作区。 */ }
 }
 
 const deliveredTags = preference => Array.isArray(preference.returnHistory) ? preference.returnHistory : [];
 
 export function createAutoRead({
   getPreference, updatePreference, read, sendMessage, sendCage, cageQueue, sendModerator, sendDesktop, allowHost, approvalPending,
-  markRead, complete, clock, timers, paused, desktopResult
+  markRead, complete, clock, timers, paused, desktopResult, wasStopped
 }) {
   const jobs = new Map();
   const quotaTimers = new Map();
@@ -204,15 +250,19 @@ export function createAutoRead({
     const prior = desktopId && desktopResult?.(desktopId);
     if (prior) {
       if (prior.result === 'queued') return retry(job, '主会话忙，回推正在排队');
-      return record(job, ['accepted', 'handled'].includes(prior.result) ? null : '回推未确认，请查看主会话和派单队列');
+      if (!['accepted', 'handled'].includes(prior.result)) return record(job, '回推未确认，请查看主会话和派单队列');
+      await record(job, null);
+      if (!approval && !stopped) await markRead?.(event);
+      return;
     }
     let messages = [];
     if (!approval) {
       try {
         const seen = new Set();
+        const maxChars = desktop ? (dshTargets.includes(event.target) ? 50_000 : 24_000) : receiptLimit(event);
         let cursor;
         for (let scan = 0; scan < 4; scan++) {
-          const page = await read(event.target, event.sessionId, { limit: 20, maxChars: receiptLimit(event), turnId: event.turnId, ...(cursor && { cursor }) });
+          const page = await read(event.target, event.sessionId, { limit: 20, maxChars, turnId: event.turnId, ...(cursor && { cursor }) });
           messages = readPublicTurn(page, event);
           cursor = page.nextCursor;
           if (messages.length || !cursor || seen.has(cursor)) break;
@@ -223,9 +273,20 @@ export function createAutoRead({
     }
     if (approval && event.kind === 'waiting_approval' && approvalPending && !approvalPending(event)) return;
     if (stopped || paused()) return { result: 'queued' };
-    const prompt = approval ? approvalMessage(event) : terminalMessage(event, messages);
+    // Codex 和 DSH 都可能把中途进度标成最终答复。只能核对最后一条，不能回退到已读的进度。
+    const final = messages.findLast(m => m.role === 'assistant' && m.phase === 'final_answer');
+    const ordinary = event.kind === 'completed' && !event.reason && final && !final.truncated
+      && !verificationFailure.test(final.text.trimStart()) && !requestsDecision(final.text);
+    if (ordinary && wasStopped?.(job.sessionKey, source.dispatchId, event.turnId)) {
+      await record(job, null);
+      await markRead?.(event);
+      return;
+    }
+    const receipt = desktop && ordinary ? ordinaryReceipt(event, final) : undefined;
+    const prompt = approval ? approvalMessage(event) : terminalMessage(event, desktop && final && messages.length > 1
+      ? [final] : messages);
     if (desktop) {
-      const result = await sendDesktop(source, prompt.slice(0, 128_000), desktopId, ordinaryReceipt(event, messages));
+      const result = await sendDesktop(source, prompt.slice(0, 128_000), desktopId, receipt);
       if (result?.result === 'queued') return retry(job, '主会话忙，回推正在排队');
       if (!['accepted', 'handled'].includes(result?.result)) return record(job, '回推未确认，请查看主会话和派单队列');
       await record(job, null);

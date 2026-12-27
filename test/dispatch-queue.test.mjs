@@ -47,6 +47,39 @@ test('主会话忙时连续完成的回执重启后消除已读、合并未读�
   assert.equal(sent.length, 4);
 });
 
+test('同一收件会话按发起轮次核对停工，混合积压时只唤醒一次，旧任务不影响新派单', async () => {
+  const sent = [], checked = [];
+  const queue = createDispatchQueue({ save: async () => {}, checkOrigin: async job => {
+    const { originTurnId } = job.notice.receipt;
+    checked.push(originTurnId);
+    if (originTurnId === 'stopped') return 'stopped';
+  }, deliver: async job => { sent.push(job.input.prompt); return { result: 'accepted' }; } });
+  await Promise.all(['a', 'stopped', 'b', 'b'].map((originTurnId, i) => queue.enqueue({ target: 'win-codex',
+    input: { sessionId: 'main', operationId: String(i), expectedWorkspace: 'C:/main', prompt: '答复' + i },
+    notice: { desktopReturn: true, receipt: { originTurnId, dispatchId: 'task-' + i, turnId: 'work-' + i } } })));
+  await queue.tick();
+  assert.deepEqual(checked, ['a', 'stopped', 'b']);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /答复0.*答复2.*答复3/s);
+  assert.doesNotMatch(sent[0], /答复1/);
+  assert.equal(queue.desktopResult('1').reason, 'origin_stopped');
+});
+
+test('等待核对主会话时仍可撤回普通回执，不得投递或改写撤单结果', async () => {
+  const pending = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  let sends = 0;
+  const queue = createDispatchQueue({ save: async () => {}, checkOrigin: () => { started.resolve(); return pending.promise; },
+    deliver: async () => { sends++; } });
+  const result = queue.enqueue({ target: 'win-codex', input: { sessionId: 'main', operationId: 'early', prompt: 'test' },
+    notice: { desktopReturn: true, receipt: { originTurnId: 'original' } } });
+  await started.promise;
+  assert.equal(await queue.edit('early', 'cancel'), true);
+  pending.resolve();
+  assert.equal((await result).reason, 'queue_cancelled');
+  assert.equal(sends, 0);
+});
+
 test('AGY 召回使用新派单号时保留旧轮次和召回次数，重启后只投递一次', async () => {
   let previous;
   const deliveries = [];

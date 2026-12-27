@@ -21,7 +21,7 @@ import { cleanPairText, validHostId } from '../shared/pairing.mjs';
 import { antigravityCatalogTarget, createAntigravityCatalog } from './antigravity-catalog.mjs';
 import { agyPollMs, readAntigravityQuota } from './antigravity-quota.mjs';
 import { quotaReport } from './quota-report.mjs';
-import { cageAutoReadSources, cageReturnOperation, cageUnknownPrefix, createAutoRead, desktopReceiptKey, priorCageQuotaError, sendHostMessage } from './auto-read.mjs';
+import { cageAutoReadSources, cageReturnOperation, cageUnknownPrefix, checkReceiptOrigin, createAutoRead, desktopReceiptKey, priorCageQuotaError, sendHostMessage } from './auto-read.mjs';
 import { listRunningConversations, readConversationInfo } from './conversation-title.mjs';
 import { createDispatchQueue } from './dispatch-queue.mjs';
 import { mainNotificationJob, discussionSummaryJob, checkMainNotification, deliverMainNotification } from './main-notification.mjs';
@@ -252,6 +252,8 @@ export async function startSidecar({
     persist: receipts => save('turn-controls.json', receipts) });
   const dispatchQueue = createDispatchQueue({ previous: savedQueue,
     wasRead: receipt => preference(receipt.sessionKey).desktopReads?.includes(receipt.key),
+    wasStopped: receipt => wasStopped(receipt.sessionKey, receipt.dispatchId, receipt.turnId),
+    checkOrigin: job => checkReceiptOrigin(adapters[job.target], job),
     save: value => save('dispatch-queue.json', value),
     checkNotification: job => checkMainNotification(job, { preference, adapters, hostConversation, clock, currentSummary: discussions.currentSummary }),
     async deliverCageReturn(job) {
@@ -292,10 +294,13 @@ export async function startSidecar({
       if (result?.result === 'accepted' && git.head) job.notice.dispatchGitHead = git.head;
       return result;
     },
-    accepted: ({ target, sessionId, result, source, notice }) => notice.roomId || notice.desktopReturn || notice.mainNotification ? undefined : rememberDispatch({
-      ...notice, target, sessionId, action: 'send', turnId: result.turnId,
-      beforeTurnId: result.beforeTurnId, receipt: result.receipt
-    }, source)
+    async accepted(job) {
+      const { target, sessionId, result, source, notice } = job;
+      if (notice.roomId || notice.desktopReturn || notice.mainNotification) return;
+      const bound = await rememberDispatch({ ...notice, target, sessionId, action: 'send', turnId: result.turnId,
+        beforeTurnId: result.beforeTurnId, receipt: result.receipt }, source);
+      if (notice.reportOrigin) job.result = reportMcpRoute(notice, result, bound);
+    }
   });
 
   const discussions = createDiscussions({
@@ -338,6 +343,23 @@ export async function startSidecar({
     prefs = { ...prefs, sessions: { ...prefs.sessions, [key]: next } };
     return save('prefs.json', prefs);
   }
+
+  function wasStopped(key, dispatchId, turnId) {
+    return preference(key).stoppedReturns?.includes(JSON.stringify([dispatchId, turnId]));
+  }
+
+  // 中断已受理时，执行端仍可能恰好正常结束。只标记已绑定到该轮的派单。
+  function rememberInterrupt(target, sessionId, turnId) {
+    if (!isSession(turnId)) return;
+    const session = state.targets[target].sessions.find(row => row.sessionId === sessionId);
+    const route = returnRoutes(session).find(row => row.turnId === turnId);
+    if (!route) return;
+    const key = target + ':' + sessionId;
+    const dispatchId = route.source.dispatchId;
+    if (wasStopped(key, dispatchId, turnId)) return;
+    return updatePreference(key, prior => ({ ...prior,
+      stoppedReturns: [...(prior.stoppedReturns ?? []).slice(-127), JSON.stringify([dispatchId, turnId])] }));
+  }
   function applyGlobalPreferences(body) {
     const paused = typeof body.paused === 'boolean' ? body.paused : prefs.paused;
     if (paused !== prefs.paused) {
@@ -365,9 +387,13 @@ export async function startSidecar({
       : { explicit: false };
   }
 
-  async function resolveNudgeConversation(body) {
+  async function resolveNudgeConversation(body, requireRunning = false) {
     if (validHostId(body.conversationId) || !['create', 'send'].includes(body.action)) return nudgeConversation(body);
-    const running = await Promise.resolve().then(() => callHost('running', lookupRunning, [])).catch(() => null);
+    const rows = await Promise.resolve().then(() => callHost('running', lookupRunning, [])).catch(() => null);
+    const running = requireRunning && validHostId(body.projectId) && Array.isArray(rows)
+      ? rows.filter(row => row.projectId === body.projectId) : rows;
+    // 后台轮询会续期前台窗口。队列不能把仍在显示的对话当成发起方。
+    if (requireRunning && (!Array.isArray(running) || running.length !== 1)) return {};
     const active = recentActiveConversation();
     const selected = Array.isArray(running) && (running.length === 1 ? running[0]
       : running.find(row => row?.conversationId === active?.id));
@@ -376,11 +402,27 @@ export async function startSidecar({
         : active?.id === selected.conversationId ? active.projectId : undefined;
       return { conversationId: selected.conversationId, projectId, title: selected.title, explicit: false, fromRunning: true };
     }
-    if (Array.isArray(running) && running.length > 1) return { explicit: false };
+    if (requireRunning || (Array.isArray(running) && running.length > 1)) return { explicit: false };
     return nudgeConversation(body);
   }
+
+  async function mcpSource(body, action) {
+    if (body.trackingOnly === true || body.fromCage === true) return null;
+    if (!validHostId(body.conversationId) && (body.fromCage !== false || !hasHost())) return null;
+    const origin = await resolveNudgeConversation({ ...body, action }, true);
+    return validHostId(origin.conversationId) ? { target: 'antigravity', sessionId: origin.conversationId,
+      projectId: origin.projectId, title: cleanPairText(origin.title, 80) } : null;
+  }
+
+  function reportMcpRoute(body, result, bound) {
+    if (body.autoReadOnFinish === false || body.trackingOnly === true) return result;
+    if (bound) return { ...result, returnToOrigin: result.result === 'queued' ? 'pending' : 'registered' };
+    return { ...result, returnToOrigin: 'unavailable',
+      returnMessage: (result.result === 'queued' ? '派单已排队' : '派单已受理')
+        + '，未能确认发起会话，无法自动回推。请用 bridge_read 核对结果，不要重复派单。' };
+  }
   const autoRead = createAutoRead({
-    getPreference: preference, updatePreference, cageQueue: dispatchQueue,
+    getPreference: preference, updatePreference, cageQueue: dispatchQueue, wasStopped,
     read: (target, id, options) => adapters[target].read(id, options), markRead,
     sendMessage: (id, message, options) => callHost('send', sendMessage, [id, message, options], true),
     sendCage: cage && (args => typeof cage.sendReturn === 'function' ? cage.sendReturn(args) : cage.send(args)),
@@ -479,7 +521,9 @@ export async function startSidecar({
     const key = notice.target + ':' + notice.sessionId;
     const previous = preference(key);
     const operations = previous.dispatchOperations ?? [];
-    if (operations.includes(operationId)) return Promise.resolve();
+    const bound = snapshot => returnRoutes(snapshot.targets[notice.target].sessions.find(row => row.sessionId === notice.sessionId))
+      .some(route => route.source.dispatchId === operationId);
+    if (operations.includes(operationId)) return Promise.resolve(bound(state));
     const startedAt = notice.dispatchStartedAt > 0 && Number.isFinite(notice.dispatchStartedAt)
       && notice.dispatchStartedAt <= at + 5_000 ? notice.dispatchStartedAt : at;
     const rank = { startedAt, id: operationId };
@@ -504,7 +548,7 @@ export async function startSidecar({
           ? { ...prior, mainSession: { ...prior.mainSession, title } } : prior);
       }).catch(() => {});
     }
-    return Promise.all([saved, committed]);
+    return Promise.all([saved, committed]).then(() => bound(next));
   }
 
   async function verifyOrigin(proof) {
@@ -806,7 +850,7 @@ export async function startSidecar({
     const currentInitiator = Object.values(prefs.sessions).reduce((latest, row) => row?.mainSession
       && (!latest || compareDispatch(dispatchRank(row.mainSession), dispatchRank(latest)) > 0) ? row.mainSession : latest, null);
     const queue = dispatchQueue.view();
-    const visiblePrefs = { ...prefs, sessions: Object.fromEntries(Object.entries(prefs.sessions).map(([key, { unknownReturns, desktopReads, ...pref }]) => {
+    const visiblePrefs = { ...prefs, sessions: Object.fromEntries(Object.entries(prefs.sessions).map(([key, { unknownReturns, desktopReads, stoppedReturns, ...pref }]) => {
       if (pref.returnError === priorCageQuotaError) return [key, { ...pref, returnError: null, returnNotice: historicalCageQuotaNotice }];
       if (pref.returnError?.endsWith('，30 秒后重新检查') && queue.some(job => job.returnFor === key)) pref.returnError = null;
       return [key, pref];
@@ -862,7 +906,8 @@ export async function startSidecar({
     const row = await Promise.resolve().then(() => adapters[target].status(sessionId)).catch(() => null);
     if (row?.target !== target || row.sessionId !== sessionId || !workspaceKey(target, row.workspacePath)
         || ['offline', 'unknown'].includes(row.state)) return null;
-    return { target, sessionId, expectedWorkspace: row.workspacePath, title: cleanPairText(row.title, 80) };
+    return { target, sessionId, expectedWorkspace: row.workspacePath, title: cleanPairText(row.title, 80),
+      ...(codexTargets.includes(target) && row.state === 'active' && isSession(row.activeTurnId) && { originTurnId: row.activeTurnId }) };
   }
 
   const desktopUnavailable = { error: 'desktop_source_unavailable', message: '无法核对来源会话或目标与来源相同，本次操作未执行' };
@@ -1271,12 +1316,15 @@ export async function startSidecar({
       if (url.pathname === '/api/temporary-create') {
         const origin = body.proof === undefined ? null : await verifyOrigin(body.proof);
         if (body.proof !== undefined && !origin) return answer(200, { result: 'not_sent', reason: 'cage_origin_unavailable' });
-        const { target, workspacePath, title, prompt, thinking, model, autoReadOnFinish, conversationId, projectId } = body;
-        return await createSession({ target, workspacePath, title, prompt, thinking, model, autoReadOnFinish,
-          conversationId, projectId, temporary: true }, undefined, (status, value) => answer(200, value.created
-          ? { ...value.created, ...(origin && value.created.bound && autoReadOnFinish !== false && { returnToOrigin: 'registered' }) }
-          : { result: status === 409 ? 'unknown' : 'not_sent', reason: value.error }), false, false,
-          origin && { ...origin, target: 'cage-claude' });
+        if (invalidHostIds(body)) return answer(400, { error: 'invalid_host_id' });
+        const { target, workspacePath, title, prompt, thinking, model, autoReadOnFinish } = body;
+        const source = origin ? { ...origin, target: 'cage-claude' } : await mcpSource(body, 'create');
+        return await createSession({ target, workspacePath, title, prompt, thinking, model, autoReadOnFinish, temporary: true },
+          undefined, (status, { created, error }) => {
+            if (!created) return answer(200, { result: status === 409 ? 'unknown' : 'not_sent', reason: error });
+            if (created.promptDelivery && created.promptDelivery.result !== 'accepted') return answer(200, created);
+            return answer(200, reportMcpRoute(body, created, created.bound));
+          }, false, false, source);
       }
       if (url.pathname === '/api/notify-main' || url.pathname === '/api/notify-main-mcp') {
         return answer(200, await notifyMain(body, internal, fromDashboard));
@@ -1304,6 +1352,7 @@ export async function startSidecar({
             ? await adapter.continueCli({ ...args, prompt: body.prompt.trim() }) : null;
         if (!result) return answer(400, { error: 'invalid_cli_action', message: '请选择后台会话操作或填写消息。' });
         if (result.result !== 'accepted') return answer(409, { error: result.reason, message: '会话状态已变化，请刷新后再试。' });
+        if (body.action === 'stop' && result.turnId === body.expectedTurnId) await rememberInterrupt(target, body.sessionId, result.turnId);
         heartbeat.nudge(target);
         return answer(200, result);
       }
@@ -1337,6 +1386,7 @@ export async function startSidecar({
             && workspaceKey(target, body.expectedWorkspace)) {
           const result = await adapter.interrupt({ sessionId: body.sessionId, expectedTurnId: body.expectedTurnId,
             expectedWorkspace: body.expectedWorkspace });
+          if (result.result === 'accepted' && result.turnId === body.expectedTurnId) await rememberInterrupt(target, body.sessionId, result.turnId);
           heartbeat.nudge(target);
           return answer(200, result);
         }
@@ -1352,8 +1402,7 @@ export async function startSidecar({
         }
         const origin = body.proof === undefined ? null : await verifyOrigin(body.proof);
         if (body.proof !== undefined && !origin) return answer(200, { result: 'not_sent', reason: 'cage_origin_unavailable' });
-        const source = origin ? { ...origin, target: 'cage-claude' }
-          : validHostId(body.conversationId) ? { target: 'antigravity', sessionId: body.conversationId } : null;
+        const source = origin ? { ...origin, target: 'cage-claude' } : await mcpSource(body, 'create');
         const operationId = randomUUID();
         if (body.model !== undefined && !normalizeCodexModel(body.model)
             || body.thinking !== undefined && !supportsThinking(target, body.thinking)) {
@@ -1366,8 +1415,7 @@ export async function startSidecar({
             tracking: true, operationId, turnId: result.promptDelivery.turnId, autoReadOnFinish: body.autoReadOnFinish }, source);
         }
         heartbeat.nudge(target);
-        return answer(200, origin && body.autoReadOnFinish !== false && result.promptDelivery?.result === 'accepted'
-          ? { ...result, returnToOrigin: 'registered' } : result);
+        return answer(200, result.promptDelivery?.result === 'accepted' ? reportMcpRoute(body, result, source) : result);
       }
       if (['/api/answer', '/api/origin-answer'].includes(url.pathname)) {
         const { target, sessionId, questionId, optionId } = body;
@@ -1412,6 +1460,7 @@ export async function startSidecar({
         if (state.targets[target]?.readOnly) return answer(200, { result: 'not_sent', reason: 'delivery_mode_unsupported' });
         const source = desktopSource ? [desktopSource.target, desktopSource.sessionId] : 'dashboard';
         const receipt = await controlTurn(body, source);
+        if (action === 'interrupt' && receipt.result === 'accepted') await rememberInterrupt(target, sessionId, receipt.turnId);
         if (receipt.result !== 'not_sent') heartbeat.nudge(target);
         return answer(200, receipt);
       }
@@ -1420,7 +1469,7 @@ export async function startSidecar({
           return answer(400, { error: 'invalid_queued_dispatch' });
         }
         const { target, sessionId, expectedWorkspace, operationId, prompt, model, thinking, approvalMode, proof,
-          conversationId, projectId, dispatchStartedAt, autoReadOnFinish, gitSummary, reviewTarget, reviewSessionId, reviewWorkspace } = body;
+          conversationId, dispatchStartedAt, autoReadOnFinish, gitSummary, reviewTarget, reviewSessionId, reviewWorkspace } = body;
         if (!isTarget(target) || !adapters[target]?.send || !isSession(sessionId) || !validOperationId(operationId)
             || !workspaceKey(target, expectedWorkspace) || typeof prompt !== 'string' || !prompt.trim() || prompt.length > 128_000
             || invalidHostIds(body) || (model !== undefined && !normalizeCodexModel(model))
@@ -1450,9 +1499,12 @@ export async function startSidecar({
             source = null;
           } else return answer(409, desktopUnavailable);
         } else {
-          source = destination ? { ...destination, target: 'cage-claude' }
-            : queueViaUi ? preference(target + ':' + sessionId).mainSession ?? null
-            : validHostId(conversationId) ? { target: 'antigravity', sessionId: conversationId, projectId } : null;
+          if (destination) source = { ...destination, target: 'cage-claude' };
+          else if (queueViaUi) {
+            // 看板追加任务沿用收件地址，不继承上一笔派单的停工范围。
+            const previous = preference(target + ':' + sessionId).mainSession;
+            source = previous ? { ...previous, originTurnId: undefined } : null;
+          } else source = await mcpSource(body, 'send');
         }
         const sourceTarget = source?.target === 'antigravity' ? antigravityCatalogTarget : source?.target;
         if (sourceTarget === target && source.sessionId === sessionId) return answer(409, desktopUnavailable);
@@ -1463,13 +1515,17 @@ export async function startSidecar({
             || reviewer.target === sourceTarget && reviewer.sessionId === source.sessionId)) {
           return answer(200, { result: 'not_sent', reason: 'invalid_review_target' });
         }
+        const reportOrigin = !queueViaUi && body.trackingOnly !== true && autoReadOnFinish !== false;
         const result = await dispatchQueue.enqueue({ target, source,
           input: { sessionId, expectedWorkspace, operationId, prompt, model, thinking, ...(approvalMode && { approvalMode }), mode: 'queue' },
-          notice: { operationId, workspacePath: expectedWorkspace, dispatchStartedAt, autoReadOnFinish, gitSummary, reviewer }
+          notice: { operationId, workspacePath: expectedWorkspace, dispatchStartedAt, autoReadOnFinish, gitSummary, reviewer,
+            ...(reportOrigin && { reportOrigin }) }
         });
         heartbeat.nudge(target);
-        return answer(200, result.result === 'accepted' && body.fromCage === true && autoReadOnFinish !== false
-          ? { ...result, returnToOrigin: destination ? 'registered' : 'unavailable' } : result);
+        if (reportOrigin && !result.returnToOrigin && ['accepted', 'queued'].includes(result.result)) {
+          return answer(200, reportMcpRoute(body, result, result.result === 'queued' && source));
+        }
+        return answer(200, result);
       }
       if (url.pathname === '/api/dispatch-queue/edit') {
         if (!validOperationId(body.operationId) || !['cancel', 'up', 'down'].includes(body.action)) {
@@ -1582,6 +1638,7 @@ export async function startSidecar({
           await markRead(body);
           return answer(202, { ok: true });
         }
+        if (body.action === 'interrupt') await rememberInterrupt(body.target, body.sessionId, body.turnId);
         if (body.returnToCage === 'reserved' || body.returnToCage === 'created') {
           if (body.trackingOnly !== true || !cageAutoReadSources.includes(body.target) || !validOperationId(body.operationId)) {
             return answer(400, { error: 'invalid_origin_dispatch' });
@@ -1605,6 +1662,11 @@ export async function startSidecar({
           return answer(202, { ok: true });
         }
         if (body.action === 'send' || (body.action === 'create' && body.tracking === true)) {
+          if (body.fromCage === false) {
+            const bound = await rememberDispatch(body, await mcpSource(body, body.action));
+            heartbeat.nudge(body.target);
+            return answer(202, reportMcpRoute(body, { ok: true }, bound));
+          }
           const destination = body.trackingOnly === true || (!hasHost() && !validHostId(body.conversationId))
             ? {} : await resolveNudgeConversation(body);
           await rememberDispatch(body, validHostId(destination.conversationId) && { target: 'antigravity',

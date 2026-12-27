@@ -9,7 +9,7 @@ const fingerprint = (target, input, source, notice) => createHash('sha256')
     notice?.reviewer, notice?.gitSummary, notice?.autoReadOnFinish])).digest('hex');
 const resultFor = job => job.result ?? { result: 'queued', operationId: job.operationId };
 
-export function createDispatchQueue({ previous, save, deliver, accepted, deliverCageReturn, checkNotification, wasRead }) {
+export function createDispatchQueue({ previous, save, deliver, accepted, deliverCageReturn, checkNotification, wasRead, wasStopped, checkOrigin }) {
   const jobs = Array.isArray(previous?.jobs) ? previous.jobs.filter(job => job?.operationId) : [];
   for (const job of jobs) {
     if (job.status === 'sending') {
@@ -22,20 +22,42 @@ export function createDispatchQueue({ previous, save, deliver, accepted, deliver
   const persist = () => save({ jobs: structuredClone(jobs) });
 
   // 只合并同一个收件会话连续积压的普通完成通知，遇到其他类型时保持原队列顺序。
-  function desktopBatch(first) {
+  function* desktopBacklog(first) {
     const workspace = first.input.expectedWorkspace;
-    const batch = [];
-    let prompt = '【合并派单回执】以下各轮均已完成。请一次汇报尚未处理的结果，已核对的内容不重复汇报。';
     for (const row of jobs.slice(jobs.indexOf(first))) {
       if (!belongs(first, row) || row.status !== 'queued') continue;
-      const receipt = row.notice?.receipt;
-      if (!row.notice?.desktopReturn || !receipt || row.input.expectedWorkspace !== workspace) break;
-      if (wasRead?.(receipt)) {
+      if (!row.notice?.desktopReturn || !row.notice.receipt || row.input.expectedWorkspace !== workspace) break;
+      yield row;
+    }
+  }
+
+  async function checkOrigins(first) {
+    const origins = new Map();
+    for (const row of desktopBacklog(first)) {
+      const receipt = row.notice.receipt;
+      if (!receipt.originTurnId || origins.has(receipt.originTurnId) || wasRead?.(receipt)) continue;
+      const state = await checkOrigin?.(row);
+      origins.set(receipt.originTurnId, state);
+      if (state === 'busy' || first.status !== 'queued') break;
+    }
+    return origins;
+  }
+
+  function desktopBatch(first, origins) {
+    const batch = [];
+    let prompt = '【合并派单回执】以下各轮均已完成。请一次汇报尚未处理的结果，已核对的内容不重复汇报。';
+    for (const row of desktopBacklog(first)) {
+      const receipt = row.notice.receipt;
+      const origin = origins.get(receipt.originTurnId);
+      const reason = origin === 'stopped' ? 'origin_stopped' : wasStopped?.(receipt) ? 'task_stopped' : null;
+      if (reason || wasRead?.(receipt)) {
         row.status = 'done';
-        row.result = { result: 'handled', operationId: row.operationId };
+        row.result = { result: 'handled', operationId: row.operationId, ...(reason && { reason }) };
         delete row.input;
         continue;
       }
+      // 核对期间可能发生撤单、调序、新回执入队或主会话读取，按最新队列重新选取。
+      if (origin === 'busy' || receipt.originTurnId && !origins.has(receipt.originTurnId)) break;
       const block = '\n\n派单编号 ' + receipt.dispatchId + '\n' + row.input.prompt;
       if (batch.length && Buffer.byteLength(JSON.stringify(prompt + block)) > 96 * 1024) break;
       batch.push(row);
@@ -55,7 +77,9 @@ export function createDispatchQueue({ previous, save, deliver, accepted, deliver
   function run(job) {
     const key = job.target + ':' + job.sessionId;
     // Cancellation can arrive while enqueue is waiting for the initial save.
-    if (active.has(key) || !['queued', 'accepted'].includes(job.status)) return;
+    // 落盘期间心跳可能先接手队首。入队方也要等本次投递结束，避免把已签收的消息报成排队。
+    if (active.has(key)) return active.get(key);
+    if (!['queued', 'accepted'].includes(job.status)) return;
     const pending = (async () => {
       if (job.status === 'accepted') return flushAccepted(job);
       if (job.notice?.cageReturn) {
@@ -82,9 +106,11 @@ export function createDispatchQueue({ previous, save, deliver, accepted, deliver
       let batch = [job];
       let outgoing = job;
       if (job.notice?.desktopReturn && job.notice.receipt) {
-        const group = desktopBatch(job);
+        const origins = await checkOrigins(job);
+        if (job.status !== 'queued' || jobs.find(row => belongs(row, job) && row.status === 'queued') !== job) return;
+        const group = desktopBatch(job, origins);
         batch = group.batch;
-        if (!batch.length) return persist();
+        if (!batch.length) return job.status === 'done' ? persist() : undefined;
         outgoing = batch[0];
         if (batch.length > 1) outgoing = { ...outgoing, input: { ...outgoing.input, prompt: group.prompt } };
       }

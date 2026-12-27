@@ -147,7 +147,7 @@ export function createToolInvoker(adapters, {
   const notify = body => {
     if (autoWake) {
       void Promise.resolve().then(() => post('/api/nudge', body)).catch(() => {});
-    } else if (body.action === 'send' || (body.action === 'create' && body.tracking === true)) {
+    } else if (body.action === 'send' || body.action === 'interrupt' || (body.action === 'create' && body.tracking === true)) {
       const { autoReadOnFinish, conversationId, projectId, ...dispatch } = body;
       void Promise.resolve().then(() => post('/api/nudge', { ...dispatch, trackingOnly: true })).catch(() => {});
     }
@@ -156,10 +156,20 @@ export function createToolInvoker(adapters, {
     ...(validHostId(env.ANTIGRAVITY_CONVERSATION_ID) && { conversationId: env.ANTIGRAVITY_CONVERSATION_ID }),
     ...(validHostId(env.ANTIGRAVITY_PROJECT_ID) && { projectId: env.ANTIGRAVITY_PROJECT_ID })
   };
+  // 只有宿主 MCP 可请求识别当前 AGY 对话。独立进程和 Cage 不继承宿主环境。
+  const dispatchOrigin = cageOrigin !== undefined ? { fromCage: true, ...(cageOrigin && { proof: cageOrigin }) }
+    : autoWake ? { ...host, fromCage: false } : { trackingOnly: true };
   const originRequest = (route, body) => Promise.resolve().then(() => post(route, body, { timeoutMs: 8000 })).catch(() => false);
   const originUnavailable = { result: 'not_sent', reason: 'cage_origin_unavailable',
     message: '无法确认发起会话的回推授权。请核对后重试。' };
   const hasCageOrigin = typeof cageOrigin === 'string';
+  async function registerHostDispatch(notice, result) {
+    const route = await Promise.resolve().then(() => post('/api/nudge', { ...notice, ...dispatchOrigin },
+      { timeoutMs: 6000, json: true })).catch(() => null);
+    if (route?.returnToOrigin === 'registered') return { ...result, returnToOrigin: 'registered' };
+    return { ...result, returnToOrigin: 'unavailable',
+      returnMessage: '派单已受理，未确认自动回推登记。请用 bridge_read 核对结果，不要重复派单。' };
+  }
   function reportRoute(result, available) {
     return { ...result, returnToOrigin: available ? 'registered' : 'unavailable', ...(!available && {
       returnMessage: hasCageOrigin
@@ -222,8 +232,7 @@ export function createToolInvoker(adapters, {
     }
     if (args.expectedTurnId !== undefined) return { result: 'not_sent', reason: 'invalid_turn_control' };
     if (mode === 'queue' && queueDispatch) {
-      const queued = await queueDispatch({ ...args, ...host, operationId, dispatchStartedAt,
-        fromCage: cageOrigin !== undefined, ...(hasCageOrigin && { proof: cageOrigin }) });
+      const queued = await queueDispatch({ ...args, ...dispatchOrigin, operationId, dispatchStartedAt });
       if (queued !== undefined) return queued;
     }
     const now = clock();
@@ -260,7 +269,10 @@ export function createToolInvoker(adapters, {
         if (saved && original) reserved = false;
         return args.autoReadOnFinish !== false ? reportRoute(result, original && saved) : result;
       }
-      if (result.result === 'accepted') notify(notice);
+      // 队列不可用时仍只发送一次，向支持回推登记的指挥中心核对原生投递结果。
+      const checkRoute = result.result === 'accepted' && autoWake && args.autoReadOnFinish !== false && Boolean(queueDispatch);
+      const confirmed = checkRoute ? await registerHostDispatch(notice, result) : result;
+      if (!checkRoute && result.result === 'accepted') notify(notice);
       if (autoWake && result.result === 'accepted' && args.target === '101-codex' && args.notifyOnFinish === true) {
         let watcher = { started: false, reason: 'watcher_launch_failed' };
         try {
@@ -269,9 +281,9 @@ export function createToolInvoker(adapters, {
             turnId: result.turnId, beforeTurnId: result.beforeTurnId
           });
         } catch { /* the accepted native receipt remains valid */ }
-        return { ...result, notifyWatcher: watcher };
+        return { ...confirmed, notifyWatcher: watcher };
       }
-      return result;
+      return confirmed;
     } finally {
       if (reserved) await originRequest('/api/origin-dispatch', { ...route, action: 'release' });
       guard.expiresAt = clock() + 60_000;
@@ -316,13 +328,11 @@ export function createToolInvoker(adapters, {
       if (cageOrigin !== undefined && !hasCageOrigin) return originUnavailable;
       if (!args.prompt?.trim()) return { result: 'not_sent', reason: 'initial_prompt_required' };
       // 只交给指挥中心创建一次。回执不明时不能改走原生接口再建一次。
-      return await post('/api/temporary-create', { ...args, ...(autoWake && host),
-        ...(hasCageOrigin && { proof: cageOrigin }) }, { timeoutMs: 90_000, json: true }).catch(() => false)
+      return await post('/api/temporary-create', { ...args, ...dispatchOrigin }, { timeoutMs: 90_000, json: true }).catch(() => false)
         || { result: 'unknown', reason: 'sidecar_unavailable' };
     }
     if (args.target === antigravityTarget && acpDispatch && ['bridge_create', 'bridge_status', 'bridge_read', 'bridge_interrupt'].includes(name)) {
-      const result = await acpDispatch({ action: name.slice('bridge_'.length), ...args, ...host,
-        ...(hasCageOrigin && { proof: cageOrigin }) });
+      const result = await acpDispatch({ action: name.slice('bridge_'.length), ...args, ...dispatchOrigin });
       if (result !== undefined) return result;
     }
     if (name === 'bridge_list') return list(args);
@@ -356,6 +366,7 @@ export function createToolInvoker(adapters, {
             ...(original && { operationId, proof: cageOrigin }) });
           return args.autoReadOnFinish !== false ? reportRoute(result, original && saved) : result;
         }
+        if (started && autoWake && args.autoReadOnFinish !== false) return registerHostDispatch(notice, result);
         notify(notice);
       }
       return result;

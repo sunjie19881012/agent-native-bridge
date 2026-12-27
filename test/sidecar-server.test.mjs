@@ -9,6 +9,7 @@ import path from 'node:path';
 import { setImmediate as flush } from 'node:timers/promises';
 import test from 'node:test';
 import { BridgeError } from '../src/shared/errors.mjs';
+import { createToolInvoker } from '../src/mcp/server.mjs';
 import { cageReturnOperation, sendHostMessage } from '../src/sidecar/auto-read.mjs';
 import { listRunningConversations, readConversationInfo, readConversationTitle } from '../src/sidecar/conversation-title.mjs';
 import { recentUnreadMs } from '../src/sidecar/heartbeat.mjs';
@@ -1107,7 +1108,195 @@ test('Sidecar 对 Cage 显示待解锁、放行空会话新建并传递上次审
 const autoReadKey = target + ':' + id;
 const autoReadSetting = (f, values) => f.request('POST', '/api/prefs', { target, sessionId: id, ...values });
 const autoReadPref = f => f.files.get('prefs.json')?.sessions[autoReadKey];
-for (const scenario of ['先读', '排队后读', '未读', '待决策', '失败', '业务用语', '执行失败', '明确请示', '决策标题']) {
+test('AGY 从 MCP 入队时绑定唯一运行对话，窗口切换和重启都不改变回推地址', async t => {
+  let running = [{ conversationId: 'first', projectId: 'original', title: '原来的窗口' }];
+  let busy = true;
+  const options = { lookupRunning: async () => running, adapterMethods: { [target]: {
+    send: async () => busy ? { result: 'not_sent', reason: 'queue_waiting_for_idle' } : { result: 'accepted', turnId: lastTurn }
+  } } };
+  const f = await fixture(t, {}, undefined, options);
+  const invoke = createToolInvoker({}, { env: {}, queueDispatch: async data =>
+    (await f.request('POST', '/api/dispatch-queue', data, { 'X-Bridge-Token': f.files.get(runtimeName).nudgeToken })).body });
+  const receipt = await invoke('bridge_send', { target, sessionId: id, expectedWorkspace: '/mock',
+    prompt: '测试', operationId: 'agy-busy', autoReadOnFinish: true });
+  assert.equal(receipt.result, 'queued');
+  assert.equal(receipt.returnToOrigin, 'pending');
+  running = [{ conversationId: 'later' }];
+  busy = false;
+  const next = await fixture(t, Object.fromEntries(f.files), undefined, options);
+  await probe(next);
+  assert.equal(autoReadPref(next).mainSession.sessionId, 'first');
+  next.conclude();
+  await probe(next);
+  await probe(next);
+  assert.equal(next.wakes.length, 1);
+  assert.equal(next.wakes[0][0], 'first');
+  assert.equal(next.wakes[0][2].projectId, 'original');
+});
+
+test('AGY 派单报告实际绑定状态，不能从多个候选、旧窗口、独立进程和 Cage 猜测回推地址', async t => {
+  let running = [{ conversationId: 'a', projectId: 'one' }, { conversationId: 'b', projectId: 'two' }];
+  const f = await fixture(t, {}, undefined, {
+    lookupRunning: async () => running, adapterMethods: { [target]: {
+      send: async input => ({ result: 'accepted', turnId: input.operationId }),
+      create: async () => ({ result: 'created', target, sessionId: 'temporary', workspacePath: '/mock' })
+    } }
+  });
+  await f.request('GET', '/api/state', undefined, { 'X-Agy-Conversation-Id': 'a' });
+  const post = async (path, data) => (await f.request('POST', path, data,
+    { 'X-Bridge-Token': f.files.get(runtimeName).nudgeToken })).body;
+  const client = options => createToolInvoker({}, { env: {}, post, dispatchClock: () => { f.tick(1); return f.now(); },
+    queueDispatch: data => post('/api/dispatch-queue', data), ...options });
+  const send = (options, args) => client(options)('bridge_send', { target, sessionId: id,
+    expectedWorkspace: '/mock', operationId: randomUUID(), prompt: '任务', ...args });
+  assert.equal((await send({ env: { ANTIGRAVITY_CONVERSATION_ID: 'explicit' } })).returnToOrigin, 'registered');
+  assert.equal(autoReadPref(f).mainSession.sessionId, 'explicit');
+  assert.equal((await send({ env: { ANTIGRAVITY_PROJECT_ID: 'two' } })).returnToOrigin, 'registered');
+  assert.equal(autoReadPref(f).mainSession.sessionId, 'b');
+  for (const rows of [running, [], null]) {
+    running = rows;
+    const result = await send();
+    assert.equal(result.result, 'accepted');
+    assert.equal(result.returnToOrigin, 'unavailable');
+    assert.match(result.returnMessage, /bridge_read/);
+    assert.equal(autoReadPref(f).mainSession, null);
+  }
+  running = [{ conversationId: 'unique' }];
+  const host = { ANTIGRAVITY_CONVERSATION_ID: 'stale' };
+  assert.equal((await send({ autoWake: false, env: host })).returnToOrigin, undefined);
+  assert.equal(autoReadPref(f).mainSession, null);
+  assert.equal((await send({ cageOrigin: null, autoWake: false, env: host })).returnToOrigin, 'unavailable');
+  assert.equal(autoReadPref(f).mainSession, null);
+  assert.equal((await send({}, { autoReadOnFinish: false })).returnToOrigin, undefined);
+  assert.equal(autoReadPref(f).mainSession.returnEnabled, false);
+  const made = await client()('bridge_create', { target, temporary: true, workspacePath: '/mock', prompt: '任务' });
+  assert.equal(made.returnToOrigin, 'registered');
+  assert.equal(f.files.get('prefs.json').sessions[target + ':temporary'].mainSession.sessionId, 'unique');
+});
+
+test('AGY 原生创建和队列不可用时的直接派单，只有实际登记回推后才报告成功', async t => {
+  let running = [{ conversationId: 'source' }];
+  const f = await fixture(t, {}, undefined, { lookupRunning: async () => running });
+  const post = async (path, data) => (await f.request('POST', path, data,
+    { 'X-Bridge-Token': f.files.get(runtimeName).nudgeToken })).body;
+  const invoke = createToolInvoker({ [target]: {
+    create: async () => ({ result: 'created', sessionId: id, workspacePath: '/mock', promptDelivery: { result: 'accepted', turnId: lastTurn } }),
+    send: async () => ({ result: 'accepted', turnId: 'direct' })
+  } }, { env: {}, post, queueDispatch: async () => undefined });
+  const created = await invoke('bridge_create', { target, workspacePath: '/mock', prompt: '新任务' });
+  assert.equal(created.returnToOrigin, 'registered');
+  assert.equal(autoReadPref(f).mainSession.sessionId, 'source');
+  running = [];
+  const sent = await invoke('bridge_send', { target, sessionId: id, expectedWorkspace: '/mock', prompt: '后续任务' });
+  assert.equal(sent.result, 'accepted');
+  assert.equal(sent.returnToOrigin, 'unavailable');
+  assert.match(sent.returnMessage, /bridge_read/);
+});
+
+for (const stop of ['正常完成', '用户明确停工', '主会话中断', '只暂停一项']) {
+  test('同一主会话积压七份回执，排除五份已读，只处理两份未读答卷 · ' + stop, async t => {
+    const desktopSource = { target: 'win-codex', sessionId: randomUUID() };
+    const owner = { ...desktopSource, workspacePath: 'E:/test', state: 'active', activeTurnId: 'origin' };
+    const answers = ['第一份', '第二份', '第三份', '- 要工单：请老板批准一次最小数量的占用，不去补工单查询工具。',
+      '- 造批是否占用生产订单；若占用，先请老板批准。', '未读甲', '未读乙'];
+    const messages = answers.map((text, i) => (i === 3 || i === 4 ? [text] : ['进度', '阶段性结论', text])
+      .map(text => ({ role: 'assistant', phase: 'final_answer', turnId: 'work-' + i, text })));
+    const received = [];
+    const options = { mode: 'standalone', adapterMethods: {
+      'win-codex': {
+        status: async () => owner,
+        read: async () => ({ ...owner, messages: [
+          { role: 'user', turnId: 'origin', text: stop === '用户明确停工' ? '算了，停掉马克所有的活儿，你手上的也停掉'
+            : stop === '只暂停一项' ? '先暂停一项' : '继续' },
+          { role: 'assistant', phase: 'final_answer', turnId: 'origin', text: '老板，全部停下了。\n不再派单。' }
+        ] }),
+        send: async input => {
+          if (owner.state === 'active') return { result: 'not_sent', reason: 'queue_waiting_for_idle' };
+          received.push(input);
+          return { result: 'accepted' };
+        }
+      },
+      [target]: {
+        send: async input => ({ result: 'accepted', turnId: 'work-' + input.prompt }),
+        read: async (_, { turnId }) => ({ target, sessionId: id, workspacePath: '/mock',
+          messages: turnId ? messages.find(group => group[0].turnId === turnId)
+            : [...messages.slice(0, 5).map(group => group.at(-1)), messages[5][1]] })
+      }
+    } };
+    const f = await fixture(t, {}, undefined, options);
+    for (let i = 0; i < answers.length; i++) {
+      const dispatch = await f.request('POST', '/api/dispatch-queue', { target, sessionId: id,
+        operationId: 'dispatch-' + i, expectedWorkspace: '/mock', desktopSource, prompt: String(i), gitSummary: false });
+      assert.equal(dispatch.body.result, 'accepted');
+      f.observe('idle', 'work-' + i, 'completed');
+      await probe(f);
+    }
+    assert.equal(received.length, 0);
+    const read = await f.request('POST', '/api/desktop-read', { name: 'bridge_read',
+      arguments: { target, sessionId: id }, desktopSource });
+    assert.equal(read.status, 200);
+    await flush();
+    assert.equal(autoReadPref(f).desktopReads?.length, 6);
+    Object.assign(owner, { state: 'idle', activeTurnId: null,
+      latestTurn: { id: 'origin', status: stop === '主会话中断' ? 'interrupted' : 'completed' } });
+    const next = await fixture(t, Object.fromEntries(f.files), undefined, options);
+    next.observe('idle', 'work-6', 'completed');
+    assert.equal(autoReadPref(next).desktopReads?.length, 6);
+    for (let i = 0; i < 4; i++) await probe(next);
+    const jobs = next.files.get('dispatch-queue.json').jobs.filter(row => row.notice.desktopReturn);
+    assert.equal(jobs.length, 7);
+    assert.ok(jobs.every(row => row.status === 'done' && !row.input));
+    assert.deepEqual(jobs.map(row => [row.notice.receipt.dispatchId, autoReadPref(f).desktopReads?.includes(row.notice.receipt.key)]),
+      answers.map((_, i) => ['dispatch-' + i, i < 5]));
+    assert.deepEqual(jobs.slice(0, 5).map(row => row.result.result), Array(5).fill('handled'));
+    if (stop === '用户明确停工' || stop === '主会话中断') {
+      assert.equal(received.length, 0);
+      assert.ok(jobs.slice(5).every(row => row.result.reason === 'origin_stopped'));
+    } else {
+      assert.equal(received.length, 1);
+      assert.match(received[0].prompt, /合并派单回执.*dispatch-5.*未读甲.*dispatch-6.*未读乙/s);
+      assert.doesNotMatch(received[0].prompt, /请老板批准|进度|阶段性结论|第一份/);
+    }
+  });
+}
+
+test('执行轮次中断已受理后，只归档该轮迟到的普通成功结果，其他结果和新任务仍回推', async t => {
+  const desktopSource = { target: 'win-codex', sessionId: randomUUID() };
+  const received = [];
+  let current, outcome;
+  const f = await fixture(t, {}, undefined, { mode: 'standalone', adapterMethods: {
+    'win-codex': {
+      status: async () => ({ ...desktopSource, workspacePath: 'E:/test', state: 'active' }),
+      send: async input => { received.push(input.prompt); return { result: 'accepted' }; }
+    },
+    [target]: {
+      openDaemon: assert.fail,
+      status: async () => ({ target, sessionId: id, state: 'active', workspacePath: '/mock', activeTurnId: current }),
+      send: async () => ({ result: 'accepted', turnId: current }),
+      interrupt: async () => ({ result: outcome, turnId: current }),
+      read: async (_, { turnId }) => ({ target, sessionId: id, workspacePath: '/mock',
+        messages: [{ role: 'assistant', phase: 'final_answer', turnId, text: turnId === 'decision' ? '请老板批准本次发布' : '处理完成' }] })
+    }
+  } });
+  const base = { target, sessionId: id, expectedWorkspace: '/mock', desktopSource };
+  for (const key of ['late', 'decision', 'failed', 'interrupted', 'unconfirmed', 'new']) {
+    current = key;
+    const sent = await f.request('POST', '/api/dispatch-queue', { ...base, operationId: key, prompt: '测试' });
+    assert.equal(sent.body.result, 'accepted');
+    if (key !== 'new') {
+      outcome = key === 'unconfirmed' ? 'unknown' : 'accepted';
+      const result = await f.request('POST', '/api/turn-control', { ...base, action: 'interrupt',
+        expectedTurnId: key, operationId: 'interrupt-' + key });
+      assert.equal(result.body.result, outcome);
+    }
+    f.observe('idle', key, ['failed', 'interrupted'].includes(key) ? key : 'completed');
+    await probe(f);
+  }
+  assert.deepEqual(received.map(prompt => prompt.match(/turnId: (\w+)/)[1]), ['decision', 'failed', 'interrupted', 'unconfirmed', 'new']);
+  assert.equal(autoReadPref(f).returnHistory.length, 6);
+});
+
+for (const scenario of ['先读', '排队后读', '未读', '待决策', '失败', '业务用语', '执行失败', '明确请示', '决策标题', '引用', '条件后请示']) {
   test('普通回执只认派单主会话完整读到的同轮最终答复 ' + scenario, async t => {
     const desktopSource = { target: 'win-codex', sessionId: randomUUID() };
     const received = [];
@@ -1117,6 +1306,8 @@ for (const scenario of ['先读', '排队后读', '未读', '待决策', '失败
       失败: '核验失败、未执行',
       业务用语: '我判断需确认现场满足该恢复段前提。测试题：审批失败后如何处理？未执行真实交易。',
       明确请示: '测试已完成。请老板确认是否发布。',
+      引用: '> 请老板批准这次发布\n文案示例 `请老板批准`。\n如果后续要发布，请老板批准。',
+      条件后请示: '若发布，先请老板批准。现在请老板确认是否合并。',
       决策标题: '测试已完成。\n## 待决策事项\n选择 A 或 B'
     };
     const final = { role: 'assistant', phase: 'final_answer', turnId: lastTurn, text: samples[scenario] ?? '结果已提交' };
@@ -1163,7 +1354,7 @@ for (const scenario of ['先读', '排队后读', '未读', '待决策', '失败
     busy = false;
     await probe(f);
     await probe(f);
-    const handled = ['先读', '排队后读', '业务用语'].includes(scenario);
+    const handled = ['先读', '排队后读', '业务用语', '引用'].includes(scenario);
     assert.equal(received.length, handled ? 0 : 1);
     const job = f.files.get('dispatch-queue.json').jobs.find(row => row.notice?.desktopReturn);
     assert.equal(job.result.result, handled ? 'handled' : 'accepted');
