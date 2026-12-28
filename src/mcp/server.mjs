@@ -14,6 +14,7 @@ import { latestQuota } from '../sidecar/snapshot.mjs';
 import { antigravityTarget, cageTargets, optionalTargets, toolTargets } from '../shared/targets.mjs';
 import { cageNotConfigured } from '../adapters/cage-claude.mjs';
 import { validHostId } from '../shared/pairing.mjs';
+import { createSupervisor } from './supervisor.mjs';
 
 const versions = ['2025-11-25', '2025-03-26', '2024-11-05'];
 const unconfigured = id => id === antigravityTarget ? new BridgeError('ACP_NOT_AVAILABLE', '本机 Antigravity ACP 不可用。')
@@ -144,9 +145,10 @@ export function createToolInvoker(adapters, {
   const recentSends = new Map();
   const controlTurn = createTurnControl({ adapters });
   const load = () => Promise.resolve().then(loadState).catch(() => null);
-  const notify = body => {
+  const notify = (body, reportPhase) => {
     if (autoWake) {
-      void Promise.resolve().then(() => post('/api/nudge', body)).catch(() => {});
+      void Promise.resolve().then(() => post('/api/nudge', body)).catch(() => false)
+        .then(ok => reportPhase?.(ok ? 'notified' : 'notify_failed'));
     } else if (body.action === 'send' || body.action === 'interrupt' || (body.action === 'create' && body.tracking === true)) {
       const { autoReadOnFinish, conversationId, projectId, ...dispatch } = body;
       void Promise.resolve().then(() => post('/api/nudge', { ...dispatch, trackingOnly: true })).catch(() => {});
@@ -290,7 +292,7 @@ export function createToolInvoker(adapters, {
     }
   }
 
-  return async function invokeTool(name, args) {
+  return async function invokeTool(name, args, reportPhase) {
     if (['bridge_send', 'bridge_create'].includes(name) && args.thinking !== undefined && !supportsThinking(args.target, args.thinking)) {
       throw new BridgeError('INVALID_ARGUMENTS', '目标端不支持所选思考强度。');
     }
@@ -396,10 +398,11 @@ export function createToolInvoker(adapters, {
       return result;
     }
     if (name === 'bridge_interrupt') {
-      const result = await adapter.interrupt(args);
-      if (result.result === 'accepted') notify({
-        action: 'interrupt', target: args.target, sessionId: args.sessionId, turnId: result.turnId
-      });
+      const result = await adapter.interrupt(args, reportPhase);
+      if (result.result === 'accepted') {
+        reportPhase?.('accepted');
+        notify({ action: 'interrupt', target: args.target, sessionId: args.sessionId, turnId: result.turnId }, reportPhase);
+      }
       return result;
     }
     return send(adapter, args);
@@ -407,7 +410,8 @@ export function createToolInvoker(adapters, {
 }
 
 export async function serve(adapters, {
-  input = process.stdin, output = process.stdout, excludedTargets = new Set(), autoWake = true, cageOriginStdin = false, ...options
+  input = process.stdin, output = process.stdout, excludedTargets = new Set(), autoWake = true, cageOriginStdin = false,
+  invoke, ...options
 } = {}) {
   if (cageOriginStdin) {
     excludedTargets = new Set([...excludedTargets, 'cage-claude']);
@@ -417,7 +421,7 @@ export async function serve(adapters, {
     options.acpKey || (options.env ?? process.env).ANTIGRAVITY_CONVERSATION_ID)
     .filter(tool => !options.acpKey || tool.name === 'bridge_notify_main');
   const toolsByName = new Map(toolDefinitions.map(tool => [tool.name, tool]));
-  let invokeTool = cageOriginStdin ? null : createToolInvoker(adapters, { ...options, excludedTargets, autoWake });
+  let invokeTool = cageOriginStdin ? null : invoke ?? createToolInvoker(adapters, { ...options, excludedTargets, autoWake });
   const lines = createInterface({ input, crlfDelay: Infinity });
   const tasks = new Set();
   let version;
@@ -521,10 +525,16 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
     } else {
       const config = await readConfig();
       const originStdin = values['cage-origin-stdin'] || process.env.AGENT_NATIVE_BRIDGE_CAGE_ORIGIN_STDIN === '1';
-      await serve(createAdapters(config), {
-        excludedTargets, autoWake: !values['no-auto-wake'], cageOriginStdin: originStdin,
-        launchWatcher: input => startRemoteWatcher(config.remote, input)
-      });
+      if (originStdin || values['no-auto-wake']) {
+        await serve(createAdapters(config), {
+          excludedTargets, autoWake: false, cageOriginStdin: originStdin,
+          launchWatcher: input => startRemoteWatcher(config.remote, input)
+        });
+      } else {
+        const supervisor = createSupervisor({ excludedTargets });
+        try { await serve({}, { excludedTargets, invoke: supervisor.invoke }); }
+        finally { supervisor.close(); }
+      }
     }
   } catch (error) {
     process.stderr.write(errorDetails(error).message + '\n');

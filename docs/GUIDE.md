@@ -194,6 +194,14 @@ Codex 用户级 Hook 的文件路径和信任流程见 [Codex Hooks 文档](http
 
 安装器支持 `--dir <path>`，也可用 `ANTIGRAVITY_PLUGIN_DIR` 设置目标目录。`--dry-run` 预览，`--skip-npm` 跳过依赖安装，`--uninstall` 卸载插件。升级和卸载保留 `~/.gemini/config/agent-native-bridge/` 下的配置和偏好。
 
+### Antigravity 桥接进程恢复
+
+升级后在 Antigravity 中重新连接一次 `native-bridge`，让常驻进程加载新代码。AGY 连接由主进程保持，执行工具的子进程首次调用时启动。子进程意外退出后，主进程依次等待 0.25 秒、1 秒、4 秒尝试恢复。连续失败时暂停 30 秒，之后由下一次调用触发启动。若 AGY 本身或持有连接的主进程退出，仍需重新连接。
+
+连接中断时，正在执行的 `bridge_list`、`bridge_status`、`bridge_read` 最多自动重查一次。派单、插队、中断、新建会话和主动消息均不自动重发。收到 `unknown` 时，先用 `bridge_status` 或 `bridge_read` 核对原任务。中断请求只对应原来的 `expectedTurnId`，下一轮可能已在执行。
+
+状态目录里的 `mcp-worker.log` 按行写入 JSON，记录中断阶段、执行进程退出码、最近调用的工具名和恢复时间。日志不保存会话正文、请求参数、凭据或原始错误输出。
+
 ## 本机配置
 
 状态目录默认是 `%USERPROFILE%\.gemini\config\agent-native-bridge`。`AGENT_NATIVE_BRIDGE_HOME` 优先，兼容旧的 `AGY_NATIVE_BRIDGE_HOME`。Hook、MCP 和 Sidecar 需使用同一目录。首次安装时，默认新状态目录缺失才会从旧目录复制 `config.json`、`prefs.json` 和 `preferences.json`。旧插件和旧状态目录可用于回滚。

@@ -37,7 +37,8 @@ test('安装器注册 npx 命令，清单同步，帮助和 dry-run 不写目录
   const selections = new Set(dry.stdout.split(/\r?\n/).filter(line => line.startsWith('  ')).map(line => line.trim().replaceAll('\\', '/')));
   const ps = await fromRepo('scripts/install.ps1');
   assert.match(ps, /bin\/install\.mjs/);
-  for (const file of ['src/mcp/server.mjs', 'skills/native-bridge/SKILL.md', 'sidecars/native_bridge/entry.mjs',
+  for (const file of ['src/mcp/server.mjs', 'src/mcp/supervisor.mjs', 'src/mcp/worker.mjs',
+    'skills/native-bridge/SKILL.md', 'sidecars/native_bridge/entry.mjs',
     'configs/config.example.json', 'docs/LOCAL-RELAY.md']) assert.ok(selections.has(file));
   await assert.rejects(readFile(path.join(target, 'plugin.json')), { code: 'ENOENT' });
   assert.equal(run(['--dir']).status, 1);

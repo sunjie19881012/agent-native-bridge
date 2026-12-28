@@ -735,15 +735,18 @@ export class CageClaude {
     }
   }
 
-  async interrupt({ sessionId, expectedWorkspace, expectedTurnId }) {
+  async interrupt({ sessionId, expectedWorkspace, expectedTurnId }, reportPhase) {
     this.workspace(expectedWorkspace);
+    reportPhase?.('switch');
     await this.checkSwitch();
+    reportPhase?.('detail');
     const view = await this.detail(sessionId, expectedWorkspace);
     const turn = view.turns?.at(-1);
     if (!uuid4.test(expectedTurnId ?? '') || turn?.id !== expectedTurnId || turn.status !== 'running') {
       return notSent('turn_mismatch');
     }
     try {
+      reportPhase?.('stop');
       this.verify(await this.request('POST', sessionPath(sessionId) + '/stop',
         { request_id: expectedTurnId }, expectedWorkspace), sessionId, expectedWorkspace);
       return { result: 'accepted', turnId: expectedTurnId };
