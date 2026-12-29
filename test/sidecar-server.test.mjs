@@ -997,6 +997,19 @@ test('Sidecar 只探测配置的 DSH 端，丢弃未配置目标的残留快照�
   assert.ok(f.files.get('state.json').targets[configuredDsh].sessions[0].tracking);
 });
 
+test('手动刷新看板立即复查 Cage 超时审批，普通聚焦保留低频复查', async t => {
+  const cage = 'cage-claude';
+  const f = await fixture(t, {}, cage);
+  const refresh = async reason => {
+    const before = f.probes.length;
+    const response = await f.request('POST', '/api/refresh?reason=' + reason, {});
+    assert.equal(response.status, 200);
+    return f.probes.slice(before).find(call => call.host === cage).recheckApprovals;
+  };
+  assert.equal(await refresh('focus'), false);
+  assert.equal(await refresh('manual'), true);
+});
+
 test('Claude 额度自动查询间隔 310 秒，手动刷新立即查并等待读数，保留未重置的上次读数', async t => {
   const cage = 'cage-claude';
   let polls = 0;
@@ -2616,6 +2629,30 @@ test('侧栏新建表单默认选中当前端，切端更新工作区与思考�
   assert.equal(get('create-workspace-input').value, '');
   assert.equal(get('create-submit').textContent, '创建会话');
   assert.equal(get('feedback').textContent, '已创建会话');
+});
+
+test('Cage 右栏只统计其他会话的审批，切换会话和筛选时保留真正的提醒', async () => {
+  const cage = 'cage-claude';
+  const own = panelRow(cage, randomUUID(), 'waiting_approval');
+  const other = panelRow(cage, randomUUID(), 'active');
+  const mainSession = { target: 'antigravity', sessionId: 'host' };
+  const snapshot = { mode: 'standalone', prefs: { sessions: {
+    [cage + ':' + own.sessionId]: { mainSession }, [cage + ':' + other.sessionId]: { mainSession }
+  } }, targets: { [cage]: panelTarget([own, other]) } };
+  const f = await panelFixture(snapshot, '', { dashboardToken: 'fixture_token', webView: true, grouped: false });
+  const select = sessionId => f.hostMessage({ kind: 'cage-wsl-conversation', sessionId });
+  const reminder = f.get('outside-approvals');
+  select(own.sessionId);
+  assert.equal(reminder.hidden, true);
+  assert.match(f.get('targets').textContent, /当前会话 · 待审批/);
+  f.get('current-only').onclick();
+  assert.equal(reminder.hidden, true);
+  select(other.sessionId);
+  assert.match(reminder.textContent, /其他对话有 1 个待审批/);
+  f.get('current-only').onclick();
+  assert.match(reminder.textContent, /其他对话有 1 个待审批/);
+  f.update({ ...snapshot, targets: { [cage]: panelTarget([{ ...own, state: 'active' }, other]) } });
+  assert.equal(reminder.hidden, true);
 });
 
 test('Cage 右栏新建提交当前宿主会话，宿主清空时使用普通创建', async () => {

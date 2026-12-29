@@ -108,7 +108,7 @@ function sessionButton(item, selected) {
   subtitle.title = [row.discussion && discussionLabel(row), row.workspacePath || source].filter(Boolean).join('\n');
   const status = queued && code !== 'waiting_approval' ? 'queued' : code;
   const label = status === 'queued' ? '回推排队' : code === 'waiting_approval' && row.question ? '待审批' : labels[code] || '待确认';
-  const badge = own ? ownSessionBadge() : el('span', 'badge ' + status, label + (fresh ? ' · 新回复' : ''));
+  const badge = own ? ownSessionBadge(row) : el('span', 'badge ' + status, label + (fresh ? ' · 新回复' : ''));
   control.append(portrait(row.target), title, subtitle, badge, el('time', '', shortTime(row.updatedAt)));
   if (own) return control;
   const reply = summaries.get(key)?.messages?.findLast(m => m.role === 'assistant')?.text;

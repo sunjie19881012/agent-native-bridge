@@ -68,7 +68,7 @@ function reference(event) {
 
 function approvalMessage(event) {
   if (event.kind === 'approval_timeout') return '【Cage 网页审批等待超时】\n' + reference(event)
-    + '\n本轮自动跟进已停止。请在 Cage 网页查看并处理审批。';
+    + '\n请在 Cage 网页查看并处理审批。指挥中心会定期复查，审批解除后恢复跟进。';
   if (event.target === 'cage-claude') return '【Cage 网页等待审批】\n' + reference(event)
     + '\n请提醒老板在 Cage 网页处理本轮审批，处理前暂停派发。';
   return '【原会话等待审批】\n' + reference(event)
@@ -240,7 +240,7 @@ export function createAutoRead({
     const { event, approval } = job;
     const { source } = event;
     if (clock() >= job.deadline) return record(job, '回推已过期，请在原会话查看');
-    if (approval && event.kind === 'waiting_approval' && approvalPending && !approvalPending(event)) return;
+    if (approval && approvalPending && !approvalPending(event)) return;
     if (deliveredTags(getPreference(job.sessionKey)).includes(job.key)) {
       if (!approval) await complete?.(event);
       return;
@@ -271,7 +271,7 @@ export function createAutoRead({
       }
       catch { return retry(job, '自动读取公开问答失败'); }
     }
-    if (approval && event.kind === 'waiting_approval' && approvalPending && !approvalPending(event)) return;
+    if (approval && approvalPending && !approvalPending(event)) return;
     if (stopped || paused()) return { result: 'queued' };
     // Codex 和 DSH 都可能把中途进度标成最终答复。只能核对最后一条，不能回退到已读的进度。
     const final = messages.findLast(m => m.role === 'assistant' && m.phase === 'final_answer');

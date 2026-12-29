@@ -16,6 +16,7 @@ const quota = '/api/bridge/quota';
 const origin = '/api/bridge/origin';
 const source = '[来自 Agent指挥中心]';
 const promptBytes = 32 << 10;
+const approvalRecheckMs = 5 * 60_000;
 
 // The guest RPC uses Python's ASCII-escaped JSON with a 72 KiB line limit.
 // Leave room for its envelope as well as the HTTP and channel text limit.
@@ -379,7 +380,7 @@ export class CageClaude {
     return (await this.sample({ limit })).sessions;
   }
 
-  async sample({ limit = 100, previousSessions = [], includeQuota = false, overlappingReturns = [] } = {}) {
+  async sample({ limit = 100, previousSessions = [], includeQuota = false, overlappingReturns = [], recheckApprovals = false } = {}) {
     const workspaces = [...this.workspaces.keys()];
     const catalogs = await Promise.allSettled(workspaces.map(async workspace => {
       const value = await this.request('GET', sessions, undefined, workspace);
@@ -399,17 +400,21 @@ export class CageClaude {
     const details = await Promise.all(rows.slice(0, limit).map(async row => {
       const prior = priorById.get(row.id);
       const inFlight = row.active === true;
-      if (prior?.state === 'waiting_approval' && inFlight && (prior.approvalTimedOut === true
-          || Number.isFinite(prior.approvalSince) && now - prior.approvalSince >= this.config.approvalTimeoutMs)) {
-        return { ...this.summary(row), state: 'waiting_approval', latestTurn: prior.latestTurn, approval: prior.approval,
-          activeTurnId: prior.activeTurnId, approvalSince: prior.approvalSince, approvalTimedOut: true, canSend: false };
+      const revision = row.revision ?? row.updated_at;
+      // Cage 在放行工具后仍会标记 active。只短暂复用已核实的超时审批，目录变化时立即读详情。
+      if (inFlight && prior?.approvalTimedOut && prior.state === 'waiting_approval' && !recheckApprovals
+          && prior.cageChecked === revision && prior.updatedAt === (row.updated_at ?? null)
+          && now >= prior.approvalCheckedAt && now - prior.approvalCheckedAt < approvalRecheckMs) {
+        return { ...this.summary(row), state: 'waiting_approval', activeFlags: ['waiting_approval'],
+          latestTurn: prior.latestTurn, activeTurnId: prior.activeTurnId, approval: prior.approval,
+          approvalSince: prior.approvalSince, approvalTimedOut: true, canSend: false,
+          approvalCheckedAt: prior.approvalCheckedAt, cageChecked: revision };
       }
       // An admitted or previously active turn also gets one final detail read
       // when the catalog goes idle, so a completed receipt can be observed.
-      const idle = !inFlight && !overlapping.has(row.id) && (!prior || prior.approvalTimedOut
-        || (!prior.tracking && !prior.pendingReturns?.length && !['active', 'waiting_approval'].includes(prior.state)));
+      const idle = !inFlight && !overlapping.has(row.id) && !prior?.pendingReturns?.length
+        && (!prior || prior.approvalTimedOut || (!prior.tracking && !['active', 'waiting_approval'].includes(prior.state)));
       const verifyFailure = prior?.outcome === 'failed' || prior?.backgroundIssue;
-      const revision = row.revision ?? row.updated_at;
       if (idle && (!verifyFailure || prior.approvalTimedOut || (revision != null && prior.cageChecked === revision))) {
         const summary = this.summary(row);
         if (prior?.updatedAt && prior.updatedAt === summary.updatedAt && prior.state === 'idle' && prior.runtime) {
@@ -435,8 +440,15 @@ export class CageClaude {
       if (overlapping.has(row.id)) current.recentTurns = normalizeTurns(detail.turns).slice(-24)
         .map(turn => ({ id: turn.id, status: turnStatus(turn.status) }));
       if (current.state === 'waiting_approval') {
-        current.approvalSince = prior?.state === 'waiting_approval' && prior.activeTurnId === current.activeTurnId
-          ? prior.approvalSince ?? now : now;
+        const sameApproval = prior?.state === 'waiting_approval' && prior.activeTurnId === current.activeTurnId
+          && prior.approval?.tool === current.approval.tool;
+        current.approvalSince = sameApproval ? prior.approvalSince ?? now : now;
+        if (now - current.approvalSince >= this.config.approvalTimeoutMs) {
+          current.approvalTimedOut = true;
+          current.approvalCheckedAt = now;
+          current.cageChecked = revision;
+          current.canSend = false;
+        }
       }
       return current;
     }));

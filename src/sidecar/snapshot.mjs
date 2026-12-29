@@ -97,11 +97,14 @@ function mergeSession(prior, { dispatchMatches, recentTurns, failureCorrection, 
   const observed = new Map((recentTurns ?? []).map(turn => [turn.id, turn.status]));
   if (latest?.id) observed.set(latest.id, latest.status);
   const identity = { target: current.target, sessionId: current.sessionId, title: current.title };
+  const newApproval = current.state === 'waiting_approval' && (prior?.state !== 'waiting_approval'
+    || (cage && priorTurn !== current.activeTurnId)
+    || (prior.approvalTimedOut && !current.approvalTimedOut));
   if (current.approvalTimedOut && !prior?.approvalTimedOut) {
     const turnId = latest?.id ?? current.activeTurnId;
     next.unread = { kind: 'approval_timeout', at: now, turnId };
     transitions.push({ ...identity, turnId, kind: 'approval_timeout', workspacePath: current.workspacePath });
-  } else if (current.state === 'waiting_approval' && prior?.state !== 'waiting_approval' || finished) {
+  } else if (finished || newApproval) {
     const kind = finished ? outcome : 'waiting_approval';
     const turnId = latest?.id ?? current.activeTurnId;
     next.unread = { kind, at: now, turnId };

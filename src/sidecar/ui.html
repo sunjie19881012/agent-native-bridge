@@ -1277,7 +1277,10 @@
     }
   }
 
-  function ownSessionBadge() {
+  function ownSessionBadge(row) {
+    if (row.state === 'waiting_approval') {
+      return el('span', 'badge waiting_approval', row.approvalTimedOut ? '当前会话 · 审批超时' : '当前会话 · 待审批');
+    }
     return el('span', 'badge own-badge', '当前会话');
   }
 
@@ -1494,7 +1497,7 @@
         const pref = snapshot.prefs.sessions[key];
         if (pref?.hidden) continue;
         if (isCurrentSession(pref, currentId)) pairedVisibleCount++;
-        else if (row.state === 'waiting_approval') {
+        else if (row.state === 'waiting_approval' && !isOwnSession(row)) {
           outsideApprovalCount++;
           if (pref?.mainSession) otherPairedApprovalCount++;
         }
@@ -1590,7 +1593,7 @@
     node.append(dot, main);
     if (own) {
       node.setAttribute('aria-current', 'true');
-      node.append(ownSessionBadge());
+      node.append(ownSessionBadge(row));
       return node;
     }
     if (readOnly) return node;

@@ -62,7 +62,7 @@ function notifyWindows(events) {
   if (process.platform !== 'win32') return;
   const action = {
     waiting_approval: '等待原窗口审批',
-    approval_timeout: 'Cage 网页审批已超时，自动跟进已暂停',
+    approval_timeout: 'Cage 网页审批已超时，等待处理',
     completed: '已完成',
     failed: '执行失败',
     interrupted: '已中断'
@@ -433,7 +433,8 @@ export async function startSidecar({
     sendModerator: (source, prompt, operationId) => enqueueDiscussion(
       { target: source.memberTarget, sessionId: source.sessionId, workspacePath: source.expectedWorkspace }, prompt, operationId),
     approvalPending: event => state.targets[event.target]?.sessions.some(row => row.sessionId === event.sessionId
-      && row.state === 'waiting_approval' && (row.activeTurnId ?? row.latestTurn?.id) === event.turnId),
+      && row.state === 'waiting_approval' && (row.activeTurnId ?? row.latestTurn?.id) === event.turnId
+      && Boolean(row.approvalTimedOut) === (event.kind === 'approval_timeout')),
     allowHost: hasHost,
     complete: ({ target, sessionId, source }) => {
       const row = state.targets[target];
@@ -674,7 +675,8 @@ export async function startSidecar({
             sessionIds: watchIds(row, config.workspaces?.[target], { target, preferences: prefs.sessions }), includeQuota,
             overlappingReturns: row.sessions.filter(session => returnRoutes(session).length > 1
               || returnRoutes(session).some(route => route.turnId && route.turnId !== session.latestTurn?.id)).map(session => session.sessionId),
-            ...(cageTargets.includes(target) && { previousSessions: row.sessions })
+            ...(cageTargets.includes(target) && { previousSessions: row.sessions,
+              recheckApprovals: ['manual', 'startup', 'reconnect'].includes(reason) })
           });
           // Codex 目录与跟踪列表共享会话对象，历史目录无需逐条核验。
           await adapters[target].checkApprovals?.(sample.sessions);

@@ -954,12 +954,16 @@ test('Cage 审批超时只提醒一次，停止详情高频轮询与自动读取
   f.clock(now + 900_000);
   const before = f.calls.length;
   const expired = await adapter.heartbeat({ previousSessions: next.state.targets[target].sessions });
-  assert.deepEqual(f.calls.slice(before).map(call => call.route), [api]);
+  assert.deepEqual(f.calls.slice(before).map(call => call.route), [api, api + '/' + session]);
   next = applySamples(next.state, [[target, expired]], now + 900_000);
   assert.equal(next.state.intervalMs, heartbeatMs.idle);
   assert.equal(next.transitions[0].kind, 'approval_timeout');
   assert.equal(watchIds(next.state.targets[target], {}, { target }).length, 0);
-  assert.deepEqual(applySamples(next.state, [[target, expired]], now + 901_000).transitions.map(event => event.kind), ['approval_timeout']);
+  f.clock(now + 901_000);
+  const after = f.calls.length;
+  const cached = await adapter.heartbeat({ previousSessions: next.state.targets[target].sessions });
+  assert.deepEqual(f.calls.slice(after).map(call => call.route), [api]);
+  assert.deepEqual(applySamples(next.state, [[target, cached]], now + 901_000).transitions.map(event => event.kind), ['approval_timeout']);
   assert.equal(recordDispatch(next.state, { action: 'send', target, sessionId: session }, now + 901_000)
     .targets[target].sessions[0].approvalTimedOut, false);
   let prefs = {};
@@ -1168,6 +1172,104 @@ test('空闲的活终端只读摘要，派单后摘要滞后时仍跟踪该轮�
   const before = f.calls.length;
   await adapter.heartbeat({ previousSessions: result.state.targets[target].sessions });
   assert.deepEqual(f.calls.slice(before).map(call => call.route), [api]);
+});
+
+test('Cage 到达超时点先核实审批，原轮继续运行时不报超时', async t => {
+  let approval = { tool: 'Bash' };
+  const f = await fixture(t, ({ route }) => route === api ? { sessions: [row(session, { active: true })] }
+    : detail(session, { active: true, turns: [{ id: turn, status: 'running', approval }] }));
+  const adapter = f.make();
+  const started = applySamples(initialSnapshot(undefined, [target]), [[target, await adapter.heartbeat()]], now).state;
+  approval = null;
+  f.clock(now + 900_000);
+  const probe = await adapter.heartbeat({ previousSessions: started.targets[target].sessions });
+  const next = applySamples(started, [[target, probe]], now + 900_000);
+  assert.equal(next.state.targets[target].sessions[0].state, 'active');
+  assert.equal(next.state.targets[target].sessions[0].unread, null);
+  assert.deepEqual(next.transitions, []);
+});
+
+test('Cage 已超时的审批在同轮解除后，目录变化、低频复查和手动刷新都能恢复运行状态', async t => {
+  let pending = true;
+  let revision = 1;
+  const f = await fixture(t, ({ route }) => route === api ? { sessions: [row(session, { active: true, revision })] }
+    : detail(session, { active: true, turns: [{ id: turn, status: 'running', approval: pending ? { tool: 'Bash' } : null }] }));
+  const adapter = f.make();
+  const started = applySamples(initialSnapshot(undefined, [target]), [[target, await adapter.heartbeat()]], now).state;
+  f.clock(now + 900_000);
+  const expired = await adapter.heartbeat({ previousSessions: started.targets[target].sessions });
+  const frozen = applySamples(started, [[target, expired]], now + 900_000).state;
+  assert.equal(frozen.targets[target].sessions[0].approvalTimedOut, true);
+  pending = false;
+  const previousSessions = frozen.targets[target].sessions;
+  async function checkRecovered(delay, options = {}) {
+    f.clock(now + 900_000 + delay);
+    const sample = await adapter.heartbeat({ previousSessions, ...options });
+    const next = applySamples(frozen, [[target, sample]], now + 900_000 + delay);
+    const [live] = next.state.targets[target].sessions;
+    assert.equal(live.state, 'active');
+    assert.equal(live.activeTurnId, turn);
+    assert.equal(live.approval, undefined);
+    assert.equal(live.approvalTimedOut, undefined);
+    assert.equal(live.approvalSince, undefined);
+    assert.equal(live.unread, null);
+    assert.equal(next.state.intervalMs, heartbeatMs.active);
+    assert.deepEqual(next.transitions, []);
+  }
+  await checkRecovered(1_000, { recheckApprovals: true });
+  revision = 2;
+  await checkRecovered(5_000);
+  revision = 1;
+  await checkRecovered(300_000);
+});
+
+test('Cage 超时后下一轮再次申请审批，重新计时并提醒新轮次', async t => {
+  const f = await fixture(t, ({ route }) => route === api ? { sessions: [row(session, { active: true })] }
+    : detail(session, { active: true, turns: [{ id: other, status: 'running', approval: { tool: 'Bash' } }] }));
+  const state = initialSnapshot(undefined, [target]);
+  const previousSessions = state.targets[target].sessions;
+  previousSessions.push({ target, sessionId: session, state: 'waiting_approval', activeTurnId: turn,
+    approval: { tool: 'Bash' }, approvalTimedOut: true, approvalSince: now - 990_000 });
+  const sample = await f.make().heartbeat({ previousSessions });
+  const next = applySamples(state, [[target, sample]], now);
+  const [live] = next.state.targets[target].sessions;
+  assert.equal(live.approvalSince, now);
+  assert.equal(live.approvalTimedOut, undefined);
+  assert.equal(live.unread.turnId, other);
+  assert.deepEqual(next.transitions.map(event => [event.turnId, event.kind]), [[other, 'waiting_approval']]);
+});
+
+test('Cage 超时后一轮直接结束，仍核对原派单的最终回执', async t => {
+  const f = await fixture(t, ({ route }) => route === api ? { sessions: [row()] }
+    : detail(session, { turns: [{ id: turn, status: 'completed' }] }));
+  const state = initialSnapshot(undefined, [target]);
+  const source = { target: 'antigravity', sessionId: 'host', dispatchId: 'dispatch', returnEnabled: true };
+  const previousSessions = state.targets[target].sessions;
+  previousSessions.push({ target, sessionId: session, state: 'waiting_approval', activeTurnId: turn,
+    approvalTimedOut: true, pendingReturns: [{ source, turnId: turn, workspacePath: workspace, acceptedAt: now }] });
+  const sample = await f.make().heartbeat({ previousSessions });
+  const next = applySamples(state, [[target, sample]], now);
+  assert.deepEqual(next.transitions.map(event => [event.kind, event.turnId, event.source.dispatchId]),
+    [['completed', turn, source.dispatchId]]);
+});
+
+test('Cage 审批超时提醒排队期间已解除，投递前跳过旧提醒', async t => {
+  let pending = false;
+  let sent = 0;
+  const follow = createAutoRead({
+    getPreference: () => ({}), updatePreference: async () => {},
+    approvalPending: () => pending, sendCage: async () => { sent++; return { result: 'accepted' }; },
+    max: 5, clock: () => now, timers: globalThis, paused: () => false
+  });
+  t.after(() => follow.stop());
+  const event = { target, sessionId: session, workspacePath: workspace, turnId: turn, kind: 'approval_timeout',
+    source: { target, sessionId: other, expectedWorkspace: workspace, dispatchId: 'dispatch' } };
+  const job = { key: 'timeout', event, sessionKey: target + ':' + session, approval: true, deadline: now + 1000 };
+  await follow.deliverCageReturn(job);
+  assert.equal(sent, 0);
+  pending = true;
+  await follow.deliverCageReturn(job);
+  assert.equal(sent, 1);
 });
 
 test('审批超时后处理完审批，终端保持打开时解除超时并恢复空闲', async t => {

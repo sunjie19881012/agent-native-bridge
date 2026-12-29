@@ -266,7 +266,7 @@ Windows 需要能通过 WSL 访问已更新并解锁的 Super-Cage。`cage.cage-
 - 主动派单返回 `not_sent` 和 `cage_rate_limit_exceeded` 时，重置或等名额释放后，用原编号和原内容重试即可。重置不会自动重发被拒的派单。如果已经换编号发送成功，请勿再重试旧单。
 - 未知回执的底层错误码和请求编号写入 Sidecar 日志，并在同一 SQLite 文件的 `receipt_events` 表保留最近 256 条。
 - `killSwitchPath` 可指向 Windows 或 WSL 的绝对路径。文件存在时阻止桥接写操作。
-- `approvalTimeoutMs` 默认 15 分钟。超时提醒一次并停止该轮的高频详情轮询和自动跟进。
+- `approvalTimeoutMs` 默认 15 分钟。到期时再次核实 Cage 审批，仍在等待才提醒一次。超时后每 5 分钟复查一次，检测到会话更新或手动刷新看板时立即复查。审批解除后恢复正常跟进。当前会话的审批显示在自己的卡片上，不计入「其他对话」。
 
 配置模板见 [config.example.json](../configs/config.example.json)。启用步骤见 [办公室与家里电脑配置](MULTI-MACHINE.md)。
 
