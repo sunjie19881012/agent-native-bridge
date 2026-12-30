@@ -1842,6 +1842,53 @@ const descendants = node => [node, ...node.children.flatMap(descendants)];
 const readerButton = (panel, name) => descendants(panel.get('session-info'))
   .find(node => node.tag === 'button' && (node.textContent === name || node.attributes['aria-label'] === name));
 
+test('回推与普通派单共用排位，列表同时显示原状态和同一会话的每条回执', async () => {
+  const cage = 'cage-claude';
+  const receiver = panelRow(cage, randomUUID(), 'active');
+  const source = panelRow('101-codex', '线 B', 'active');
+  const reviewer = { ...panelRow('win-codex', '审阅'), outcome: 'completed', unread: { kind: 'completed', at: Date.now() } };
+  const snapshot = { mode: 'standalone', prefs: { sessions: {} }, targets: {
+    [source.target]: panelTarget([source]), [reviewer.target]: panelTarget([reviewer]), [cage]: panelTarget([receiver])
+  } };
+  const job = (position, from) => ({ target: cage, sessionId: receiver.sessionId, position, total: 4, status: 'queued',
+    returnFor: from && from.target + ':' + from.sessionId });
+  const dispatchQueue = [job(1, source), job(2), job(3, reviewer), job(4, source)];
+  const f = await panelFixture({ ...snapshot, dispatchQueue }, '', { grouped: false, dashboardToken: 'fixture', webView: true });
+  f.hostMessage({ kind: 'cage-wsl-conversation', sessionId: receiver.sessionId });
+  const line = row => f.get('targets').children.find(node => node.textContent.includes(row.title));
+  assert.match(line(source).textContent, /运行中.*待回推 2 条 · 第 1、4 位 · 对方空闲后自动回推/);
+  assert.match(line(reviewer).textContent, /已完成 · 新回复.*待回推 1 条 · 第 3 位/);
+  assert.match(line(receiver).textContent, /当前会话.*待接收回执 3 条 · 第 1、3、4 位 · 空闲后接收/);
+  assert.doesNotMatch(f.get('targets').textContent, /第 2 位|undefined/);
+  f.get('view-list').children[3].events.click();
+  assert.equal(f.get('targets').children.length, 3);
+  f.update({ ...snapshot, targets: { ...snapshot.targets, [cage]: panelTarget([{ ...receiver, state: 'waiting_approval' }]) },
+    dispatchQueue: [job(1), job(2, reviewer), job(3, source)] });
+  assert.match(line(source).textContent, /待回推 1 条 · 第 3 位 · 对方待审批/);
+  assert.doesNotMatch(line(source).textContent, /空闲后自动回推/);
+  f.update({ ...snapshot, dispatchQueue: [] });
+  assert.match(f.get('targets').textContent, /暂无匹配/);
+});
+
+test('多接收方分别显示回推位置，审批提示及排队原因可同时查看', async () => {
+  const source = panelRow('win-codex', '审阅', 'waiting_approval');
+  const target = 'cage-claude';
+  const snapshot = { prefs: { sessions: {} }, targets: {
+    'win-codex': panelTarget([source]), [target]: panelTarget([panelRow(target, '监督员'), panelRow(target, '顾问')])
+  }, dispatchQueue: [
+    { target, sessionId: '监督员', returnFor: 'win-codex:审阅', status: 'queued', position: 1, total: 2, waitReason: '等待额度恢复' },
+    { target, sessionId: '顾问', returnFor: 'win-codex:审阅', status: 'queued', position: 1, total: 1 },
+    { target, sessionId: '顾问', returnFor: 'win-codex:审阅', status: 'failed' }
+  ] };
+  const f = await panelFixture(snapshot, '', { grouped: false });
+  const line = f.get('targets').children.find(node => node.textContent.includes(source.title));
+  assert.match(line.textContent, /等待原窗口审批/);
+  const labels = line.children.filter(node => node.className === 'return-queue').map(node => node.textContent);
+  assert.equal(labels.length, 2);
+  assert.match(labels[0], /待回推 1 条 · 第 1 位.*监督员.*等待额度恢复/);
+  assert.match(labels[1], /待回推 1 条 · 第 1 位.*顾问/);
+});
+
 test('吉米尼桌面会话按派单能力显示入口，原窗口离线仍能读记录', async () => {
   for (const canSend of [false, true]) {
     const row = { ...panelRow('win-antigravity', 'Desktop', 'idle'), desktop: true, canSend };
@@ -3593,7 +3640,7 @@ test('旧版三条待回推按顺序入队，重启后与主动派单共用队�
   for (const row of [{ target, sessionId: id, state: 'idle' }, cageRecipient]) {
     const rendered = card(row, true, snapshot.prefs.sessions);
     assert.deepEqual(rendered.children.filter(el => el.className === 'return-queue').map(el => el.text),
-      ['回推排队中 · 第 1 位，共 3 条']);
+      [row === cageRecipient ? '待接收回执 3 条 · 第 1、2、3 位' : '待回推 3 条 · 第 1、2、3 位']);
     assert.equal(rendered.children.some(el => el.className === 'auto-read-error'), false);
   }
   const dispatch = { target: 'cage-claude', sessionId: cageRecipient.sessionId, expectedWorkspace: cageRecipient.workspacePath,

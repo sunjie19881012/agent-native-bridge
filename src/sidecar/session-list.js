@@ -45,12 +45,11 @@ function chooseView(view, target = 'all') {
 }
 
 function sessionRows(configured, currentId, onlyCurrent) {
-  const queue = new Map();
+  const queue = new Set();
   for (const job of state.dispatchQueue ?? []) {
-    if (!job.returnFor) continue;
-    queue.set(job.returnFor, job);
-    const destination = job.target + ':' + job.sessionId;
-    if (!queue.has(destination)) queue.set(destination, job);
+    if (!isQueuedReturn(job)) continue;
+    queue.add(job.returnFor);
+    queue.add(job.target + ':' + job.sessionId);
   }
   const entries = [];
   for (const target of configured) {
@@ -68,7 +67,7 @@ function sessionRows(configured, currentId, onlyCurrent) {
       const fresh = hasNewReply(row, code);
       const priority = Number(current) * 16 + Number(code === 'waiting_approval') * 8
         + Number(code === 'active') * 4 + (fresh ? 2 : 0) + (pref.starred ? 1 : 0);
-      entries.push({ row, info, watched, key, current, pref, code, fresh, queued: queue.get(key), priority });
+      entries.push({ row, info, watched, key, current, pref, code, fresh, queued: queue.has(key), priority });
     }
   }
   return entries.sort((a,b) => b.priority - a.priority || (Date.parse(b.row.updatedAt) || 0) - (Date.parse(a.row.updatedAt) || 0));
@@ -106,13 +105,13 @@ function sessionButton(item, selected) {
     subtitle.prepend(warning);
   }
   subtitle.title = [row.discussion && discussionLabel(row), row.workspacePath || source].filter(Boolean).join('\n');
-  const status = queued && code !== 'waiting_approval' ? 'queued' : code;
-  const label = status === 'queued' ? '回推排队' : code === 'waiting_approval' && row.question ? '待审批' : labels[code] || '待确认';
-  const badge = own ? ownSessionBadge(row) : el('span', 'badge ' + status, label + (fresh ? ' · 新回复' : ''));
+  const label = code === 'waiting_approval' && row.question ? '待审批' : labels[code] || '待确认';
+  const badge = own ? ownSessionBadge(row) : el('span', 'badge ' + code, label + (fresh ? ' · 新回复' : ''));
   control.append(portrait(row.target), title, subtitle, badge, el('time', '', shortTime(row.updatedAt)));
+  if (queued) showReturnQueue(control, key);
   if (own) return control;
   const reply = summaries.get(key)?.messages?.findLast(m => m.role === 'assistant')?.text;
-  const preview = row.question?.summary || row.bridgeIssue || pref.returnError || (queued && '回推排队中 · 第 ' + queued.position + ' 位')
+  const preview = row.question?.summary || row.bridgeIssue || pref.returnError
     || pref.returnNotice || backgroundWarning(row) || reply || (pref.mainSession && '主会话：' + mainSessionLabel(pref.mainSession))
     || [row.runtime?.model, row.runtime?.thinking, (!notice || mode === 'codex-auto') && approvalLabel(mode), row.runtime?.stage].filter(Boolean).join(' · ') || row.workspacePath;
   if (preview) {

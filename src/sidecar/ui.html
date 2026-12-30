@@ -131,7 +131,7 @@
   .actions-end button { font-size: 14px; color: var(--muted); }
   .actions-end .star-button[aria-pressed="true"] { color: #f59e0b; }
   .auto-read-error { margin-top: 6px; color: var(--failure); font-size: 11px; }
-  .return-queue { margin-top: 5px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+  .return-queue { display: block; margin-top: 5px; font-size: 12px; color: var(--purple); white-space: normal; overflow-wrap: anywhere; }
   .more-panel { display: grid; gap: 5px; margin-top: 7px; padding-top: 6px; border-top: 1px dashed var(--border); }
   .summary { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; padding: 7px 0 0;
     border-top: 1px solid var(--border); margin-top: 7px; }
@@ -235,7 +235,7 @@
   .session-item time { grid-area: 1 / 4 / 3 / 5; font-size: 12px; color: var(--dim); }
   .session-item .session-source { grid-column: 2; font-size: 12px; color: var(--sub); }
   .codex-approval-warning { color: var(--attention); font-size: 12px; font-weight: 600; }
-  .session-item .session-preview { grid-column: 2 / -1; font-size: 13px; margin-top: 4px; }
+  .session-item .session-preview, .session-item .return-queue { grid-column: 2 / -1; font-size: 13px; margin-top: 4px; }
   .session-item.paired { box-shadow: inset 3px 0 var(--blue); }
   #targets .own-session { cursor: default; color: var(--sub); background: var(--base); border-color: var(--line); border-radius: 10px; opacity: 1; }
   .own-session .portrait { filter: grayscale(1); opacity: .72; }
@@ -244,7 +244,6 @@
   .session-item[aria-pressed=true] { background: var(--soft); border-color: var(--strong); border-radius: 11px; color: var(--ink); }
   .badge { font-size: 11px; padding: 4px 8px; border-radius: 6px; }
   .badge::before { content: '● '; font-size: 9px; }
-  .badge.queued { background: var(--violet); color: var(--purple); }
   #session-info { --gutter: clamp(14px, 3vw, 21px); border-left: 1px solid var(--line); padding: 0;
     min-height: 0; overflow: hidden; grid-template: auto minmax(0,1fr) auto / minmax(0,1fr); }
   #session-info:not([popover]), #session-info:popover-open { display: grid; }
@@ -336,7 +335,7 @@
     .session-item { grid-template-columns: auto minmax(0,1fr) auto; padding: 11px 8px; gap: 2px 8px; }
     .session-item .portrait { width: 32px; height: 32px; }
     .session-item time { display: none; }
-    .session-item .session-preview { grid-column: 1 / -1; }
+    .session-item .session-preview, .session-item .return-queue { grid-column: 1 / -1; }
   }
   @media (max-width:460px) {
     #current-only { max-width: 94px; overflow: hidden; font-size: 11px; padding: 4px; }
@@ -904,21 +903,36 @@
     return host + ' · ' + (title || source.sessionId);
   }
 
+  function isQueuedReturn(job) {
+    return job.returnFor && (!job.status || job.status === 'queued') && Number.isInteger(job.position) && job.position > 0;
+  }
+
   function showReturnQueue(container, key) {
     const groups = new Map();
     for (const job of state.dispatchQueue ?? []) {
-      if (!job.returnFor) continue;
+      if (!isQueuedReturn(job)) continue;
       const destination = job.target + ':' + job.sessionId;
       if (job.returnFor !== key && destination !== key) continue;
       if (!groups.has(destination)) groups.set(destination, []);
       groups.get(destination).push(job);
     }
-    for (const jobs of groups.values()) {
+    // 排位属于接收方的完整队列，普通派单也占位。不同接收方分别显示。
+    for (const [destination, jobs] of groups) {
       const first = jobs[0];
-      const reason = first.waitReason ? ' · ' + first.waitReason : '';
-      const label = '回推排队中 · 第 ' + first.position + ' 位，共 ' + first.total + ' 条';
-      const status = el('div', 'return-queue', label + reason);
-      status.title = '本会话待回推 ' + jobs.length + ' 条，队列位置：' + jobs.map(job => job.position).join('、');
+      const incoming = destination === key;
+      const positions = jobs.map(job => job.position).join('、');
+      const label = (incoming ? '待接收回执 ' : '待回推 ') + jobs.length + ' 条 · 第 ' + positions + ' 位';
+      const info = state.targets?.[first.target];
+      const receiver = info?.sessions?.find(row => row.sessionId === first.sessionId);
+      const parts = [label];
+      if (!incoming && groups.size > 1) parts.push('发往 ' + (receiver?.title || first.sessionId));
+      const reasons = [...new Set(jobs.map(job => job.waitReason).filter(Boolean))];
+      if (reasons.length) parts.push(...reasons);
+      else if (state.prefs?.paused) parts.push('心跳已暂停');
+      else if (info?.reachable && receiver?.state === 'waiting_approval') parts.push(incoming ? '等待审批' : '对方待审批');
+      else if (info?.reachable && receiver?.state === 'active') parts.push(incoming ? '空闲后接收' : '对方空闲后自动回推');
+      const status = el('span', 'return-queue', parts.join(' · '));
+      if (first.total) status.title = (receiver?.title || '接收方') + '的队列共 ' + first.total + ' 条，排位包含普通派单';
       container.append(status);
     }
   }
@@ -1592,6 +1606,7 @@
     }
     node.append(dot, main);
     if (own) {
+      showReturnQueue(main, key);
       node.setAttribute('aria-current', 'true');
       node.append(ownSessionBadge(row));
       return node;
